@@ -481,7 +481,51 @@ test('npm links that leave the npm package are not recreated in the sandbox', as
   ]);
 });
 
-test('WSL hosts must also prove the Windows interop cut', async () => {
+test('WSL2 is refused as wsl2_unqualified before bubblewrap is looked up or any process starts', async () => {
+  let calls: Call[] = [];
+  const wslRelease = (release: string): Partial<ProbeDependencies> => ({
+    readFile: async (path: string) => {
+      calls.push(`readFile:${path}`);
+      if (path === '/proc/sys/kernel/osrelease') return Buffer.from(release);
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    },
+  });
+  for (const release of ['5.15.167.4-microsoft-standard-WSL2\n', '6.6.87.2-microsoft-standard-WSL2+\n']) {
+    calls = [];
+    const result = await withState(directory => probeRegisteredCommandSandbox(probeDeps(calls, { relayStateDirectory: directory,
+      ...wslRelease(release) })));
+    assert.equal(result.usable ? 'usable' : result.reason, 'wsl2_unqualified', release);
+    if (result.usable) continue;
+    assert.equal(result.detail, 'host=wsl2');
+    assert.match(result.fix, /WSL2/);
+    assert.match(result.fix, /pending qualification/);
+    assert.match(result.fix, /without registered commands are unaffected/);
+    assert.equal(result.fix.includes('\n'), false);
+    assert.deepEqual(calls, ['readFile:/proc/sys/kernel/osrelease'],
+      'no bubblewrap lookup, no bubblewrap --version, no probe command: nothing is started on a WSL2 host');
+    const task = (commands: string[]) => ({ authority: { commands: commands.map(commandId => ({ commandId })), network: 'deny' },
+      acceptance: { commands: commands.map(commandId => ({ commandId })) } }) as never;
+    assert.deepEqual(registeredCommandAdmission(task(['repo.test']), result), { admitted: false, reason: 'wsl2_unqualified' });
+    assert.deepEqual(registeredCommandAdmission(task([]), result), { admitted: true }, 'tasks without registered commands are unaffected');
+    const line = JSON.parse(registeredCommandSandboxLogLine(result));
+    assert.equal(line.reason, 'wsl2_unqualified');
+    assert.equal(line.effect, 'tasks that name registered commands are refused');
+  }
+
+  // The Linux path is unchanged: the same probe on a Linux kernel release looks bubblewrap up,
+  // runs the probe command once and returns a usable sandbox.
+  const linuxCalls: Call[] = [];
+  const linux = await withState(directory => probeRegisteredCommandSandbox(probeDeps(linuxCalls, { relayStateDirectory: directory })));
+  assert.equal(linux.usable ? linux.host : linux.reason, 'linux');
+  assert.ok(linuxCalls.includes('execFile:/usr/bin/bwrap --version'));
+  assert.equal(linuxCalls.filter(call => call === 'runSandboxed').length, 1);
+});
+
+// Kept for re-enabling WSL2: the probe still detects WSL2 and still requires wsl_interop_cut there,
+// but a WSL2 host is refused before the probe command runs until WSL2 is qualified on a real host.
+test('WSL hosts must also prove the Windows interop cut', {
+  skip: 'WSL2 is refused as wsl2_unqualified until it is qualified; un-skip when wsl2 is added back to QUALIFIED_HOSTS',
+}, async () => {
   let checksRequested: string[] = [];
   const result = await withState(directory => probeRegisteredCommandSandbox(probeDeps([], { relayStateDirectory: directory,
     readFile: async (path: string) => {
