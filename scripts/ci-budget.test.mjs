@@ -161,7 +161,8 @@ test('an Ubuntu 24.04 job proves the refusal under the AppArmor restriction and 
   assert.equal(job['timeout-minutes'], 15);
   const names = ['Check out source', 'Use Node.js 22', 'Install locked dependencies', 'Build packages',
     'Prepare command sandbox', 'Restrict user namespaces through AppArmor', 'Prove the restricted host refuses',
-    'Install the documented AppArmor profile', 'Check the operator sandbox status', 'Run real-sandbox tests'];
+    'Install the documented AppArmor profile', 'Prove programs bubblewrap starts stay restricted',
+    'Check the operator sandbox status', 'Run real-sandbox tests'];
   assert.deepEqual(job.steps.map(item => item.name), names);
   const step = name => job.steps.find(item => item.name === name);
   const validateStep = name => validate.steps.find(item => item.name === name);
@@ -194,6 +195,20 @@ test('an Ubuntu 24.04 job proves the refusal under the AppArmor restriction and 
   assert.match(install.run, /^sudo install -o root -g root -m 0644 packaging\/apparmor\/bwrap-dharma \/etc\/apparmor\.d\/bwrap-dharma\n/);
   assert.match(install.run, /\nsudo apparmor_parser -r \/etc\/apparmor\.d\/bwrap-dharma\n/);
   assert.match(install.run, /test "\$\(cat \/proc\/sys\/kernel\/apparmor_restrict_unprivileged_userns\)" = 1/);
+  // Any local user can run bubblewrap: a program it starts, even one that asks for every
+  // capability as uid 0, uses none and creates no user namespace. Each check proves the program
+  // started, so a bubblewrap failure cannot pass for a denial.
+  const children = step('Prove programs bubblewrap starts stay restricted');
+  assert.equal(children.shell, 'bash');
+  assert.ok(children.run.includes("out=$(/usr/bin/bwrap --unshare-user --unshare-uts --uid 0 --cap-add ALL --ro-bind / / sh -c 'echo started; if hostname dharma-capability-check; then echo capability-used; fi' 2>&1) || code=$?\n"),
+    'a program bubblewrap starts with every capability requested tries to use one');
+  assert.ok(children.run.includes("out=$(/usr/bin/bwrap --unshare-user --ro-bind / / sh -c 'echo started; if unshare --user true; then echo userns-created; fi' 2>&1) || code=$?\n"),
+    'a program bubblewrap starts tries to create a user namespace');
+  assert.equal(children.run.match(/^test "\$code" = 0$/gm)?.length, 2, 'bubblewrap must start both programs');
+  assert.equal(children.run.match(/^grep -qx started <<<"\$out"$/gm)?.length, 2, 'both programs must start');
+  assert.match(children.run, /^if grep -q capability-used <<<"\$out"; then exit 1; fi$/m);
+  assert.match(children.run, /^if grep -q userns-created <<<"\$out"; then exit 1; fi$/m);
+  assert.doesNotMatch(children.run, /^\s*!/m, 'a negated command does not stop a bash step');
   const status = step('Check the operator sandbox status');
   assert.equal(status.shell, 'bash');
   assert.match(status.run, /DHARMA_HOME="\$home" node packages\/cli\/dist\/bin\.js relay sandbox status --json > "\$RUNNER_TEMP\/sandbox-usable\.json"\n/);
@@ -213,8 +228,24 @@ test('the documented AppArmor profile is the file CI installs, and the host requ
   // Line endings are normalised: a Windows checkout may convert them.
   const read = path => readFileSync(new URL(path, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   const profile = read('../packaging/apparmor/bwrap-dharma');
-  assert.match(profile, /^abi <abi\/4\.0>,\ninclude <tunables\/global>\n\nprofile bwrap-dharma \/usr\/bin\/bwrap flags=\(unconfined\) \{\n {2}userns,\n\}\n$/m);
-  assert.ok(profile.endsWith('profile bwrap-dharma /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n'), 'the profile grants userns only');
+  // bubblewrap gets user namespaces and capabilities for its own setup; every program it starts
+  // runs under a stacked child profile that denies every capability and has no userns rule.
+  assert.match(profile, /^abi <abi\/4\.0>,\ninclude <tunables\/global>\n\nprofile bwrap-dharma \/usr\/bin\/bwrap flags=\(attach_disconnected,mediate_deleted\) \{\n/m);
+  assert.doesNotMatch(profile, /unconfined/, 'no unconfined profile: it would hand user namespaces on to any program');
+  const parentStart = profile.indexOf('profile bwrap-dharma ');
+  const childStart = profile.indexOf('profile bwrap-dharma-child ');
+  assert.ok(parentStart >= 0 && childStart > parentStart, 'the file holds bwrap-dharma, then bwrap-dharma-child');
+  const parent = profile.slice(parentStart, childStart);
+  const child = profile.slice(childStart);
+  assert.match(parent, /^ {2}allow userns,$/m);
+  assert.match(parent, /^ {2}allow px \/\*\* -> &bwrap-dharma\/\/&bwrap-dharma-child,$/m, 'every program bubblewrap starts gets the child profile');
+  assert.equal(parent.match(/\b[pcui]?[pcui]?x\b/g)?.length, 1, 'bubblewrap has exactly one exec rule');
+  assert.match(child, /^profile bwrap-dharma-child flags=\(attach_disconnected,mediate_deleted\) \{\n/);
+  assert.match(child, /^ {2}audit deny capability,$/m, 'the child profile denies every capability');
+  assert.match(child, /^ {2}allow pix \/\*\* -> &bwrap-dharma-child,$/m, 'what the child starts keeps the child profile');
+  assert.equal(child.match(/\b[pcui]?[pcui]?x\b/g)?.length, 1, 'the child profile has exactly one exec rule');
+  assert.doesNotMatch(child, /userns|allow capability|mount|pivot_root/, 'the child profile grants no user namespace, capability or mount');
+  assert.ok(profile.endsWith('}\n'), 'the profile ends with its closing brace');
   const install = workflow.jobs['sandbox-ubuntu-2404-restricted'].steps
     .find(item => item.name === 'Install the documented AppArmor profile').run;
   const commands = ['sudo install -o root -g root -m 0644 bwrap-dharma /etc/apparmor.d/bwrap-dharma',
@@ -228,7 +259,20 @@ test('the documented AppArmor profile is the file CI installs, and the host requ
     for (const command of commands) assert.ok(text.includes(command), `${path} documents: ${command}`);
     assert.match(text, /Do not set\s+`kernel\.apparmor_restrict_unprivileged_userns=0`/, `${path} warns against the system-wide setting`);
     assert.match(text, /Git 2\.41 or\s+later/, `${path} lists Git 2.41 or later`);
+    // The profile does not stop anyone from running bubblewrap. The documents say so and say what
+    // the programs it starts are denied, and claim no narrower grant.
+    for (const claim of [/for\s+`?\/usr\/bin\/bwrap`?\s+only/, /no\s+other\s+program/, /every\s+other\s+program\s+keeps/, /least-privilege/]) {
+      assert.doesNotMatch(text, claim, `${path} overstates the profile: ${claim}`);
+    }
+    assert.match(text, /any\s+local\s+user\s+or\s+program\s+can\s+run\s+bubblewrap/i, `${path} says anyone can run bubblewrap`);
+    assert.match(text, /no\s+capabilities\s+and\s+cannot\s+create\s+user\s+namespaces/, `${path} says what the programs bubblewrap starts are denied`);
+    // The profile is the fix only when the probe names it: AppArmor's restriction is the only cause.
+    assert.match(text, /neither\s+`max_user_namespaces=0`\s+nor\s+`unprivileged_userns_clone=0`/, `${path} gives the probe's full condition`);
   }
+  assert.match(read('../docs/22-cli-command-contract.md'), /neither\s+`max_user_namespaces=0`\s+nor\s+`unprivileged_userns_clone=0`/,
+    'docs/22 gives the probe\'s full condition');
+  assert.doesNotMatch(read('../docs/onboarding/customer-guide.md'), /If the detail shows `apparmor_restrict_unprivileged_userns=1`, install/,
+    'the guide table does not offer the profile on the AppArmor setting alone');
   const guide = read('../docs/onboarding/customer-guide.md');
   const requirements = guide.slice(guide.indexOf('## Host requirements for registered commands'));
   assert.match(requirements.slice(0, requirements.indexOf('macOS and native Windows')), /Git 2\.41 or\s+later/,
