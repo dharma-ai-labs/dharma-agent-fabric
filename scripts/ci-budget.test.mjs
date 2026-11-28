@@ -211,9 +211,7 @@ test('an Ubuntu 24.04 job proves the refusal under the AppArmor restriction and 
 // restriction for the whole system, and list Git 2.41 or later.
 test('the documented AppArmor profile is the file CI installs, and the host requirements list Git 2.41', () => {
   // Line endings are normalised: a Windows checkout may convert them.
-  const read = path => readFileSync(new URL(path, import.meta.url), 'utf8').replace(/
-/g, '
-');
+  const read = path => readFileSync(new URL(path, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   const profile = read('../packaging/apparmor/bwrap-dharma');
   assert.match(profile, /^abi <abi\/4\.0>,\ninclude <tunables\/global>\n\nprofile bwrap-dharma \/usr\/bin\/bwrap flags=\(unconfined\) \{\n {2}userns,\n\}\n$/m);
   assert.ok(profile.endsWith('profile bwrap-dharma /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n'), 'the profile grants userns only');
