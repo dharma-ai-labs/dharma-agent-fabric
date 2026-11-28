@@ -176,7 +176,8 @@ jobs:
   # show this. This job sets the restriction itself, so it does not depend on the image default,
   # proves the typed refusal and its fix line, installs the
   # documented profile packaging/apparmor/bwrap-dharma exactly as the customer guide says, with the
-  # restriction still on, and proves the sandbox usable with the full real-sandbox file.
+  # restriction still on, proves that programs bubblewrap starts get no capabilities and no user
+  # namespaces, and proves the sandbox usable with the full real-sandbox file.
   sandbox-ubuntu-2404-restricted:
     name: Command sandbox (ubuntu-24.04 restricted)
     runs-on: ubuntu-24.04
@@ -234,6 +235,26 @@ jobs:
           sudo install -o root -g root -m 0644 packaging/apparmor/bwrap-dharma /etc/apparmor.d/bwrap-dharma
           sudo apparmor_parser -r /etc/apparmor.d/bwrap-dharma
           test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
+
+      # Any local user can run bubblewrap, so the profile must not hand its user namespaces on. A
+      # program bubblewrap starts, even one that asks for every capability (--cap-add ALL as uid 0),
+      # may use no capability and may not create a user namespace of its own. Each check first
+      # proves the program started, so a bubblewrap failure cannot pass for a denial.
+      - name: Prove programs bubblewrap starts stay restricted
+        shell: bash
+        run: |
+          code=0
+          out=$(/usr/bin/bwrap --unshare-user --unshare-uts --uid 0 --cap-add ALL --ro-bind / / sh -c 'echo started; if hostname dharma-capability-check; then echo capability-used; fi' 2>&1) || code=$?
+          printf '%s\n' "$out"
+          test "$code" = 0
+          grep -qx started <<<"$out"
+          if grep -q capability-used <<<"$out"; then exit 1; fi
+          code=0
+          out=$(/usr/bin/bwrap --unshare-user --ro-bind / / sh -c 'echo started; if unshare --user true; then echo userns-created; fi' 2>&1) || code=$?
+          printf '%s\n' "$out"
+          test "$code" = 0
+          grep -qx started <<<"$out"
+          if grep -q userns-created <<<"$out"; then exit 1; fi
 
       - name: Check the operator sandbox status
         shell: bash

@@ -285,8 +285,9 @@ test('a bubblewrap setup error after the child is reported is also user_namespac
 // Stock Ubuntu 23.10 and later (24.04 included) set kernel.apparmor_restrict_unprivileged_userns=1
 // with no AppArmor profile for bubblewrap. bubblewrap then fails setting up its namespaces, as on a
 // stock 24.04 host: "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted". The fix line
-// names the least-privilege repair, the bwrap-dharma profile for /usr/bin/bwrap only, and says not
-// to lift the restriction for the whole system.
+// names the bwrap-dharma profile, says what it does and does not limit (anyone can run bubblewrap;
+// the programs it starts get no capabilities and no user namespaces), and says not to lift the
+// restriction for the whole system.
 function namespaceHost(settings: Record<string, string>) {
   return (path: string) => {
     if (path === '/proc/sys/kernel/osrelease') return Buffer.from('7.0.0-1018-gcp\n');
@@ -315,7 +316,8 @@ test('the AppArmor user-namespace restriction gets the bwrap-dharma profile fix,
   assert.equal(result.fix, SANDBOX_FIX_APPARMOR_USERNS);
   assert.match(result.fix, /\/etc\/apparmor\.d\/bwrap-dharma/);
   assert.match(result.fix, /sudo apparmor_parser -r \/etc\/apparmor\.d\/bwrap-dharma/);
-  assert.match(result.fix, /\/usr\/bin\/bwrap only/);
+  assert.doesNotMatch(result.fix, /\/usr\/bin\/bwrap only/, 'any local user can run bubblewrap');
+  assert.match(result.fix, /Any local user can run bubblewrap with it; the programs bubblewrap starts get no capabilities and cannot create user namespaces\./);
   assert.match(result.fix, /Do not set kernel\.apparmor_restrict_unprivileged_userns=0/);
   // The status schema caps the fix line at 500 characters.
   assert.ok(result.fix.length <= 500, `fix is ${result.fix.length} characters`);
