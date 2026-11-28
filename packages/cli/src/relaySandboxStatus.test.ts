@@ -117,6 +117,20 @@ test('the --json output is one parser-safe value that matches its schema and not
   }
 });
 
+test('a WSL2 host is reported with its own host reason, wsl2_unqualified, and the --json output matches its schema', async () => {
+  const validate = await validator();
+  assert.ok((HOST_SANDBOX_REFUSAL_REASONS as readonly string[]).includes('wsl2_unqualified'),
+    'wsl2_unqualified is a host reason, not a task-only reason');
+  const fix = (SANDBOX_FIX as Readonly<Record<string, string>>).wsl2_unqualified ?? '';
+  const status = relaySandboxStatus({ usable: false, reason: 'wsl2_unqualified', detail: 'host=wsl2', fix } as unknown as RegisteredCommandSandbox);
+  assert.deepEqual(status, { schema: RELAY_SANDBOX_STATUS_SCHEMA, usable: false, reason: 'wsl2_unqualified', detail: 'host=wsl2', fix });
+  assert.equal(validate(status), true, JSON.stringify(validate.errors));
+  assert.equal(relaySandboxStatusExitCode(status), 1);
+  const text = formatRelaySandboxStatus(status);
+  assert.match(text, /^Command sandbox: refused \(wsl2_unqualified\)\n/);
+  assert.match(text, /pending qualification/);
+});
+
 test('a task-only probe reason is reported as a host probe failure, so the --json output still matches its schema', async () => {
   const validate = await validator();
   const status = relaySandboxStatus(refusal('network_not_denied'));
