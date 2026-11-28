@@ -6,6 +6,7 @@ import { resolve } from 'node:path';
 import {
   PROBE_CHECKS,
   SANDBOX_FIX,
+  SANDBOX_FIX_APPARMOR_USERNS,
   SANDBOX_HOME,
   SANDBOX_POLICY_VERSION,
   parseSandboxStatus,
@@ -279,6 +280,58 @@ test('a bubblewrap setup error after the child is reported is also user_namespac
       stderr: 'bwrap: setting up uid map: Permission denied\n' }) })));
   assert.equal(result.usable ? 'usable' : result.reason, 'user_namespaces_unavailable');
   assert.match(result.usable ? '' : result.detail, /^bwrap: setting up uid map: Permission denied; apparmor_restrict_unprivileged_userns=1/);
+});
+
+// Stock Ubuntu 23.10 and later (24.04 included) set kernel.apparmor_restrict_unprivileged_userns=1
+// with no AppArmor profile for bubblewrap. bubblewrap then fails setting up its namespaces, as on a
+// stock 24.04 host: "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted". The fix line
+// names the least-privilege repair, the bwrap-dharma profile for /usr/bin/bwrap only, and says not
+// to lift the restriction for the whole system.
+function namespaceHost(settings: Record<string, string>) {
+  return (path: string) => {
+    if (path === '/proc/sys/kernel/osrelease') return Buffer.from('7.0.0-1018-gcp\n');
+    if (path === '/usr/bin/bwrap') return Buffer.from('synthetic bubblewrap');
+    const name = path.split('/').at(-1)!;
+    if (name in settings) return Buffer.from(`${settings[name]}\n`);
+    throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+  };
+}
+
+async function refusalOn(settings: Record<string, string>, stderr: string) {
+  const read = namespaceHost(settings);
+  return withState(directory => probeRegisteredCommandSandbox(probeDeps([], { relayStateDirectory: directory,
+    readFile: async (path: string) => read(path),
+    runSandboxed: async () => ({ started: true, exitCode: 1, timedOut: false, stdout: '', stderr }) })));
+}
+
+test('the AppArmor user-namespace restriction gets the bwrap-dharma profile fix, not a system-wide setting', async () => {
+  const result = await refusalOn({ apparmor_restrict_unprivileged_userns: '1', max_user_namespaces: '28082',
+    unprivileged_userns_clone: '1' }, 'bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\n');
+  assert.equal(result.usable, false);
+  if (result.usable) return;
+  assert.equal(result.reason, 'user_namespaces_unavailable');
+  assert.equal(result.detail, 'bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted; '
+    + 'apparmor_restrict_unprivileged_userns=1 max_user_namespaces=28082 unprivileged_userns_clone=1');
+  assert.equal(result.fix, SANDBOX_FIX_APPARMOR_USERNS);
+  assert.match(result.fix, /\/etc\/apparmor\.d\/bwrap-dharma/);
+  assert.match(result.fix, /sudo apparmor_parser -r \/etc\/apparmor\.d\/bwrap-dharma/);
+  assert.match(result.fix, /\/usr\/bin\/bwrap only/);
+  assert.match(result.fix, /Do not set kernel\.apparmor_restrict_unprivileged_userns=0/);
+  // The status schema caps the fix line at 500 characters.
+  assert.ok(result.fix.length <= 500, `fix is ${result.fix.length} characters`);
+});
+
+test('a host with user namespaces turned off keeps the general fix even when AppArmor also restricts them', async () => {
+  for (const settings of [
+    { apparmor_restrict_unprivileged_userns: '1', max_user_namespaces: '0', unprivileged_userns_clone: '1' },
+    { apparmor_restrict_unprivileged_userns: '1', max_user_namespaces: '28082', unprivileged_userns_clone: '0' },
+    { apparmor_restrict_unprivileged_userns: '0', max_user_namespaces: '0', unprivileged_userns_clone: '1' },
+    { max_user_namespaces: '63429' },
+  ]) {
+    const result = await refusalOn(settings, 'bwrap: Creating new namespace failed: No space left on device\n');
+    assert.equal(result.usable ? 'usable' : result.reason, 'user_namespaces_unavailable', JSON.stringify(settings));
+    assert.equal(result.usable ? '' : result.fix, SANDBOX_FIX.user_namespaces_unavailable, JSON.stringify(settings));
+  }
 });
 
 test('a write the probe made outside the worktree that reaches the host fails outside_write_denied', async () => {
