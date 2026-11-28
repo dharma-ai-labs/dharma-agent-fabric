@@ -322,12 +322,13 @@ test('the AppArmor user-namespace restriction gets the bwrap-dharma profile fix,
 });
 
 test('a host with user namespaces turned off keeps the general fix even when AppArmor also restricts them', async () => {
-  for (const settings of [
+  const hosts: Array<Record<string, string>> = [
     { apparmor_restrict_unprivileged_userns: '1', max_user_namespaces: '0', unprivileged_userns_clone: '1' },
     { apparmor_restrict_unprivileged_userns: '1', max_user_namespaces: '28082', unprivileged_userns_clone: '0' },
     { apparmor_restrict_unprivileged_userns: '0', max_user_namespaces: '0', unprivileged_userns_clone: '1' },
     { max_user_namespaces: '63429' },
-  ]) {
+  ];
+  for (const settings of hosts) {
     const result = await refusalOn(settings, 'bwrap: Creating new namespace failed: No space left on device\n');
     assert.equal(result.usable ? 'usable' : result.reason, 'user_namespaces_unavailable', JSON.stringify(settings));
     assert.equal(result.usable ? '' : result.fix, SANDBOX_FIX.user_namespaces_unavailable, JSON.stringify(settings));
