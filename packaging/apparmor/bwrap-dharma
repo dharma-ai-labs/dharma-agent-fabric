@@ -1,0 +1,10 @@
+# Dharma Agent Fabric command sandbox: lets bubblewrap (/usr/bin/bwrap) create user namespaces
+# on hosts where kernel.apparmor_restrict_unprivileged_userns=1 (Ubuntu 23.10 and later).
+# It applies to /usr/bin/bwrap only; every other program keeps the restriction.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap-dharma /usr/bin/bwrap flags=(unconfined) {
+  userns,
+}
