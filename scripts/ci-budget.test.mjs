@@ -240,7 +240,9 @@ test('the documented AppArmor profile is the file CI installs, and the host requ
   const parent = profile.slice(parentStart, childStart);
   const child = profile.slice(childStart);
   assert.match(parent, /^ {2}allow userns,$/m);
-  assert.match(parent, /^ {2}allow px \/\*\* -> &bwrap-dharma\/\/&bwrap-dharma-child,$/m, 'every program bubblewrap starts gets the child profile');
+  // pix, not px: with a stacked target the kernel first looks for a profile that attaches to the
+  // started program and, with px, refuses the exec when there is none; pix falls back to bwrap-dharma.
+  assert.match(parent, /^ {2}allow pix \/\*\* -> &bwrap-dharma\/\/&bwrap-dharma-child,$/m, 'every program bubblewrap starts gets the child profile');
   assert.equal(parent.match(/\b[pcui]?[pcui]?x\b/g)?.length, 1, 'bubblewrap has exactly one exec rule');
   assert.match(child, /^profile bwrap-dharma-child flags=\(attach_disconnected,mediate_deleted\) \{\n/);
   assert.match(child, /^ {2}audit deny capability,$/m, 'the child profile denies every capability');

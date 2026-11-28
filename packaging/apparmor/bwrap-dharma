@@ -23,7 +23,7 @@ profile bwrap-dharma /usr/bin/bwrap flags=(attach_disconnected,mediate_deleted) 
   allow umount,
   allow pivot_root,
   allow dbus,
-  allow px /** -> &bwrap-dharma//&bwrap-dharma-child,
+  allow pix /** -> &bwrap-dharma//&bwrap-dharma-child,
 }
 
 profile bwrap-dharma-child flags=(attach_disconnected,mediate_deleted) {
