@@ -383,7 +383,7 @@ The first approved release establishes the organization's auto-update policy. La
 
 Tasks that name registered commands (acceptance commands such as `repo.test`)
 run them only inside an operating-system sandbox. The relay host must be Linux
-or WSL2 with:
+with:
 
 - bubblewrap 0.6.0 or newer from the distribution, installed at
   `/usr/bin/bwrap` (for example `sudo apt-get install bubblewrap`);
@@ -395,6 +395,11 @@ or WSL2 with:
   `relay_git_isolation_failed`: an older Git cannot read attributes from the
   starting commit, so the relay cannot check the task's changes safely;
 - tasks with network authority `deny`.
+
+WSL2 support for registered commands is pending qualification on a real host.
+Until then a relay on WSL2 refuses tasks that name registered commands with
+`wsl2_unqualified`, before bubblewrap is looked up or any command starts. Tasks
+without registered commands run on WSL2 as before.
 
 ### Ubuntu 23.10 and later: an AppArmor profile for bubblewrap
 
@@ -493,7 +498,8 @@ A refused task ends with one `failed` event with
 
 | Reason | What to do |
 |---|---|
-| `platform_unsupported` | Run the relay on Linux or WSL2. |
+| `platform_unsupported` | Run the relay on Linux. |
+| `wsl2_unqualified` | WSL2 support is pending qualification. Run the relay on a Linux host for tasks that name registered commands. Tasks without registered commands are unaffected. |
 | `bubblewrap_missing` | Install bubblewrap from the distribution. |
 | `bubblewrap_too_old` | Install bubblewrap 0.6.0 or newer. |
 | `bubblewrap_untrusted` | Reinstall bubblewrap so `/usr/bin/bwrap` is root-owned, not setuid and changeable only by root. |

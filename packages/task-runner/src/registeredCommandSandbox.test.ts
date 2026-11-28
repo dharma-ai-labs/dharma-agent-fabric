@@ -497,6 +497,7 @@ test('WSL2 is refused as wsl2_unqualified before bubblewrap is looked up or any 
     assert.equal(result.usable ? 'usable' : result.reason, 'wsl2_unqualified', release);
     if (result.usable) continue;
     assert.equal(result.detail, 'host=wsl2');
+    assert.equal(result.fix, SANDBOX_FIX.wsl2_unqualified);
     assert.match(result.fix, /WSL2/);
     assert.match(result.fix, /pending qualification/);
     assert.match(result.fix, /without registered commands are unaffected/);
@@ -559,7 +560,7 @@ test('admission: tasks without commands pass; network first; then the probe resu
 });
 
 test('every refusal reason has one fix line and the relay start line shows it', () => {
-  const reasons: SandboxRefusalReason[] = ['platform_unsupported', 'bubblewrap_missing', 'bubblewrap_too_old',
+  const reasons: SandboxRefusalReason[] = ['platform_unsupported', 'wsl2_unqualified', 'bubblewrap_missing', 'bubblewrap_too_old',
     'bubblewrap_untrusted', 'user_namespaces_unavailable', 'sandbox_probe_failed', 'network_not_denied'];
   assert.deepEqual(Object.keys(SANDBOX_FIX).sort(), [...reasons].sort());
   for (const reason of reasons) {

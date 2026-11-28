@@ -24,10 +24,13 @@ It is not a general remote shell.
 
 Registered commands are the acceptance commands a task names, including the
 external-effect receipt command. They run code the provider may have written,
-so they run only inside a bubblewrap sandbox on Linux and WSL2. Every other
-host refuses tasks that name them, before the provider starts. There is no
-opt-out: no flag, environment variable, configuration key or policy field turns
-the sandbox off.
+so they run only inside a bubblewrap sandbox on Linux. Every other host
+refuses tasks that name them, before the provider starts. WSL2 is pending
+qualification on a real host: the probe still detects it and still requires
+the Windows interop cut there, but refuses it with `wsl2_unqualified` before
+bubblewrap is looked up. Adding `wsl2` back to `QUALIFIED_HOSTS` in
+`registeredCommandSandbox.ts` re-enables it. There is no opt-out: no flag,
+environment variable, configuration key or policy field turns the sandbox off.
 
 ### Admission
 
@@ -53,7 +56,8 @@ that was already completed and has a stored receipt still returns that receipt.
 
 | Reason | Fix |
 |---|---|
-| `platform_unsupported` | Run the relay on Linux or WSL2. macOS and native Windows refuse. |
+| `platform_unsupported` | Run the relay on Linux. macOS and native Windows refuse. |
+| `wsl2_unqualified` | WSL2 support is pending qualification on a real host. Run the relay on a Linux host for tasks that name registered commands. Tasks without registered commands are unaffected. |
 | `bubblewrap_missing` | Install bubblewrap from the distribution, then restart the relay. |
 | `bubblewrap_too_old` | Install bubblewrap 0.6.0 or newer. |
 | `bubblewrap_untrusted` | Reinstall bubblewrap so `/usr/bin/bwrap` is a root-owned, non-setuid file that only root can change. |
@@ -66,8 +70,9 @@ with the probe result or the reason and fix line.
 
 ### Host requirements
 
-- Linux or WSL2 with bubblewrap 0.6.0 or newer at `/usr/bin/bwrap` (or
-  `/bin/bwrap`), root-owned and not setuid.
+- Linux with bubblewrap 0.6.0 or newer at `/usr/bin/bwrap` (or
+  `/bin/bwrap`), root-owned and not setuid. WSL2 refuses with
+  `wsl2_unqualified` until it is qualified.
 - Unprivileged user namespaces allowed for bubblewrap.
 - Git 2.41 or later for tasks that write `.gitattributes` files. An older Git
   cannot read attributes from the starting commit, so such a task fails closed
@@ -271,7 +276,8 @@ exists; writes outside the worktree fail and writes inside succeed; the `.git`
 pointer is read-only; no inherited socket or file descriptors are open; no
 capabilities remain; no agent sockets are visible; nested user namespaces fail
 (bubblewrap 0.8.0 or newer); and on WSL2, that Windows interop and drives are
-cut. A failed check refuses with `sandbox_probe_failed` and names only the
+cut (kept for when WSL2 is re-enabled; a WSL2 host is refused before the probe
+program runs). A failed check refuses with `sandbox_probe_failed` and names only the
 check, never values.
 
 ### The sandbox in the task receipt

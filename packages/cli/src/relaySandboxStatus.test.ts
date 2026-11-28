@@ -121,8 +121,8 @@ test('a WSL2 host is reported with its own host reason, wsl2_unqualified, and th
   const validate = await validator();
   assert.ok((HOST_SANDBOX_REFUSAL_REASONS as readonly string[]).includes('wsl2_unqualified'),
     'wsl2_unqualified is a host reason, not a task-only reason');
-  const fix = (SANDBOX_FIX as Readonly<Record<string, string>>).wsl2_unqualified ?? '';
-  const status = relaySandboxStatus({ usable: false, reason: 'wsl2_unqualified', detail: 'host=wsl2', fix } as unknown as RegisteredCommandSandbox);
+  const fix = SANDBOX_FIX.wsl2_unqualified;
+  const status = relaySandboxStatus({ usable: false, reason: 'wsl2_unqualified', detail: 'host=wsl2', fix });
   assert.deepEqual(status, { schema: RELAY_SANDBOX_STATUS_SCHEMA, usable: false, reason: 'wsl2_unqualified', detail: 'host=wsl2', fix });
   assert.equal(validate(status), true, JSON.stringify(validate.errors));
   assert.equal(relaySandboxStatusExitCode(status), 1);
