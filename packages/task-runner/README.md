@@ -79,20 +79,60 @@ Ubuntu 23.10 and later set `kernel.apparmor_restrict_unprivileged_userns=1`.
 Ubuntu 24.04 ships no AppArmor profile that lets bubblewrap through, so there
 the probe refuses with `user_namespaces_unavailable`
 (bubblewrap reports, for example, `loopback: Failed RTM_NEWADDR: Operation not
-permitted`). The least-privilege fix is this profile, which allows user
-namespaces for `/usr/bin/bwrap` only. It is `packaging/apparmor/bwrap-dharma` in
-the source repository:
+permitted`). When AppArmor's restriction is the only cause (the detail shows
+`apparmor_restrict_unprivileged_userns=1`, and neither `max_user_namespaces=0`
+nor `unprivileged_userns_clone=0`), the fix is this profile. It is
+`packaging/apparmor/bwrap-dharma` in the source repository.
+
+Any local user or program can run bubblewrap, and with this profile bubblewrap
+can create user namespaces and use capabilities inside them for its own setup.
+Every program bubblewrap starts runs under the stacked child profile
+`bwrap-dharma-child`: it gets no capabilities and cannot create user
+namespaces, even when bubblewrap is asked to keep capabilities (`--cap-add`).
+That fits the relay, which always passes `--cap-drop ALL`. bubblewrap's own
+setup code stays open to every local user. The profile follows AppArmor's
+`bwrap-userns-restrict` profile.
 
 ```text
-# Dharma Agent Fabric command sandbox: lets bubblewrap (/usr/bin/bwrap) create user namespaces
-# on hosts where kernel.apparmor_restrict_unprivileged_userns=1 (Ubuntu 23.10 and later).
-# It applies to /usr/bin/bwrap only; every other program keeps the restriction.
+# Dharma Agent Fabric command sandbox, for hosts where kernel.apparmor_restrict_unprivileged_userns=1
+# (Ubuntu 23.10 and later) and no other AppArmor profile covers /usr/bin/bwrap.
+# Any local user or program can run bubblewrap. bubblewrap may create user namespaces and use
+# capabilities inside them to set up its sandbox. Every program it starts runs under
+# bwrap-dharma-child, stacked on bwrap-dharma: it has no capabilities and cannot create user
+# namespaces, even when bubblewrap is asked to keep capabilities. Modelled on AppArmor's
+# bwrap-userns-restrict profile.
 
 abi <abi/4.0>,
 include <tunables/global>
 
-profile bwrap-dharma /usr/bin/bwrap flags=(unconfined) {
-  userns,
+profile bwrap-dharma /usr/bin/bwrap flags=(attach_disconnected,mediate_deleted) {
+  allow capability,
+  allow file rwlkm /{**,},
+  allow network,
+  allow unix,
+  allow ptrace,
+  allow signal,
+  allow mqueue,
+  allow io_uring,
+  allow userns,
+  allow mount,
+  allow umount,
+  allow pivot_root,
+  allow dbus,
+  allow px /** -> &bwrap-dharma//&bwrap-dharma-child,
+}
+
+profile bwrap-dharma-child flags=(attach_disconnected,mediate_deleted) {
+  allow file rwlkm /{**,},
+  allow network,
+  allow unix,
+  allow ptrace,
+  allow signal,
+  allow mqueue,
+  allow io_uring,
+  allow dbus,
+  allow pix /** -> &bwrap-dharma-child,
+  audit deny capability,
 }
 ```
 
@@ -106,8 +146,10 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap-dharma
 Do not set `kernel.apparmor_restrict_unprivileged_userns=0`: it lifts the
 restriction for every program on the host. The CI job
 `Command sandbox (ubuntu-24.04 restricted)` turns the restriction on, proves
-the refusal, installs this file with these commands and runs the real-sandbox
-suite with `DHARMA_SANDBOX_EXPECT=usable`.
+the refusal, installs this file with these commands, proves that a program
+bubblewrap starts with `--cap-add ALL` as uid 0 cannot set the host name and
+that one cannot run `unshare --user`, and runs the real-sandbox suite with
+`DHARMA_SANDBOX_EXPECT=usable`.
 
 Operators can run the same probe without a relay or a task:
 `dharma relay sandbox status [--json]` calls `detectRegisteredCommandSandbox()`

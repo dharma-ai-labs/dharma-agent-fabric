@@ -138,8 +138,12 @@ no AppArmor profile for bubblewrap. It turns the restriction on; then
 `dharma relay sandbox status --json` must exit 1 with
 `user_namespaces_unavailable`, the AppArmor setting in the detail and the
 `bwrap-dharma` profile in the fix. It installs `packaging/apparmor/bwrap-dharma`
-with the commands the customer guide prints, with the restriction still on;
-then the status must be `usable` and the file must pass with `usable`.
+with the commands the customer guide prints, with the restriction still on.
+Then two programs run through bubblewrap must start and be denied: one started
+with `--cap-add ALL` as uid 0 tries to set the host name, and one tries
+`unshare --user`. Any local user can run bubblewrap, so this proves the profile
+hands neither capabilities nor user namespaces on to the programs bubblewrap
+starts. Then the status must be `usable` and the file must pass with `usable`.
 `scripts/ci-budget.test.mjs` pins every one of these steps, and checks that the
 customer guide and the task-runner README print that profile file verbatim with
 the same commands.
