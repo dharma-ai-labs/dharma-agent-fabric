@@ -49,7 +49,8 @@ export const SANDBOX_FIX: Readonly<Record<SandboxRefusalReason, string>> = Objec
  */
 export const SANDBOX_FIX_APPARMOR_USERNS = 'AppArmor restricts user namespaces on this host. As an administrator, save the '
   + 'bwrap-dharma profile from the customer guide (Host requirements for registered commands) as /etc/apparmor.d/bwrap-dharma, '
-  + 'then run sudo apparmor_parser -r /etc/apparmor.d/bwrap-dharma. It allows user namespaces for /usr/bin/bwrap only. '
+  + 'then run sudo apparmor_parser -r /etc/apparmor.d/bwrap-dharma. Any local user can run bubblewrap with it; the programs '
+  + 'bubblewrap starts get no capabilities and cannot create user namespaces. '
   + 'Do not set kernel.apparmor_restrict_unprivileged_userns=0, which lifts the restriction for every program.';
 
 export type HostLayoutEntry = 'symlink' | 'directory' | 'absent';
