@@ -75,9 +75,9 @@ with the probe result or the reason and fix line.
   "Relay Git after the provider and after a command" below. Stock Ubuntu
   22.04 ships Git 2.34.
 
-Ubuntu 23.10 and later, including 24.04, set
-`kernel.apparmor_restrict_unprivileged_userns=1` and ship no AppArmor profile
-for bubblewrap, so the probe refuses with `user_namespaces_unavailable`
+Ubuntu 23.10 and later set `kernel.apparmor_restrict_unprivileged_userns=1`.
+Ubuntu 24.04 ships no AppArmor profile that lets bubblewrap through, so there
+the probe refuses with `user_namespaces_unavailable`
 (bubblewrap reports, for example, `loopback: Failed RTM_NEWADDR: Operation not
 permitted`). The least-privilege fix is this profile, which allows user
 namespaces for `/usr/bin/bwrap` only. It is `packaging/apparmor/bwrap-dharma` in

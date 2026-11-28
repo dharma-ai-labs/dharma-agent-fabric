@@ -398,8 +398,9 @@ or WSL2 with:
 
 ### Ubuntu 23.10 and later: allow user namespaces for bubblewrap only
 
-These releases set `kernel.apparmor_restrict_unprivileged_userns=1` and ship no
-AppArmor profile for bubblewrap. bubblewrap then cannot set up its namespaces
+These releases set `kernel.apparmor_restrict_unprivileged_userns=1`. Ubuntu
+24.04 ships no AppArmor profile that lets bubblewrap through, so bubblewrap
+cannot set up its namespaces
 (for example `bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`),
 and the relay refuses tasks with `user_namespaces_unavailable`; the detail shows
 `apparmor_restrict_unprivileged_userns=1`. The fix is an AppArmor profile that
@@ -428,7 +429,8 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap-dharma
 dharma relay sandbox status
 ```
 
-The last command must now print `usable`. AppArmor loads the profile again at
+The last command must now print `usable`. If `dharma relay sandbox status`
+already prints `usable`, the host needs no profile. AppArmor loads the profile again at
 every boot. Do not set `kernel.apparmor_restrict_unprivileged_userns=0`: that
 lifts the restriction for every program on the host, not only for bubblewrap.
 CI installs this same file with these same commands on an Ubuntu 24.04 runner
