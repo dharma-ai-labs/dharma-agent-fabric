@@ -172,8 +172,9 @@ jobs:
 
   # Stock Ubuntu 24.04 sets kernel.apparmor_restrict_unprivileged_userns=1 and has no AppArmor
   # profile for bubblewrap, so the sandbox is refused there (bubblewrap cannot set up its
-  # namespaces). The ubuntu-latest image ships a profile for bubblewrap, so it does not show this.
-  # This job turns the restriction on, proves the typed refusal and its fix line, installs the
+  # namespaces). The ubuntu-latest image (26.04) ships a profile for bubblewrap, so it does not
+  # show this. This job sets the restriction itself, so it does not depend on the image default,
+  # proves the typed refusal and its fix line, installs the
   # documented profile packaging/apparmor/bwrap-dharma exactly as the customer guide says, with the
   # restriction still on, and proves the sandbox usable with the full real-sandbox file.
   sandbox-ubuntu-2404-restricted:

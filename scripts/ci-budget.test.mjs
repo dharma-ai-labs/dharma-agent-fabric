@@ -146,9 +146,9 @@ test('an Ubuntu 22.04 job proves the real sandbox, the operator status command a
 });
 
 // Stock Ubuntu 24.04 sets kernel.apparmor_restrict_unprivileged_userns=1 and has no AppArmor
-// profile for bubblewrap, so the sandbox is refused there. The runner images do not show that
-// (ubuntu-latest ships a profile for bubblewrap), so this job turns the restriction on itself,
-// proves the typed refusal, installs the documented profile from the one file the documentation
+// profile for bubblewrap, so the sandbox is refused there. ubuntu-latest (26.04) ships a profile
+// for bubblewrap and does not show that; this job sets the restriction on ubuntu-24.04 itself (so
+// it does not depend on the image's default), proves the typed refusal, installs the documented profile from the one file the documentation
 // prints, and proves the sandbox usable with the full real-sandbox file. Removing the job or
 // weakening a step turns this test red.
 test('an Ubuntu 24.04 job proves the refusal under the AppArmor restriction and the documented profile', () => {
