@@ -206,6 +206,8 @@ test('an Ubuntu 24.04 job proves the refusal under the AppArmor restriction and 
     'a program bubblewrap starts tries to create a user namespace');
   assert.equal(children.run.match(/^test "\$code" = 0$/gm)?.length, 2, 'bubblewrap must start both programs');
   assert.equal(children.run.match(/^grep -qx started <<<"\$out"$/gm)?.length, 2, 'both programs must start');
+  // The AppArmor audit lines are printed as evidence of what the kernel denied.
+  assert.equal(children.run.match(/^sudo dmesg \| awk '\/apparmor=\/' \| tail -n 8$/gm)?.length, 2, 'the step prints the AppArmor audit lines');
   assert.match(children.run, /^if grep -q capability-used <<<"\$out"; then exit 1; fi$/m);
   assert.match(children.run, /^if grep -q userns-created <<<"\$out"; then exit 1; fi$/m);
   assert.doesNotMatch(children.run, /^\s*!/m, 'a negated command does not stop a bash step');

@@ -246,12 +246,14 @@ jobs:
           code=0
           out=$(/usr/bin/bwrap --unshare-user --unshare-uts --uid 0 --cap-add ALL --ro-bind / / sh -c 'echo started; if hostname dharma-capability-check; then echo capability-used; fi' 2>&1) || code=$?
           printf '%s\n' "$out"
+          sudo dmesg | awk '/apparmor=/' | tail -n 8
           test "$code" = 0
           grep -qx started <<<"$out"
           if grep -q capability-used <<<"$out"; then exit 1; fi
           code=0
           out=$(/usr/bin/bwrap --unshare-user --ro-bind / / sh -c 'echo started; if unshare --user true; then echo userns-created; fi' 2>&1) || code=$?
           printf '%s\n' "$out"
+          sudo dmesg | awk '/apparmor=/' | tail -n 8
           test "$code" = 0
           grep -qx started <<<"$out"
           if grep -q userns-created <<<"$out"; then exit 1; fi
