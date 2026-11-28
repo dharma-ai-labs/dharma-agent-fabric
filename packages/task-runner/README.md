@@ -57,12 +57,57 @@ that was already completed and has a stored receipt still returns that receipt.
 | `bubblewrap_missing` | Install bubblewrap from the distribution, then restart the relay. |
 | `bubblewrap_too_old` | Install bubblewrap 0.6.0 or newer. |
 | `bubblewrap_untrusted` | Reinstall bubblewrap so `/usr/bin/bwrap` is a root-owned, non-setuid file that only root can change. |
-| `user_namespaces_unavailable` | Allow unprivileged user namespaces for bubblewrap (an administrator setting), use WSL2 rather than WSL1, and run the relay on the host rather than in a container. |
+| `user_namespaces_unavailable` | Allow unprivileged user namespaces for bubblewrap (an administrator setting), use WSL2 rather than WSL1, and run the relay on the host rather than in a container. When AppArmor's restriction is the only cause (the detail shows `apparmor_restrict_unprivileged_userns=1`, and neither `max_user_namespaces=0` nor `unprivileged_userns_clone=0`), the fix line is `SANDBOX_FIX_APPARMOR_USERNS`: install the `bwrap-dharma` profile below. |
 | `sandbox_probe_failed` | The sandbox started but a policy check failed. Run the relay on a supported host and report the named check. |
 | `network_not_denied` | Give tasks that name registered commands the network authority `deny`. |
 
 The relay also writes one `registered_command_sandbox` line to its log at start,
 with the probe result or the reason and fix line.
+
+### Host requirements
+
+- Linux or WSL2 with bubblewrap 0.6.0 or newer at `/usr/bin/bwrap` (or
+  `/bin/bwrap`), root-owned and not setuid.
+- Unprivileged user namespaces allowed for bubblewrap.
+- Git 2.41 or later for tasks that write `.gitattributes` files. An older Git
+  cannot read attributes from the starting commit, so such a task fails closed
+  with `relay_git_isolation_failed` (reason `attributes_changed`); see
+  "Relay Git after the provider and after a command" below. Stock Ubuntu
+  22.04 ships Git 2.34.
+
+Ubuntu 23.10 and later, including 24.04, set
+`kernel.apparmor_restrict_unprivileged_userns=1` and ship no AppArmor profile
+for bubblewrap, so the probe refuses with `user_namespaces_unavailable`
+(bubblewrap reports, for example, `loopback: Failed RTM_NEWADDR: Operation not
+permitted`). The least-privilege fix is this profile, which allows user
+namespaces for `/usr/bin/bwrap` only. It is `packaging/apparmor/bwrap-dharma` in
+the source repository:
+
+```text
+# Dharma Agent Fabric command sandbox: lets bubblewrap (/usr/bin/bwrap) create user namespaces
+# on hosts where kernel.apparmor_restrict_unprivileged_userns=1 (Ubuntu 23.10 and later).
+# It applies to /usr/bin/bwrap only; every other program keeps the restriction.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap-dharma /usr/bin/bwrap flags=(unconfined) {
+  userns,
+}
+```
+
+Save it as `bwrap-dharma`, then install and load it as an administrator:
+
+```text
+sudo install -o root -g root -m 0644 bwrap-dharma /etc/apparmor.d/bwrap-dharma
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-dharma
+```
+
+Do not set `kernel.apparmor_restrict_unprivileged_userns=0`: it lifts the
+restriction for every program on the host. The CI job
+`Command sandbox (ubuntu-24.04 restricted)` turns the restriction on, proves
+the refusal, installs this file with these commands and runs the real-sandbox
+suite with `DHARMA_SANDBOX_EXPECT=usable`.
 
 Operators can run the same probe without a relay or a task:
 `dharma relay sandbox status [--json]` calls `detectRegisteredCommandSandbox()`
