@@ -107,22 +107,42 @@ bubblewrap. It is controlled by `DHARMA_SANDBOX_EXPECT`:
   nested user namespaces fail; a detached process stops at the timeout; and
   the relay's Git still reports a write outside the signed paths and runs no
   filter from global configuration, no repository-configured filter that a
-  task-written `.gitattributes` assigns, and no hook the task wrote;
+  task-written `.gitattributes` assigns, and no hook the task wrote. The two
+  `.gitattributes` cases expect the task to complete on Git 2.41 or later and
+  to fail closed (`relay_git_isolation_failed`, `attributes_changed`) on an
+  older Git;
 - `refused`: the probe must return `user_namespaces_unavailable` with the
   host's user-namespace setting in its detail, and a task that names registered
   commands must be refused before the provider, with no command run.
 
 The Linux CI leg installs bubblewrap and runs validation with `usable` on the
 image's default user-namespace settings. It then sets
-`user.max_user_namespaces=0` and runs the file with `refused`. (On the current
-runner image the AppArmor restriction alone does not stop bubblewrap.)
+`user.max_user_namespaces=0` and runs the file with `refused`. (The
+ubuntu-latest image, Ubuntu 26.04, ships an AppArmor profile for bubblewrap, so
+the AppArmor restriction alone does not stop bubblewrap there.)
 A separate `Command sandbox (ubuntu-22.04)` job repeats the same preparation,
 the file with `usable` and the refusal proof on Ubuntu 22.04, whose bubblewrap
-(0.6) runs without `--disable-userns`. It builds once and runs only these
-steps, and it also runs `dharma relay sandbox status --json`: on the usable host
-it must report `usable` and exit 0, on the restricted host it must exit 1 with
+(0.6) runs without `--disable-userns`. Before the sandbox steps it installs the
+distribution's Git (the newest `git` and `git-man` that `apt-cache madison`
+lists from outside a PPA, checked to be 2.34), because the runner image adds a
+newer Git from the git-core PPA and stock Ubuntu 22.04 has Git 2.34; so the
+job proves the fail-closed `.gitattributes` result a stock host gives. It builds
+once and runs only these steps, and it also runs
+`dharma relay sandbox status --json`: on the usable host it must report
+`usable` and exit 0, on the restricted host it must exit 1 with
 `user_namespaces_unavailable`, and neither run may leave a Dharma home behind.
-`scripts/ci-budget.test.mjs` pins every one of these steps.
+
+A `Command sandbox (ubuntu-24.04 restricted)` job stands for a stock Ubuntu
+24.04 host, which sets `kernel.apparmor_restrict_unprivileged_userns=1` and has
+no AppArmor profile for bubblewrap. It turns the restriction on; then
+`dharma relay sandbox status --json` must exit 1 with
+`user_namespaces_unavailable`, the AppArmor setting in the detail and the
+`bwrap-dharma` profile in the fix. It installs `packaging/apparmor/bwrap-dharma`
+with the commands the customer guide prints, with the restriction still on;
+then the status must be `usable` and the file must pass with `usable`.
+`scripts/ci-budget.test.mjs` pins every one of these steps, and checks that the
+customer guide and the task-runner README print that profile file verbatim with
+the same commands.
 
 A Linux CI pass is not WSL2 proof. WSL2 hosts, including the Windows interop
 cut, still need a recorded qualification run on a real host.
