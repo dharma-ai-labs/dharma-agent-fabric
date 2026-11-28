@@ -104,7 +104,7 @@ test('an Ubuntu 22.04 job proves the real sandbox, the operator status command a
   const distroGit = step('Use the distribution Git');
   assert.equal(distroGit.shell, 'bash');
   for (const line of [
-    `distro=$(apt-cache madison git | awk -F'|' '$3 !~ /launchpadcontent/ { gsub(/ /, "", $2); print $2; exit }')`,
+    `distro=$(apt-cache madison git | awk -F'|' '$3 !~ /launchpadcontent/ && !found { gsub(/ /, "", $2); print $2; found = 1 }')`,
     'test -n "$distro"',
     'sudo apt-get install -y --no-install-recommends --allow-downgrades "git=$distro" "git-man=$distro"',
     "git --version | grep -E '^git version 2\\.34\\.'",
@@ -210,7 +210,11 @@ test('an Ubuntu 24.04 job proves the refusal under the AppArmor restriction and 
 // print it verbatim with the same install and load commands that CI runs, say not to lift the
 // restriction for the whole system, and list Git 2.41 or later.
 test('the documented AppArmor profile is the file CI installs, and the host requirements list Git 2.41', () => {
-  const profile = readFileSync(new URL('../packaging/apparmor/bwrap-dharma', import.meta.url), 'utf8');
+  // Line endings are normalised: a Windows checkout may convert them.
+  const read = path => readFileSync(new URL(path, import.meta.url), 'utf8').replace(/
+/g, '
+');
+  const profile = read('../packaging/apparmor/bwrap-dharma');
   assert.match(profile, /^abi <abi\/4\.0>,\ninclude <tunables\/global>\n\nprofile bwrap-dharma \/usr\/bin\/bwrap flags=\(unconfined\) \{\n {2}userns,\n\}\n$/m);
   assert.ok(profile.endsWith('profile bwrap-dharma /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n'), 'the profile grants userns only');
   const install = workflow.jobs['sandbox-ubuntu-2404-restricted'].steps
@@ -220,14 +224,14 @@ test('the documented AppArmor profile is the file CI installs, and the host requ
   assert.ok(install.includes(commands[0].replace(' bwrap-dharma ', ' packaging/apparmor/bwrap-dharma ')), 'CI installs the repository file');
   assert.ok(install.includes(commands[1]), 'CI loads the profile as documented');
   for (const path of ['../docs/onboarding/customer-guide.md', '../packages/task-runner/README.md']) {
-    const text = readFileSync(new URL(path, import.meta.url), 'utf8');
+    const text = read(path);
     assert.ok(text.includes(profile.trimEnd()), `${path} prints packaging/apparmor/bwrap-dharma verbatim`);
     assert.ok(text.includes('packaging/apparmor/bwrap-dharma'), `${path} names the profile file`);
     for (const command of commands) assert.ok(text.includes(command), `${path} documents: ${command}`);
     assert.match(text, /Do not set\s+`kernel\.apparmor_restrict_unprivileged_userns=0`/, `${path} warns against the system-wide setting`);
     assert.match(text, /Git 2\.41 or\s+later/, `${path} lists Git 2.41 or later`);
   }
-  const guide = readFileSync(new URL('../docs/onboarding/customer-guide.md', import.meta.url), 'utf8');
+  const guide = read('../docs/onboarding/customer-guide.md');
   const requirements = guide.slice(guide.indexOf('## Host requirements for registered commands'));
   assert.match(requirements.slice(0, requirements.indexOf('macOS and native Windows')), /Git 2\.41 or\s+later/,
     'Git 2.41 or later is in the host requirement list');
