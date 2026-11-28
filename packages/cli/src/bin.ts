@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { fileURLToPath } from 'node:url';
-import { CLI_USAGE } from './usage.js';
+import { CLI_USAGE, printsGlobalUsage } from './usage.js';
 import {
   findSupportedNodeRuntime,
   isSupportedNodeVersion,
@@ -27,7 +27,7 @@ function sessionStartOptions(argv: string[]): { dryRun: boolean; sessionId?: str
   }
   return { dryRun, ...(sessionId === undefined ? {} : { sessionId }) };
 }
-if (args.includes('--help') || args.includes('-h')) {
+if (printsGlobalUsage(args)) {
   process.stdout.write(`${CLI_USAGE}\n`);
 } else if (!isSupportedNodeVersion(process.versions.node)) {
   let failure = '';
