@@ -363,6 +363,20 @@ test('the submitted cases hold whatever order they run in, including after a dec
   assert.match(acceptance, /guided-check organization[^.]*TC-3 and TC-5/, 'acceptance observes TC-3 and TC-5 after writes, in the guided-check organization');
 });
 
+test('the reviewer guide says how an expected output is read against ChatGPT\'s reply', () => {
+  // The expected outputs name fields of the tool's return. In our ChatGPT runs
+  // the reply left some of them out, so the guide records the pass rule.
+  const beforeStart = guide.slice(guide.indexOf('## Before you start'), guide.indexOf('## Run order'));
+  const bullet = (beforeStart.split(/\n(?=- )/).find(item => item.startsWith('- Each expected output names')) ?? '').replace(/\s+/g, ' ');
+  assert.ok(bullet, 'REVIEWER_GUIDE.md "Before you start" has a bullet on reading expected outputs');
+  assert.match(bullet, /names fields of the tool's return/, 'an expected output names the tool return');
+  assert.match(bullet, /ChatGPT's reply can leave out some named fields/, 'the reply may leave out named fields');
+  assert.match(bullet, /OAuth scopes in TC-1/, 'records the TC-1 observation');
+  assert.match(bullet, /agent keys in TC-2 on mobile/, 'records the TC-2 mobile observation');
+  assert.match(bullet, /`validation_results` and `capsule_hash` in TC-4/, 'records the TC-4 observation');
+  assert.match(bullet, /passes when ChatGPT calls the named tool once and nothing it shows contradicts a named field/, 'states the pass rule');
+});
+
 test('the pre-round check sees every conversation, including one the reviewer created', () => {
   // A developer sees only its own conversations, but an org_admin sees all of
   // them, so the operator readback catches a reviewer-created conversation.
