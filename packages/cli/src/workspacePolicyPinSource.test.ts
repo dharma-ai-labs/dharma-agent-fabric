@@ -7,9 +7,9 @@ import {runInNewContext} from 'node:vm';
 import test from 'node:test';
 import ts from 'typescript';
 import {loadOrganizationPolicy, type OrganizationPolicy} from '@dharma-ai-labs/agent-fabric-policy';
-import {signCanonicalObject} from '@dharma-ai-labs/agent-fabric-contracts';
-import {loadDeviceEnrollmentAnchor, loadOrCreateDeviceIdentity, saveDeviceEnrollmentAnchor,
-  type DeviceConfig, type SecureSecretStore} from '@dharma-ai-labs/agent-fabric-relay-client';
+import {signCanonicalObject, type TrustedServerSigningKeyset} from '@dharma-ai-labs/agent-fabric-contracts';
+import {loadDeviceConfig, loadDeviceEnrollmentAnchor, loadOrCreateDeviceIdentity, recoverDeviceEnrollmentConsistency,
+  saveDeviceConfig, saveDeviceEnrollmentAnchor, type DeviceConfig, type SecureSecretStore} from '@dharma-ai-labs/agent-fabric-relay-client';
 import {currentBootstrapHostScope} from './bootstrapHostScope.js';
 import {applyServerEvidencePolicy, materializeWorkspacePolicy, pathExistsOrThrow} from './index.js';
 
@@ -54,7 +54,21 @@ function memoryStore(): SecureSecretStore {
 
 const publicKeyOf = (key: {publicKey: KeyObject}) => key.publicKey.export({format: 'jwk'}).x!;
 
-async function fixture(t: {after(fn: () => Promise<void>): void}, options: {anchored?: boolean} = {}) {
+type Signer = {publicKey: KeyObject; privateKey: KeyObject};
+// A server signing keyset signed by `signer`, with the signer's key as its only active key.
+function signedKeyset(signer: Signer, organizationId: string, generation: number, issuedAt: number) {
+  const now = Date.now(), unsigned = {schema: 'dharma.server-signing-keyset/v1' as const, organizationId, generation,
+    keys: [{keyVersion: 'kms/1', publicKeyEd25519: publicKeyOf(signer), status: 'active' as const,
+      notBefore: new Date(now - 90 * DAY).toISOString(), notAfter: new Date(now + 300 * DAY).toISOString()}],
+    signedByKeyVersion: 'kms/1', issuedAt: new Date(issuedAt).toISOString(), expiresAt: new Date(now + 20 * DAY).toISOString()};
+  return {...unsigned, signature: signCanonicalObject(unsigned, signer.privateKey)} as TrustedServerSigningKeyset;
+}
+
+// keysetAhead: device.json holds keyset generation 1 and the anchor holds generation 2. An interrupted keyset
+// install leaves this state, because the anchor is its write-ahead record. With 'attacker', another key signed
+// generation 2.
+async function fixture(t: {after(fn: () => Promise<void>): void},
+  options: {anchored?: boolean; keysetAhead?: 'server' | 'attacker'} = {}) {
   const root = await fs.realpath(await fs.mkdtemp(resolve(tmpdir(), 'dharma-policy-pin-')));
   t.after(() => fs.rm(root, {recursive: true, force: true}));
   const workspace = resolve(root, 'workspace'), home = resolve(root, 'home');
@@ -66,10 +80,15 @@ async function fixture(t: {after(fn: () => Promise<void>): void}, options: {anch
   const identity = await loadOrCreateDeviceIdentity({hqUrl, organizationId, store});
   const enrolled: DeviceConfig = {schema: 'dharma.device-config/v1', hqUrl, organizationId, deviceId: randomUUID(),
     deviceName: 'Synthetic', platform: 'linux', publicKeyEd25519: identity.publicKeyEd25519,
-    serverPublicKeyEd25519: publicKeyOf(server), relayUrl: 'wss://relay.example', enrolledAt: new Date().toISOString()};
-  if (options.anchored !== false) await saveDeviceEnrollmentAnchor({config: enrolled, store});
-  // What device.json holds now. A test rewrites it as an attacker would.
-  let config: DeviceConfig = structuredClone(enrolled);
+    serverPublicKeyEd25519: publicKeyOf(server), relayUrl: 'wss://relay.example', enrolledAt: new Date().toISOString(),
+    ...(options.keysetAhead ? {serverSigningKeyset: signedKeyset(server, organizationId, 1, Date.now() - 2 * DAY)} : {})};
+  const anchoredConfig: DeviceConfig = options.keysetAhead ? {...enrolled, serverSigningKeyset:
+    signedKeyset(options.keysetAhead === 'server' ? server : attacker, organizationId, 2, Date.now() - DAY)} : enrolled;
+  if (options.anchored !== false) await saveDeviceEnrollmentAnchor({config: anchoredConfig, store});
+  // device.json on disk. A test rewrites it as an attacker would.
+  const configFile = resolve(home, 'device.json');
+  await fs.mkdir(home, {recursive: true});
+  await saveDeviceConfig(configFile, enrolled);
   const item = {workspaceId: WORKSPACE, organizationId, name: 'demo', path: workspace,
     routeHash: `sha256:${'a'.repeat(64)}`, repositoryRemoteHash: `sha256:${'b'.repeat(64)}`, status: 'active'};
   const policyPath = resolve(workspace, '.dharma', 'approved-policy.json');
@@ -79,7 +98,10 @@ async function fixture(t: {after(fn: () => Promise<void>): void}, options: {anch
   const compiled = await compile({
     structuredClone, resolve, Date, currentBootstrapHostScope, pathExistsOrThrow, loadOrganizationPolicy,
     applyServerEvidencePolicy, dharmaHome: () => home,
-    readDeviceConfig: async () => structuredClone(config),
+    readDeviceConfig: () => loadDeviceConfig(configFile),
+    configPath: () => configFile,
+    recoverDeviceEnrollmentConsistency: (input: Parameters<typeof recoverDeviceEnrollmentConsistency>[0]) =>
+      recoverDeviceEnrollmentConsistency({...input, store}),
     registry: async () => [item],
     reconcileWorkspaceRegistration: () => item,
     assertWorkspaceAuthorizationCurrent: async () => {replayChecks += 1;},
@@ -111,8 +133,9 @@ async function fixture(t: {after(fn: () => Promise<void>): void}, options: {anch
       new Date(window.issuedAt + 1));
   const write = (policy: OrganizationPolicy) => fs.writeFile(policyPath, JSON.stringify(policy));
   return {server, attacker, organizationId, item, base, policyPath, statePath, materialized, envelope, current, expired,
-    signedPolicy, write, replayChecks: () => replayChecks,
-    rewriteConfigPin: (key: {publicKey: KeyObject}) => {config = {...config, serverPublicKeyEd25519: publicKeyOf(key)};},
+    signedPolicy, write, replayChecks: () => replayChecks, anchoredConfig, deviceConfig: () => loadDeviceConfig(configFile),
+    rewriteConfigPin: async (key: {publicKey: KeyObject}) =>
+      saveDeviceConfig(configFile, {...await loadDeviceConfig(configFile), serverPublicKeyEd25519: publicKeyOf(key)}),
     load: () => compiled.loadVerifiedWorkspacePolicy!(policyPath, WORKSPACE) as Promise<OrganizationPolicy>,
     sync: (authorization: unknown) => compiled.syncWorkspacePolicyHoldingRefreshLock!({
       registerWorkspace: async () => ({ok: true, organizationId, organizationPolicyAuthorization: authorization,
@@ -122,7 +145,7 @@ async function fixture(t: {after(fn: () => Promise<void>): void}, options: {anch
 
 test('the policy sync verifies the server authorization with the anchored pin, not a rewritten config pin', async t => {
   const f = await fixture(t);
-  f.rewriteConfigPin(f.attacker);
+  await f.rewriteConfigPin(f.attacker);
   await assert.rejects(f.sync(f.envelope(f.attacker, 'content', f.current())), /does not match the secure enrollment anchor/);
   assert.deepEqual(f.materialized, [], 'nothing is verified or written under a pin the anchor does not hold');
 });
@@ -135,7 +158,7 @@ test('the policy sync passes the anchored pin when the config agrees with the an
 
 test('a content policy signed under a rewritten config pin is refused', async t => {
   const f = await fixture(t);
-  f.rewriteConfigPin(f.attacker);
+  await f.rewriteConfigPin(f.attacker);
   await f.write(f.signedPolicy(f.attacker, 'content'));
   await assert.rejects(f.load(), /does not match the secure enrollment anchor/);
 });
@@ -154,7 +177,7 @@ test('a no-content policy has its server authorization signature verified', asyn
 
 test('a no-content policy signed under a rewritten config pin is refused', async t => {
   const f = await fixture(t);
-  f.rewriteConfigPin(f.attacker);
+  await f.rewriteConfigPin(f.attacker);
   await f.write(f.signedPolicy(f.attacker, 'local'));
   await assert.rejects(f.load(), /does not match the secure enrollment anchor/);
 });
@@ -203,4 +226,41 @@ test('a local policy that never had a server authorization still loads unchanged
   const f = await fixture(t, {anchored: false});
   await f.write(f.base);
   assert.deepEqual(await f.load(), JSON.parse(JSON.stringify(f.base)));
+});
+
+// An interrupted keyset install leaves the anchor one keyset generation ahead of device.json, with the same pin.
+// Session open completes the install. The policy check runs before session open, so it must not strand the relay.
+test('a policy loads when an interrupted keyset install left the anchor one generation ahead, and the install completes', async t => {
+  const f = await fixture(t, {keysetAhead: 'server'});
+  await f.write(f.signedPolicy(f.server, 'content'));
+  const loaded = await f.load();
+  assert.equal(loaded.evidence.automaticDisclosure?.mode, 'customer_authorized_content');
+  assert.deepEqual((await f.deviceConfig()).serverSigningKeyset, f.anchoredConfig.serverSigningKeyset);
+});
+
+test('a no-content policy loads when the anchor is one keyset generation ahead of device.json', async t => {
+  const f = await fixture(t, {keysetAhead: 'server'});
+  await f.write(f.signedPolicy(f.server, 'local'));
+  assert.equal((await f.load()).serverAuthorization?.policy.revision, 'signed-rev');
+});
+
+test('the policy sync passes the anchored pin when the anchor is one keyset generation ahead of device.json', async t => {
+  const f = await fixture(t, {keysetAhead: 'server'});
+  await f.sync(f.envelope(f.server, 'content', f.current()));
+  assert.deepEqual(f.materialized, [{serverPublicKeyEd25519: publicKeyOf(f.server)}]);
+});
+
+test('an anchor keyset ahead of device.json that the pinned server key did not sign is still refused', async t => {
+  const f = await fixture(t, {keysetAhead: 'attacker'});
+  await f.write(f.signedPolicy(f.server, 'content'));
+  await assert.rejects(f.load(), /keyset installation could not be verified\. Run dharma login again\./);
+  assert.equal((await f.deviceConfig()).serverSigningKeyset?.generation, 1, 'device.json keeps its keyset');
+});
+
+test('a rewritten config pin is refused even when the anchor is one keyset generation ahead', async t => {
+  const f = await fixture(t, {keysetAhead: 'server'});
+  await f.rewriteConfigPin(f.attacker);
+  await f.write(f.signedPolicy(f.attacker, 'content'));
+  await assert.rejects(f.load(), /does not match the secure enrollment anchor/);
+  assert.equal((await f.deviceConfig()).serverSigningKeyset?.generation, 1, 'nothing is completed under a rewritten pin');
 });
