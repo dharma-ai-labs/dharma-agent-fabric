@@ -38,12 +38,12 @@ const lockCodes = ['connection_anchor_lock_invalid', 'connection_anchor_busy', '
   'connection_anchor_lock_unavailable', 'connection_anchor_lock_cleanup_unconfirmed', 'device_signing_control_unavailable',
   'connection_anchor_lock_flush_failed'];
 
-async function observedFailure(error: Error) {
+async function observedFailure(error: Error, stage: RepositoryRelayStage = 'session_open') {
   const controller = new AbortController(), events: unknown[] = [];
   let ticks = 0;
   await runRegisteredRepositoryRelays({signal:controller.signal,
     list:async()=>[{workspaceId:'workspace_a',policyPath:'/a/.dharma/approved-policy.json'}],
-    run:()=>withRepositoryRelayStage('session_open',async()=>{throw error;}),
+    run:()=>withRepositoryRelayStage(stage,async()=>{throw error;}),
     observe:event=>{events.push(event);},now:()=>0,
     wait:async()=>{await Promise.resolve();await Promise.resolve();if(++ticks===4)controller.abort();}});
   return events;
@@ -137,6 +137,7 @@ const openFailures: Array<[string, () => Error]> = [
   ['connection_trust_requires_recovery', () => Error('Device configuration does not match the secure enrollment anchor. Run dharma login again.')],
   ['connection_trust_requires_recovery', () => Error('Protected enrollment anchor is corrupt.')],
   ['connection_trust_requires_recovery', () => Error('Device enrollment is not anchored in secure storage. Run dharma login again.')],
+  ['connection_trust_requires_recovery', () => Error('Interrupted server signing keyset installation could not be verified. Run dharma login again.')],
   ['connection_identity_store_unavailable', () => Object.assign(Error('Windows Credential Manager fresh read failed: read_response_invalid.'),
     {code: 'read_response_invalid'})],
   ['connection_identity_store_busy', () => Object.assign(Error('Windows Credential Manager fresh read failed: read_timeout.'),
@@ -198,6 +199,41 @@ test('open error forms are classified only at session_open', async () => {
       observe:event=>{events.push(event);},now:()=>0,
       wait:async()=>{await Promise.resolve();await Promise.resolve();if(++ticks===4)controller.abort();}});
     assert.deepEqual(events, [{workspaceId:'workspace_a',at:AT0,code:'repository_relay_failed',stage,category:'unexpected'}]);
+  }
+});
+
+// The workspace policy check reads the secure enrollment anchor before session open. Its anchor refusals keep the
+// recovery code session open gives them, and a policy file whose server authorization was removed has its own code.
+const policyVerificationFailures: Array<[string, string]> = [
+  ['connection_trust_requires_recovery', 'Device configuration does not match the secure enrollment anchor. Run dharma login again.'],
+  ['connection_trust_requires_recovery', 'Device enrollment is not anchored in secure storage. Run dharma login again.'],
+  ['connection_trust_requires_recovery', 'Protected enrollment anchor is corrupt.'],
+  ['connection_trust_requires_recovery', 'Interrupted server signing keyset installation could not be verified. Run dharma login again.'],
+  ['workspace_policy_authorization_missing', 'Workspace policy lost its server authorization. Run dharma workspace sync again.'],
+];
+
+for (const [failureCode, message] of policyVerificationFailures) {
+  test(`a policy verification that fails with "${message.slice(0, 48)}" records ${failureCode}`, async () => {
+    const validate = await validator('local-repository-relay-failure'), at = new Date().toISOString();
+    const mtime = Date.parse(at) - 1000;
+    const events = await observedFailure(Error(message), 'policy_verification');
+    assert.deepEqual(events, [{workspaceId:'workspace_a',at:AT0,code:'repository_relay_failed',stage:'policy_verification',
+      category:'unexpected',failureCode}]);
+    const value = repositoryRelayFailureReceipt(events[0] as Parameters<typeof repositoryRelayFailureReceipt>[0],
+      {organizationId: 'org_a', deviceId: 'device_a', pid: 50, relayPidMtimeMs: mtime, relayPidCtimeMs: mtime}, at);
+    assert.equal(validate(value), true, JSON.stringify(validate.errors));
+    assert.deepEqual(currentRepositoryRelayFailure({receipt: value, organizationId: 'org_a', deviceId: 'device_a',
+      workspaceId: 'workspace_a', pid: 50, relayPidMtimeMs: mtime, relayPidCtimeMs: mtime, lastSuccessfulPollAt: null,
+      now: Date.parse(at) + 1000}), {at, stage: 'policy_verification', category: 'unexpected', failureCode});
+  });
+}
+
+test('a policy verification error outside those forms keeps no failure code', async () => {
+  for (const message of ['Workspace policy does not match an enrolled organization and workspace.',
+    'Device configuration does not match the secure enrollment anchor. Run dharma login again. C:/Users/someone/.secret',
+    'Workspace policy lost its server authorization']) {
+    assert.deepEqual(await observedFailure(Error(message), 'policy_verification'), [{workspaceId:'workspace_a',at:AT0,
+      code:'repository_relay_failed',stage:'policy_verification',category:'unexpected'}]);
   }
 });
 
