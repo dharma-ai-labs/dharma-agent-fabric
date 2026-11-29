@@ -384,6 +384,8 @@ export interface ProbeDependencies {
   execPath: string;
   homedir: () => string;
   relayPid: number;
+  /** The relay's environment, read only for WSL signals. Defaults to process.env. */
+  env?: Readonly<Record<string, string | undefined>>;
   lstat: (path: string) => Promise<FileStats>;
   readlink: (path: string) => Promise<string>;
   realpath: (path: string) => Promise<string>;
