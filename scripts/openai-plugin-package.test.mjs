@@ -7,12 +7,14 @@
 // or app references (`apps` / `.app.json`). No network or credentials.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
+import { parse as parseYaml } from 'yaml';
 
 const root = resolve(import.meta.dirname, '..');
 const pluginDir = resolve(root, 'plugins/dharma-agent-fabric');
@@ -61,7 +63,7 @@ function pngSize(bytes) {
 function build(args) {
   const dir = mkdtempSync(join(tmpdir(), 'openai-plugin-package-'));
   const out = join(dir, 'package.zip');
-  const result = spawnSync(process.execPath, [script, '--out', out, ...args], { encoding: 'utf8' });
+  const result = spawnSync(process.execPath, [script, '--out', out, ...args], { encoding: 'utf8', windowsHide: true });
   const zip = existsSync(out) ? readFileSync(out) : null;
   rmSync(dir, { recursive: true, force: true });
   return { ...result, zip };
@@ -209,4 +211,65 @@ test('the validator rejects hooks, app references, missing icons and wrong case 
   const withoutRootManifest = new Map(good);
   withoutRootManifest.delete('plugin.json');
   assert.match(problems(withoutRootManifest), /plugin\.json/);
+});
+
+// The cleaned Dharma mark: the Claude plugin icon without the faint four-point
+// sparkle in its bottom-right corner, 512x512 PNG with no metadata chunks.
+const CLEAN_MARK_SHA256 = 'f1d79f6db7d1d4a9dac4fefa72d87c08cb47f0fab1660562fbe5632598968c97';
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+
+test('logo and composerIcon are the cleaned Dharma mark, not the icon with the sparkle', () => {
+  const claudeIcon = readFileSync(resolve(root, 'plugins/claude/dharma-agent-fabric/assets/logo.png'));
+  for (const field of ['logo', 'composerIcon']) {
+    const bytes = readFileSync(resolve(pluginDir, codexManifest.interface[field]));
+    assert.equal(sha256(bytes), CLEAN_MARK_SHA256, `${field} is the cleaned mark`);
+    assert.notEqual(sha256(bytes), sha256(claudeIcon), `${field} is not the Claude plugin icon, which carries the sparkle`);
+  }
+});
+
+test('placeholders are allowed only in the review cases, never in a public field', async () => {
+  const { buildPluginPackage, validatePluginPackage } = await loadPackager();
+  const good = buildPluginPackage({ pluginDir, submission });
+  const manifest = JSON.parse(good.get('plugin.json').toString('utf8'));
+  delete manifest.extensions['com.openai'].review.test_cases;
+  assert.doesNotMatch(JSON.stringify(manifest), /\{\{/, 'the committed manifest has no placeholder outside the review cases');
+  assert.doesNotMatch(good.get('mcp.json').toString('utf8'), /\{\{/);
+
+  const withManifest = edit => {
+    const edited = JSON.parse(good.get('plugin.json').toString('utf8'));
+    edit(edited);
+    return new Map([...good, ['plugin.json', Buffer.from(JSON.stringify(edited))]]);
+  };
+  const draftProblems = entries => validatePluginPackage(entries, { allowPlaceholders: true }).join('\n');
+  assert.match(draftProblems(withManifest(edited => { edited.extensions['com.openai'].interface.longDescription = 'See {{REVIEWER_ORG_ID}}'; })),
+    /placeholder \{\{REVIEWER_ORG_ID\}\} outside the review cases/);
+  assert.match(draftProblems(withManifest(edited => { edited.description = '{{PUBLIC_DESCRIPTION}}'; })), /outside the review cases/);
+  const mcp = JSON.parse(good.get('mcp.json').toString('utf8'));
+  Object.values(mcp.mcpServers)[0].url = 'https://{{MCP_HOST}}/mcp';
+  assert.match(draftProblems(new Map([...good, ['mcp.json', Buffer.from(JSON.stringify(mcp))]])), /mcp\.json[^\n]*placeholder/);
+
+  const result = build(['--allow-placeholders']);
+  assert.equal(result.status, 0, result.stderr);
+  const summary = JSON.parse(result.stdout);
+  assert.equal(summary.draft, true);
+  assert.ok(summary.reviewPlaceholders.includes('REVIEWER_ORG_ID'), 'the draft names the placeholders the private copy supplies');
+});
+
+test('CI builds the draft plugin ZIP and keeps it as a workflow artifact', () => {
+  const workflow = parseYaml(readFileSync(resolve(root, '.github/workflows/ci.yml'), 'utf8'));
+  const job = workflow.jobs['openai-plugin-package'];
+  assert.ok(job, 'ci.yml has an openai-plugin-package job');
+  assert.equal(job['runs-on'], 'ubuntu-latest');
+  const buildStep = job.steps.find(step => /node scripts\/openai-plugin-package\.mjs /.test(step.run ?? ''));
+  assert.ok(buildStep, 'the job runs the packager');
+  assert.match(buildStep.run, /--allow-placeholders/, 'public CI has no reviewer values, so it builds the draft');
+  const out = /--out (\S+)/.exec(buildStep.run)?.[1];
+  assert.ok(out, 'the packager writes to a named file');
+  const upload = job.steps.find(step => String(step.uses).startsWith('actions/upload-artifact@'));
+  assert.ok(upload, 'the job uploads the ZIP');
+  assert.match(upload.uses, /^actions\/upload-artifact@[0-9a-f]{40}$/, 'the upload action is pinned to a commit');
+  assert.equal(upload.with.name, 'openai-plugin-package-draft');
+  assert.equal(upload.with.path, out);
+  assert.equal(upload.with['if-no-files-found'], 'error');
+  assert.equal(workflow.permissions.contents, 'read');
 });

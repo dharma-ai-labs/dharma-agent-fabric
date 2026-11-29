@@ -111,11 +111,42 @@ test('test cases are single turn: they name the organization and give any confir
         assert.match(testCase.user_prompt, /^I confirm /, `${id} must give the explicit confirmation in the prompt`);
         assert.match(testCase.expected_output, /confirmed true/, `${id} must expect confirmed true`);
       } else {
-        assert.doesNotMatch(testCase.user_prompt, /^I confirm/, `${id} is a plain read`);
+        // ChatGPT asked for confirmation before plain reads in the ChatGPT runs,
+        // because the server instructions say sensitive reads need it, so the
+        // prompt confirms the read up front and the case stays one turn.
+        assert.match(testCase.user_prompt, /^I confirm this read\. In Dharma organization /, `${id} confirms the read in the prompt`);
       }
       assert.ok(testCase.expected_output.includes(`Calls ${name}`) || testCase.expected_output.includes(`calls ${name}`),
         `${id} expected output must name the call to ${name}`);
     }
+  }
+});
+
+test('the committed template carries the fixes observed in the ChatGPT runs', () => {
+  // The substituted copy was amended after the ChatGPT runs; the template must
+  // say the same, or a rebuild from the repository brings the mismatches back.
+  const guideCase = id => guide.slice(guide.indexOf(`### ${id} `), guide.indexOf('\n### ', guide.indexOf(`### ${id} `) + 1)).replace(/\s+/g, ' ');
+  const listing = testCaseById('TC-3');
+  assert.match(listing.expected_output, /evidence_mode "deep"/, 'seeded trajectories are stored with evidence mode deep');
+  assert.doesNotMatch(listing.expected_output, /structured/);
+  assert.match(guideCase('TC-3'), /evidence mode `deep`/);
+  assert.doesNotMatch(seedPlan, /evidence mode `structured`/, 'the seed plan expects evidence mode deep');
+  assert.match(seedPlan, /evidence mode `deep`/);
+
+  const agents = testCaseById('TC-2');
+  assert.match(agents.expected_output, /four local endpoints on the same seeded workspace/);
+  assert.doesNotMatch(agents.expected_output, /exactly one endpoint: id \{\{REVIEWER_CODEX_ENDPOINT_ID\}\}/);
+  for (const [provider, placeholder] of [['codex', 'CODEX'], ['claude', 'CLAUDE'], ['agy', 'AGY'], ['hermes', 'HERMES']]) {
+    assert.ok(agents.expected_output.includes(`id {{REVIEWER_${placeholder}_ENDPOINT_ID}}, provider "${provider}"`), `TC-2 names the ${provider} endpoint`);
+    assert.ok(guideCase('TC-2').includes(`{{REVIEWER_${placeholder}_ENDPOINT_ID}}`), `REVIEWER_GUIDE.md TC-2 names the ${provider} endpoint`);
+  }
+  assert.match(agents.expected_output, /none has produced a trajectory/);
+  assert.match(agents.expected_output, /exactly one endpoint: id \{\{REVIEWER_CONTROL_ENDPOINT_ID\}\}, endpoint_kind "managed_runtime"/);
+  assert.doesNotMatch(seedPlan, /Attach only `codex`/);
+
+  for (const testCase of submission.test_cases) {
+    const id = testCase.description.split('.')[0];
+    assert.ok(guideCase(id).includes('Prompt: I confirm '), `REVIEWER_GUIDE.md ${id} gives the same confirming prompt`);
   }
 });
 
