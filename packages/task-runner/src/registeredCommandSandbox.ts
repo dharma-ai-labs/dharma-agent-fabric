@@ -5,10 +5,11 @@ import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import type { TaskEnvelope } from './index.js';
 
 // Registered commands (acceptance commands and the external-effect receipt command) run code that
-// the provider may have written. They run only inside a bubblewrap sandbox on Linux and WSL2: an
-// empty root with read-only system folders, the task worktree as the only writable folder, no
-// network, and a private process, IPC, host-name and cgroup view. Every other host refuses tasks
-// that name them, before the provider starts. There is no opt-out.
+// the provider may have written. They run only inside a bubblewrap sandbox on Linux: an empty root
+// with read-only system folders, the task worktree as the only writable folder, no network, and a
+// private process, IPC, host-name and cgroup view. Every other host refuses tasks that name them,
+// before the provider starts. WSL2 is detected and its probe checks are kept, but it is refused as
+// `wsl2_unqualified` until it is qualified on a real host. There is no opt-out.
 
 /** Changes whenever the bubblewrap argument list changes. */
 export const SANDBOX_POLICY_VERSION = 'bwrap-policy/2';
@@ -24,6 +25,7 @@ const ETC_FILES = ['alternatives', 'ld.so.cache', 'ld.so.conf', 'ld.so.conf.d', 
 
 export type SandboxRefusalReason =
   | 'platform_unsupported'
+  | 'wsl2_unqualified'
   | 'bubblewrap_missing'
   | 'bubblewrap_too_old'
   | 'bubblewrap_untrusted'
@@ -33,12 +35,14 @@ export type SandboxRefusalReason =
 
 /** One fix line per refusal reason, shown in the relay start line and in the documentation. */
 export const SANDBOX_FIX: Readonly<Record<SandboxRefusalReason, string>> = Object.freeze({
-  platform_unsupported: 'Run the relay on Linux or WSL2; macOS and native Windows refuse tasks that name registered commands.',
+  platform_unsupported: 'Run the relay on Linux; macOS and native Windows refuse tasks that name registered commands.',
+  wsl2_unqualified: 'WSL2 support for registered commands is pending qualification on a real host, so WSL2 refuses tasks that name '
+    + 'them; run the relay on a Linux host for those tasks. Tasks without registered commands are unaffected.',
   bubblewrap_missing: 'Install bubblewrap from the distribution (for example: sudo apt-get install bubblewrap), then restart the relay.',
   bubblewrap_too_old: 'Install bubblewrap 0.6.0 or newer from the distribution, then restart the relay.',
   bubblewrap_untrusted: 'Reinstall bubblewrap from the distribution so /usr/bin/bwrap is a root-owned, non-setuid file that only root can change.',
-  user_namespaces_unavailable: 'Allow unprivileged user namespaces for bubblewrap (an administrator setting), use WSL2 rather than WSL1, and run the relay on the host rather than in a container.',
-  sandbox_probe_failed: 'The sandbox started but a policy check failed; run the relay on a supported Linux or WSL2 host and report the named check.',
+  user_namespaces_unavailable: 'Allow unprivileged user namespaces for bubblewrap (an administrator setting) and run the relay on a Linux host rather than in a container.',
+  sandbox_probe_failed: 'The sandbox started but a policy check failed; run the relay on a supported Linux host and report the named check.',
   network_not_denied: 'Give tasks that name registered commands the network authority deny.',
 });
 
@@ -52,6 +56,19 @@ export const SANDBOX_FIX_APPARMOR_USERNS = 'AppArmor restricts user namespaces o
   + 'then run sudo apparmor_parser -r /etc/apparmor.d/bwrap-dharma. Any local user can run bubblewrap with it; the programs '
   + 'bubblewrap starts get no capabilities and cannot create user namespaces. '
   + 'Do not set kernel.apparmor_restrict_unprivileged_userns=0, which lifts the restriction for every program.';
+
+/**
+ * The host kinds the probe may admit. WSL2 is still detected, and its probe still requires
+ * `wsl_interop_cut`, but it has not been qualified on a real host, so it is refused as
+ * `wsl2_unqualified` before bubblewrap is looked up. Adding 'wsl2' here re-enables it.
+ */
+const QUALIFIED_HOSTS: readonly string[] = Object.freeze(['linux']);
+/**
+ * WSL signals checked when the kernel release does not name Microsoft (a WSL2 host can boot a
+ * self-built kernel). They are environment and file checks only, so no process starts.
+ */
+const WSL_ENV_SIGNALS = ['WSL_DISTRO_NAME', 'WSL_INTEROP'] as const;
+const WSL_PATH_SIGNALS = ['/proc/sys/fs/binfmt_misc/WSLInterop', '/run/WSL'] as const;
 
 export type HostLayoutEntry = 'symlink' | 'directory' | 'absent';
 export type HostLayout = Record<typeof LAYOUT_NAMES[number], HostLayoutEntry>;
@@ -373,6 +390,8 @@ export interface ProbeDependencies {
   execPath: string;
   homedir: () => string;
   relayPid: number;
+  /** The relay's environment, read only for WSL signals. Defaults to process.env. */
+  env?: Readonly<Record<string, string | undefined>>;
   lstat: (path: string) => Promise<FileStats>;
   readlink: (path: string) => Promise<string>;
   realpath: (path: string) => Promise<string>;
@@ -403,6 +422,18 @@ function atLeast(value: readonly number[], minimum: readonly number[]) {
 
 const missing = (error: unknown) => ['ENOENT', 'ENOTDIR'].includes(String((error as NodeJS.ErrnoException)?.code));
 
+/** The WSL signal this host shows, or null on plain Linux. */
+async function wslSignal(deps: ProbeDependencies, osRelease: string): Promise<string | null> {
+  if (/microsoft/i.test(osRelease)) return 'kernel_release';
+  const env = deps.env ?? process.env;
+  for (const name of WSL_ENV_SIGNALS) if (env[name]) return name;
+  for (const path of WSL_PATH_SIGNALS) {
+    const present = await deps.lstat(path).then(() => true, (error: unknown) => { if (missing(error)) return false; throw error; });
+    if (present) return path;
+  }
+  return null;
+}
+
 async function hostSettings(deps: ProbeDependencies) {
   const values: Record<string, string> = {};
   for (const [name, path] of [
@@ -427,8 +458,13 @@ async function hostSettings(deps: ProbeDependencies) {
 export async function probeRegisteredCommandSandbox(deps: ProbeDependencies): Promise<RegisteredCommandSandbox> {
   if (deps.platform !== 'linux') return refused('platform_unsupported', `platform=${deps.platform}`);
   try {
-    const osRelease = await deps.readFile('/proc/sys/kernel/osrelease').then(buffer => buffer.toString('utf8'), () => '');
-    const host = /microsoft/i.test(osRelease) ? 'wsl2' as const : 'linux' as const;
+    const osRelease = await deps.readFile('/proc/sys/kernel/osrelease').then(buffer => buffer.toString('utf8'), () => null);
+    if (osRelease === null) return refused('sandbox_probe_failed', 'failed checks: kernel_release_readable');
+    const signal = await wslSignal(deps, osRelease);
+    const host = signal ? 'wsl2' as const : 'linux' as const;
+    if (!QUALIFIED_HOSTS.includes(host)) {
+      return refused('wsl2_unqualified', signal === 'kernel_release' ? `host=${host}` : `host=${host} signal=${signal}`);
+    }
 
     let bwrapPath: string | null = null;
     let bwrapStats: FileStats | null = null;
