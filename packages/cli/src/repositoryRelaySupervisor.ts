@@ -1,7 +1,7 @@
 import { isAbsolute, resolve, win32 } from 'node:path';
 import { withDeviceSigningLineSignal } from '@dharma-ai-labs/agent-fabric-relay-client';
 import { selectDeviceWorkspace, type OnboardingWorkspaceRecord } from './onboardingWorkspace.js';
-import { RELAY_OPEN_FAILURE_CODES, relayOpenFailureCode } from './relayOpenFailure.js';
+import { policyVerificationFailureCode, RELAY_OPEN_FAILURE_CODES, relayOpenFailureCode } from './relayOpenFailure.js';
 import { relayRestartDelayMs } from './relaySupervisor.js';
 
 export interface RepositoryRelayRegistration { workspaceId: string; policyPath: string }
@@ -13,7 +13,8 @@ export type RepositoryRelayFailureCategory = 'policy_boundary' | 'retention_not_
 export const REPOSITORY_RELAY_FAILURE_CODES: ReadonlySet<string> = new Set(['connection_anchor_lock_invalid', 'connection_anchor_busy',
   'connection_anchor_recovery_required', 'connection_anchor_lock_unavailable', 'connection_anchor_lock_cleanup_unconfirmed',
   'device_signing_control_unavailable', 'connection_anchor_lock_flush_failed', ...RELAY_OPEN_FAILURE_CODES,
-  'workspace_policy_authorization_renewal_failed', 'workspace_policy_authorization_renewal_scope_changed']);
+  'workspace_policy_authorization_renewal_failed', 'workspace_policy_authorization_renewal_scope_changed',
+  'workspace_policy_authorization_missing']);
 const typedFailure = (value: unknown) => REPOSITORY_RELAY_FAILURE_CODES.has(value as string) ? { failureCode: value as string } : {};
 // An unreadable device identity or store needs the user, so a retry every 30 s only repeats the failure.
 // connection_identity_store_busy is transient and stays on the short relayRestartDelayMs schedule.
@@ -393,7 +394,8 @@ export async function runRegisteredRepositoryRelays(input: {
               worker.failed = true;
               const stage = error instanceof StagedRepositoryRelayError ? error.stage : 'worker_run';
               worker.failureCode = typedFailure(failureMessage(error)).failureCode
-                ?? (stage === 'session_open' ? relayOpenFailureCode(failureCause(error)) : undefined);
+                ?? (stage === 'session_open' ? relayOpenFailureCode(failureCause(error))
+                  : stage === 'policy_verification' ? policyVerificationFailureCode(failureCause(error)) : undefined);
               // A typed failure code already names the failure; the safe class explains the rest. A renewal failure
               // keeps the class of its cause too, so a refused device (403) reads differently from an outage.
               observe({ workspaceId: row.workspaceId, code: 'repository_relay_failed', stage,
