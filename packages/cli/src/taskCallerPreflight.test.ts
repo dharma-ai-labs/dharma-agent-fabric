@@ -128,6 +128,9 @@ function fixture() {
       finally { calls.push('activation-lock-release'); }
     },
     createPublicKey: () => { calls.push('public-key'); return { synthetic: true }; },
+    // The secure-store enrollment anchor agrees with device.json unless a test rewrites one of them.
+    anchoredServerSigningTrust: async (current: { serverPublicKeyEd25519: string }) => ({
+      serverPublicKeyEd25519: current.serverPublicKeyEd25519 }),
     activeSkillAuthorization: async () => { calls.push('active-skill'); return activeSkill; },
     dharmaHome: () => '/fixture/home',
     FileTaskReceiptStore: class { constructor() { calls.push('receipt-store'); } },
@@ -217,6 +220,32 @@ test('matching admission reaches the injected executor and outcome with both tim
   assert.deepEqual(f.calls, [...beforeDeviceRejection, 'public-key', 'active-skill', 'event:started',
     'interval-create:2', 'receipt-store', 'execute-task', 'interval-clear:2', 'outcome',
     'activation-lock-release', 'interval-clear:1']);
+  assert.equal(f.intervalIds.size, 0);
+});
+
+// The task signature key comes from the secure-store enrollment anchor. device.json is a file the
+// relay user, and so an unsandboxed provider, can rewrite.
+test('task verification keys come from the secure enrollment anchor, not a rewritten config pin', async () => {
+  const f = fixture(), keys: string[] = [];
+  f.config.serverPublicKeyEd25519 = 'rewritten_config_pin';
+  f.dependencies.anchoredServerSigningTrust = async (current: { deviceId: string }) => {
+    assert.equal(current.deviceId, f.config.deviceId);
+    return { serverPublicKeyEd25519: 'anchored_pin' };
+  };
+  f.dependencies.createPublicKey = (input: { key: { x: string } }) => {
+    keys.push(input.key.x); f.calls.push('public-key'); return { synthetic: true };
+  };
+  const result = await (await taskCaller(f.dependencies))(f.fabric, 30);
+  assert.equal(result.ok, true);
+  assert.deepEqual(keys, ['anchored_pin']);
+});
+
+test('a config pin the enrollment anchor refuses stops the task before any key, skill or execution', async () => {
+  const f = fixture(), failure = new Error('Device configuration does not match the secure enrollment anchor. Run dharma login again.');
+  f.dependencies.anchoredServerSigningTrust = async () => { f.calls.push('anchor-refused'); throw failure; };
+  await assert.rejects((await taskCaller(f.dependencies))(f.fabric, 30), error => error === failure);
+  assert.deepEqual(f.calls, [...beforeDeviceRejection, 'anchor-refused', 'activation-lock-release', 'interval-clear:1']);
+  assert.deepEqual(f.events, []);
   assert.equal(f.intervalIds.size, 0);
 });
 
