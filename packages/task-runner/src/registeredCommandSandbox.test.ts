@@ -190,6 +190,7 @@ function probeDeps(calls: Call[], overrides: Partial<ProbeDependencies> = {}): P
     execPath: '/usr/bin/node',
     homedir: () => '/home/relay',
     relayPid: 4242,
+    env: {},
     lstat: async (path: string) => {
       calls.push(`lstat:${path}`);
       if (path === '/usr/bin/bwrap') return stats();
@@ -522,6 +523,69 @@ test('WSL2 is refused as wsl2_unqualified before bubblewrap is looked up or any 
   assert.equal(linuxCalls.filter(call => call === 'runSandboxed').length, 1);
 });
 
+test('a WSL2 host whose kernel release lacks "microsoft" is refused from a second WSL signal, with only reads made', async () => {
+  // A WSL2 user can boot a self-built kernel (kernel= in .wslconfig) whose release has no "microsoft".
+  const release = '6.10.3-custom
+';
+  const enoent = () => Object.assign(new Error('missing'), { code: 'ENOENT' });
+  const cases: Array<[string, Readonly<Record<string, string>>, string | null, Call[]]> = [
+    ['WSL_DISTRO_NAME', { WSL_DISTRO_NAME: 'Ubuntu' }, null, ['readFile:/proc/sys/kernel/osrelease']],
+    ['WSL_INTEROP', { WSL_INTEROP: '/run/WSL/1_interop' }, null, ['readFile:/proc/sys/kernel/osrelease']],
+    ['/proc/sys/fs/binfmt_misc/WSLInterop', {}, '/proc/sys/fs/binfmt_misc/WSLInterop',
+      ['readFile:/proc/sys/kernel/osrelease', 'lstat:/proc/sys/fs/binfmt_misc/WSLInterop']],
+    ['/run/WSL', {}, '/run/WSL',
+      ['readFile:/proc/sys/kernel/osrelease', 'lstat:/proc/sys/fs/binfmt_misc/WSLInterop', 'lstat:/run/WSL']],
+  ];
+  for (const [signal, env, presentPath, expectedCalls] of cases) {
+    const calls: Call[] = [];
+    const result = await withState(directory => probeRegisteredCommandSandbox(probeDeps(calls, { relayStateDirectory: directory, env,
+      readFile: async (path: string) => {
+        calls.push(`readFile:${path}`);
+        if (path === '/proc/sys/kernel/osrelease') return Buffer.from(release);
+        if (path === '/usr/bin/bwrap') return Buffer.from('synthetic bubblewrap');
+        throw enoent();
+      },
+      lstat: async (path: string) => {
+        calls.push(`lstat:${path}`);
+        if (path === presentPath) return stats({ file: false, dir: true });
+        if (path === '/usr/bin/bwrap') return stats();
+        if (['/bin', '/sbin', '/lib', '/lib64'].includes(path)) return stats({ file: false, link: true });
+        throw enoent();
+      } })));
+    assert.equal(result.usable ? `usable host=${result.host}` : result.reason, 'wsl2_unqualified', signal);
+    if (result.usable) continue;
+    assert.equal(result.detail, `host=wsl2 signal=${signal}`);
+    assert.equal(result.fix, SANDBOX_FIX.wsl2_unqualified);
+    assert.deepEqual(calls, expectedCalls, `${signal}: only reads, no bubblewrap lookup, no process start`);
+  }
+
+  // The same custom kernel with no WSL signal is plain Linux and probes as before.
+  const linuxCalls: Call[] = [];
+  const linux = await withState(directory => probeRegisteredCommandSandbox(probeDeps(linuxCalls, { relayStateDirectory: directory,
+    readFile: async (path: string) => {
+      linuxCalls.push(`readFile:${path}`);
+      if (path === '/proc/sys/kernel/osrelease') return Buffer.from(release);
+      if (path === '/usr/bin/bwrap') return Buffer.from('synthetic bubblewrap');
+      throw enoent();
+    } })));
+  assert.equal(linux.usable ? linux.host : linux.reason, 'linux');
+});
+
+test('an unreadable kernel release refuses with sandbox_probe_failed instead of counting as Linux', async () => {
+  for (const code of ['ENOENT', 'EACCES']) {
+    const calls: Call[] = [];
+    const result = await withState(directory => probeRegisteredCommandSandbox(probeDeps(calls, { relayStateDirectory: directory,
+      readFile: async (path: string) => {
+        calls.push(`readFile:${path}`);
+        throw Object.assign(new Error('unreadable'), { code });
+      } })));
+    assert.equal(result.usable ? `usable host=${result.host}` : result.reason, 'sandbox_probe_failed', code);
+    if (result.usable) continue;
+    assert.equal(result.detail, 'failed checks: kernel_release_readable');
+    assert.deepEqual(calls, ['readFile:/proc/sys/kernel/osrelease'], `${code}: nothing is looked up or started`);
+  }
+});
+
 // Kept for re-enabling WSL2: the probe still detects WSL2 and still requires wsl_interop_cut there,
 // but a WSL2 host is refused before the probe command runs until WSL2 is qualified on a real host.
 test('WSL hosts must also prove the Windows interop cut', {
@@ -563,6 +627,8 @@ test('every refusal reason has one fix line and the relay start line shows it', 
   const reasons: SandboxRefusalReason[] = ['platform_unsupported', 'wsl2_unqualified', 'bubblewrap_missing', 'bubblewrap_too_old',
     'bubblewrap_untrusted', 'user_namespaces_unavailable', 'sandbox_probe_failed', 'network_not_denied'];
   assert.deepEqual(Object.keys(SANDBOX_FIX).sort(), [...reasons].sort());
+  assert.doesNotMatch(SANDBOX_FIX.user_namespaces_unavailable, /WSL/,
+    'WSL2 refuses tasks that name registered commands, so the user-namespace fix line does not send operators there');
   for (const reason of reasons) {
     assert.equal(SANDBOX_FIX[reason].includes('\n'), false);
     const line = JSON.parse(registeredCommandSandboxLogLine({ usable: false, reason, detail: 'd', fix: SANDBOX_FIX[reason] }));
@@ -584,6 +650,16 @@ test('the customer guide names what is not visible inside the sandbox and asks f
   assert.doesNotMatch(requirements, /install bubblewrap, allow user\s+namespaces, then restart/,
     'enrolled devices change user namespaces only when the relay reports user_namespaces_unavailable');
   assert.match(requirements, /only if[\s\S]{0,80}`user_namespaces_unavailable`/);
+});
+
+test('the user_namespaces_unavailable rows in the README and customer guide do not recommend WSL2', async () => {
+  for (const url of [new URL('../README.md', import.meta.url), new URL('../../../docs/onboarding/customer-guide.md', import.meta.url)]) {
+    const text = await readFile(url, 'utf8');
+    const rows = text.split('
+').filter(line => line.startsWith('| `user_namespaces_unavailable` |'));
+    assert.equal(rows.length, 1, url.pathname);
+    assert.doesNotMatch(rows[0]!, /WSL/, `${url.pathname}: WSL2 refuses tasks that name registered commands`);
+  }
 });
 
 test('plausible opt-out names change nothing', async () => {
