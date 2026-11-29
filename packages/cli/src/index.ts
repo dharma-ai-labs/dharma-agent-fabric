@@ -6188,12 +6188,14 @@ async function syncWorkspacePolicyHoldingRefreshLock(
     policyRevision, providers,
   }, telemetry);
   const canonical = reconcileWorkspaceRegistration(await registry(), item, response);
+  const config = await readDeviceConfig();
   const generated = await materializeWorkspacePolicy({
     workspace: canonical.path,
     organizationId: canonical.organizationId,
     revision: String((response.workspace as Record<string, unknown> | undefined)?.policyRevision || policyRevision),
     serverPolicyAuthorization: response.organizationPolicyAuthorization,
-    serverPublicKeyEd25519: (await readDeviceConfig())?.serverPublicKeyEd25519,
+    // The anchored pin, read before anything is verified or written.
+    serverPublicKeyEd25519: config ? (await anchoredServerSigningTrust(config)).serverPublicKeyEd25519 : undefined,
     workspaceId: canonical.workspaceId,
     dryRun: !apply,
   });
@@ -6371,6 +6373,30 @@ async function readDeviceConfig(): Promise<DeviceConfig | null> {
   return scope ? scope.step(() => readExistingDeviceConfig(configPath())) : readExistingDeviceConfig(configPath());
 }
 
+/** The server signing trust (pin and keyset) for verifying the workspace policy authorization and
+ * signed tasks. device.json alone is not trusted for it: anything that runs as the relay user can
+ * rewrite that file. The value comes from the secure-store enrollment anchor, which refuses a config
+ * whose pin or keyset differs from it ("does not match the secure enrollment anchor") and a device
+ * that has no anchor ("not anchored in secure storage"); both name `dharma login` as the remedy.
+ * Read-only: it takes no enrollment lock and migrates nothing. Only on a mismatch does it run the verified
+ * enrollment recovery, which takes the enrollment lock under signing control (reentrant within a hold). */
+async function anchoredServerSigningTrust(config: DeviceConfig) {
+  const hostScope = currentBootstrapHostScope();
+  let enrollment: Awaited<ReturnType<typeof loadDeviceEnrollmentAnchor>>;
+  try { enrollment = await loadDeviceEnrollmentAnchor({ config, hostScope, readOnly: true }); }
+  catch (error) {
+    if ((error as Error | undefined)?.message
+      !== 'Device configuration does not match the secure enrollment anchor. Run dharma login again.') throw error;
+    // An interrupted keyset install leaves the anchor, its write-ahead record, one keyset ahead of device.json.
+    // This check runs before session open, which completes that install, so complete it here the same way.
+    // The recovery verifies the keyset and refuses a pin that differs from the anchor.
+    const recovered = await recoverDeviceEnrollmentConsistency({ configPath: configPath(), hostScope });
+    if (recovered.serverPublicKeyEd25519 !== config.serverPublicKeyEd25519) throw error;
+    enrollment = await loadDeviceEnrollmentAnchor({ config: recovered, hostScope, readOnly: true });
+  }
+  return { serverPublicKeyEd25519: enrollment.serverPublicKeyEd25519, serverSigningKeyset: enrollment.serverSigningKeyset };
+}
+
 async function enrolledDeviceIdentity(config: DeviceConfig, store?: SecureSecretStore) {
   const hostScope = currentBootstrapHostScope();
   return loadDeviceIdentity({config, store, hostScope});
@@ -6489,23 +6515,45 @@ async function loadVerifiedWorkspacePolicyUnlessReplayAhead(path: string, worksp
 
 async function loadVerifiedWorkspacePolicy(path: string, workspaceId?: string) {
   const policy = await loadOrganizationPolicy(path);
-  if (policy.evidence.automaticDisclosure?.mode !== 'customer_authorized_content') return policy;
+  const authorization = policy.serverAuthorization;
+  // The signed grant decides too: a file relabelled no-content still holds a content grant to the expiry check.
+  const content = policy.evidence.automaticDisclosure?.mode === 'customer_authorized_content'
+    || authorization?.policy?.evidence?.automaticDisclosure?.mode === 'customer_authorized_content';
+  const authorizedWorkspaceId = workspaceId || authorization?.workspaceId;
+  if (!content && !authorization) {
+    // Local operator configuration with no server-derived field: the workspace was never registered or
+    // the server returned no authorization. A workspace that accepted one keeps a replay record, so a
+    // file whose authorization was removed fails closed instead of loading as local configuration.
+    if (authorizedWorkspaceId && await pathExistsOrThrow(workspaceAuthorizationStatePath(authorizedWorkspaceId))) {
+      throw new Error('Workspace policy lost its server authorization. Run dharma workspace sync again.');
+    }
+    return policy;
+  }
   const config = await readDeviceConfig();
-  const authorizedWorkspaceId = workspaceId || policy.serverAuthorization?.workspaceId;
   const registered = authorizedWorkspaceId
     ? (await registry()).some((item) => item.workspaceId === authorizedWorkspaceId && item.organizationId === policy.organizationId)
     : false;
   if (!config || policy.organizationId !== config.organizationId || !authorizedWorkspaceId || !registered) {
-    throw new Error('Content policy does not match an enrolled organization and workspace.');
+    throw new Error(content ? 'Content policy does not match an enrolled organization and workspace.'
+      : 'Workspace policy does not match an enrolled organization and workspace.');
   }
-  const verified = applyServerEvidencePolicy(
-    { ...structuredClone(policy), evidence: { ...structuredClone(policy.evidence), automaticDisclosure: { mode: 'local_analysis' } }, serverAuthorization: undefined },
-    policy.serverAuthorization,
-    config.serverPublicKeyEd25519,
-    config.organizationId,
-    authorizedWorkspaceId,
-  );
-  await assertWorkspaceAuthorizationCurrent(authorizedWorkspaceId, verified.serverAuthorization!);
+  const base: OrganizationPolicy = { ...structuredClone(policy),
+    evidence: { ...structuredClone(policy.evidence), automaticDisclosure: { mode: 'local_analysis' } }, serverAuthorization: undefined };
+  let verified: OrganizationPolicy;
+  if (content) {
+    verified = applyServerEvidencePolicy(base, authorization, config.serverPublicKeyEd25519, config.organizationId, authorizedWorkspaceId);
+    await assertWorkspaceAuthorizationCurrent(authorizedWorkspaceId, verified.serverAuthorization!);
+  } else {
+    // A no-content authorization is verified too, and its signed fields replace the file's. One that has
+    // expired still loads, as before, so local commands keep working offline: it grants no disclosure,
+    // and a content grant always needs a current authorization.
+    const expiresAt = Date.parse(String(authorization!.expiresAt));
+    const at = Number.isFinite(expiresAt) && expiresAt <= Date.now() ? new Date(expiresAt - 1) : new Date();
+    verified = applyServerEvidencePolicy(base, authorization, config.serverPublicKeyEd25519, config.organizationId,
+      authorizedWorkspaceId, at);
+  }
+  // The pin used above is device.json's; nothing verified is returned unless the secure-store anchor holds it.
+  await anchoredServerSigningTrust(config);
   return verified;
 }
 
@@ -7925,9 +7973,10 @@ async function executeOneTask(
   try {
   return await withWorkspaceSkillActivationLock(task.workspaceId, task.target.provider, async () => {
   if (task.target.deviceId !== config.deviceId) throw new Error('Task target does not match this enrolled device.');
-  const serverPublicKey = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: config.serverPublicKeyEd25519 }, format: 'jwk' });
-  const serverPublicKeyResolver = config.serverSigningKeyset
-    ? createActionDecisionPublicKeyResolver(config.serverSigningKeyset)
+  const serverTrust = await anchoredServerSigningTrust(config);
+  const serverPublicKey = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: serverTrust.serverPublicKeyEd25519 }, format: 'jwk' });
+  const serverPublicKeyResolver = serverTrust.serverSigningKeyset
+    ? createActionDecisionPublicKeyResolver(serverTrust.serverSigningKeyset)
     : undefined;
   const activeSkill = await activeSkillAuthorization(
     task.target.provider, task.workspaceId, String(workspace.repositoryAgentId || ''), config,
@@ -9333,7 +9382,9 @@ async function currentSessionOpenFailure() {
     const current = currentRepositoryRelayFailure({ receipt: await read(resolve(repository, 'last-failure.json')),
       organizationId: String(config?.organizationId), deviceId: String(config?.deviceId), workspaceId, pid,
       relayPidMtimeMs: pidState?.mtimeMs ?? null, relayPidCtimeMs: pidState?.ctimeMs ?? null, lastSuccessfulPollAt: null });
-    if (current?.stage === 'session_open' && (!failure || Date.parse(String(current.at)) > Date.parse(String(failure.at)))) {
+    // The workspace policy check before session open reads the same enrollment anchor; only its known codes count here.
+    const opening = current?.stage === 'session_open' || (current?.stage === 'policy_verification' && Boolean(current.failureCode));
+    if (current && opening && (!failure || Date.parse(String(current.at)) > Date.parse(String(failure.at)))) {
       failure = current;
     }
   }
@@ -10235,9 +10286,11 @@ export async function run(argv: string[], captureContext?: AssignedCaptureComman
     const lastSuccessfulPollAt = acknowledgedWorkspace && typeof lastPoll?.at === 'string' ? lastPoll.at : null;
     const pollAge = lastSuccessfulPollAt ? Date.now() - Date.parse(lastSuccessfulPollAt) : NaN;
     const sessionOpenFailure = relay === 'running' ? await currentSessionOpenFailure() : null;
-    const lastFailure = sessionOpenFailure ?? (relay !== 'running' && supervisor === 'running'
+    const childFailure = !sessionOpenFailure && relay !== 'running' && supervisor === 'running'
       ? currentRelayChildFailure(await readFile(relayChildFailurePath(), 'utf8')
-        .then(value => JSON.parse(value) as unknown).catch(() => null), supervisorPid) : null);
+        .then(value => JSON.parse(value) as unknown).catch(() => null), supervisorPid) : null;
+    const childRemedy = childFailure ? await relayOpenFailureRemedyForHost(childFailure.code) : undefined;
+    const lastFailure = sessionOpenFailure ?? (childFailure ? { ...childFailure, ...(childRemedy ? { remedy: childRemedy } : {}) } : null);
     // #514: a later success hides lastFailure, so name each workspace that failed in the last 24 hours.
     const failureHistories = relay === 'running' ? await currentRepositoryRelayFailureHistories()
       : new Map<string, RepositoryRelayFailureHistory>();

@@ -142,6 +142,8 @@ async function fixture(t: {after(fn: () => Promise<void>): void}, turns: Turn[],
     relayProviderCapability: async (adapter: {capability(): Promise<unknown>}) => ({unsafePath: false, capability: await adapter.capability()}),
     registry: async () => [item], canonicalFilesystemPath: async (path: string) => path,
     readDeviceConfig: async () => ({organizationId: ORGANIZATION, serverPublicKeyEd25519: publicKey}),
+    // The secure-store anchor holds the same pin; workspacePolicyPinSource.test.ts covers a mismatch.
+    anchoredServerSigningTrust: async () => ({serverPublicKeyEd25519: publicKey}),
     rename: async (from: string, to: string) => {await hooks.rename?.(from, to); return fs.rename(from, to);},
     link: async (from: string, to: string) => {
       await hooks.lock?.(to);
