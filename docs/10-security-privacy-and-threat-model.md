@@ -179,6 +179,14 @@ with, or `unavailable` when its journal entry predates the tuple.
 - Skill smoke checks are operator commands and are outside this boundary.
   They run on the host in the installed bundle's folder, and no task starts
   one.
+- The relay verifies the server-signed workspace authorization and signed
+  tasks only under the server pin in the secure-store enrollment anchor (see
+  "Workspace policy authorization" below), not under the pin in `device.json`
+  alone. This stops a process that can write only files. The provider runs as
+  the relay user, so it can also rewrite the operating-system credential
+  store that holds the anchor and the device key, the relay install and its
+  service unit; against that provider the anchor is a speed bump, not a
+  boundary. Closing it needs the provider isolated from the relay user.
 - The registered commands in the approved policy file are local operator
   configuration: they are not in the server-signed workspace authorization
   and nothing pins them. A provider that rewrites the file cannot change the
@@ -256,6 +264,42 @@ The user can:
 - Ed25519 signing key.
 - Public key registered with device.
 - Rotation and revocation supported.
+
+### Workspace policy authorization
+
+- The server signs each workspace's evidence settings as
+  `dharma.workspace-policy-authorization/v1` (Ed25519, valid for 24 hours).
+  The relay writes the verified result into
+  `<workspace>/.dharma/approved-policy.json`.
+- Trust anchor: the server pin and signing keyset recorded in the
+  secure-store enrollment anchor at enrollment (`dharma login` or setup).
+  `device.json` repeats them, but the relay does not trust that copy alone.
+  The workspace policy sync, the policy loader and task admission take the
+  pin from the anchor, or check that `device.json` matches it, before they use
+  anything the authorization or a task carries. A mismatch fails closed with
+  "Device configuration does not match the secure enrollment anchor. Run
+  dharma login again.", and a device with no anchor with "Device enrollment
+  is not anchored in secure storage. Run dharma login again.". There is no
+  trust-on-first-use: a missing anchor is never filled from `device.json`.
+  Every enrollment since the anchor was introduced writes one, and a device
+  without one already cannot open a relay session.
+- Every disclosure mode is verified. A policy file that holds a server
+  authorization is checked against the anchored pin, the organization and
+  the workspace, and its signed evidence fields replace the file's.
+  `customer_authorized_content` also needs an unexpired authorization and
+  passes the anti-rollback check. An expired `local_analysis` or
+  `metadata_only` authorization still loads, so local commands keep working
+  offline; it grants no content disclosure, and a file relabelled no-content
+  that holds a content grant is checked as content.
+- A policy file without a server authorization is local operator
+  configuration (a workspace that was never registered, or a dry run). It
+  loads as it is, with no server-derived field, unless the workspace has
+  accepted an authorization before (its anti-rollback record exists); then it
+  fails closed with "Workspace policy lost its server authorization. Run
+  dharma workspace sync again.".
+- Not covered: the anchor sits in the same user's credential store as the
+  device key (see T11). Skill updates already verify under the anchored pin.
+  Signed evidence requests are still verified under the pin in `device.json`.
 
 ### Local vault
 

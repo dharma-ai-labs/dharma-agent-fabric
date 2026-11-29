@@ -6188,12 +6188,14 @@ async function syncWorkspacePolicyHoldingRefreshLock(
     policyRevision, providers,
   }, telemetry);
   const canonical = reconcileWorkspaceRegistration(await registry(), item, response);
+  const config = await readDeviceConfig();
   const generated = await materializeWorkspacePolicy({
     workspace: canonical.path,
     organizationId: canonical.organizationId,
     revision: String((response.workspace as Record<string, unknown> | undefined)?.policyRevision || policyRevision),
     serverPolicyAuthorization: response.organizationPolicyAuthorization,
-    serverPublicKeyEd25519: (await readDeviceConfig())?.serverPublicKeyEd25519,
+    // The anchored pin, read before anything is verified or written.
+    serverPublicKeyEd25519: config ? (await anchoredServerSigningTrust(config)).serverPublicKeyEd25519 : undefined,
     workspaceId: canonical.workspaceId,
     dryRun: !apply,
   });
@@ -6371,6 +6373,17 @@ async function readDeviceConfig(): Promise<DeviceConfig | null> {
   return scope ? scope.step(() => readExistingDeviceConfig(configPath())) : readExistingDeviceConfig(configPath());
 }
 
+/** The server signing trust (pin and keyset) for verifying the workspace policy authorization and
+ * signed tasks. device.json alone is not trusted for it: anything that runs as the relay user can
+ * rewrite that file. The value comes from the secure-store enrollment anchor, which refuses a config
+ * whose pin or keyset differs from it ("does not match the secure enrollment anchor") and a device
+ * that has no anchor ("not anchored in secure storage"); both name `dharma login` as the remedy.
+ * Read-only: it takes no enrollment lock and migrates nothing, so it is safe under signing control. */
+async function anchoredServerSigningTrust(config: DeviceConfig) {
+  const enrollment = await loadDeviceEnrollmentAnchor({ config, hostScope: currentBootstrapHostScope(), readOnly: true });
+  return { serverPublicKeyEd25519: enrollment.serverPublicKeyEd25519, serverSigningKeyset: enrollment.serverSigningKeyset };
+}
+
 async function enrolledDeviceIdentity(config: DeviceConfig, store?: SecureSecretStore) {
   const hostScope = currentBootstrapHostScope();
   return loadDeviceIdentity({config, store, hostScope});
@@ -6489,23 +6502,45 @@ async function loadVerifiedWorkspacePolicyUnlessReplayAhead(path: string, worksp
 
 async function loadVerifiedWorkspacePolicy(path: string, workspaceId?: string) {
   const policy = await loadOrganizationPolicy(path);
-  if (policy.evidence.automaticDisclosure?.mode !== 'customer_authorized_content') return policy;
+  const authorization = policy.serverAuthorization;
+  // The signed grant decides too: a file relabelled no-content still holds a content grant to the expiry check.
+  const content = policy.evidence.automaticDisclosure?.mode === 'customer_authorized_content'
+    || authorization?.policy?.evidence?.automaticDisclosure?.mode === 'customer_authorized_content';
+  const authorizedWorkspaceId = workspaceId || authorization?.workspaceId;
+  if (!content && !authorization) {
+    // Local operator configuration with no server-derived field: the workspace was never registered or
+    // the server returned no authorization. A workspace that accepted one keeps a replay record, so a
+    // file whose authorization was removed fails closed instead of loading as local configuration.
+    if (authorizedWorkspaceId && await pathExistsOrThrow(workspaceAuthorizationStatePath(authorizedWorkspaceId))) {
+      throw new Error('Workspace policy lost its server authorization. Run dharma workspace sync again.');
+    }
+    return policy;
+  }
   const config = await readDeviceConfig();
-  const authorizedWorkspaceId = workspaceId || policy.serverAuthorization?.workspaceId;
   const registered = authorizedWorkspaceId
     ? (await registry()).some((item) => item.workspaceId === authorizedWorkspaceId && item.organizationId === policy.organizationId)
     : false;
   if (!config || policy.organizationId !== config.organizationId || !authorizedWorkspaceId || !registered) {
-    throw new Error('Content policy does not match an enrolled organization and workspace.');
+    throw new Error(content ? 'Content policy does not match an enrolled organization and workspace.'
+      : 'Workspace policy does not match an enrolled organization and workspace.');
   }
-  const verified = applyServerEvidencePolicy(
-    { ...structuredClone(policy), evidence: { ...structuredClone(policy.evidence), automaticDisclosure: { mode: 'local_analysis' } }, serverAuthorization: undefined },
-    policy.serverAuthorization,
-    config.serverPublicKeyEd25519,
-    config.organizationId,
-    authorizedWorkspaceId,
-  );
-  await assertWorkspaceAuthorizationCurrent(authorizedWorkspaceId, verified.serverAuthorization!);
+  const base: OrganizationPolicy = { ...structuredClone(policy),
+    evidence: { ...structuredClone(policy.evidence), automaticDisclosure: { mode: 'local_analysis' } }, serverAuthorization: undefined };
+  let verified: OrganizationPolicy;
+  if (content) {
+    verified = applyServerEvidencePolicy(base, authorization, config.serverPublicKeyEd25519, config.organizationId, authorizedWorkspaceId);
+    await assertWorkspaceAuthorizationCurrent(authorizedWorkspaceId, verified.serverAuthorization!);
+  } else {
+    // A no-content authorization is verified too, and its signed fields replace the file's. One that has
+    // expired still loads, as before, so local commands keep working offline: it grants no disclosure,
+    // and a content grant always needs a current authorization.
+    const expiresAt = Date.parse(String(authorization!.expiresAt));
+    const at = Number.isFinite(expiresAt) && expiresAt <= Date.now() ? new Date(expiresAt - 1) : new Date();
+    verified = applyServerEvidencePolicy(base, authorization, config.serverPublicKeyEd25519, config.organizationId,
+      authorizedWorkspaceId, at);
+  }
+  // The pin used above is device.json's; nothing verified is returned unless the secure-store anchor holds it.
+  await anchoredServerSigningTrust(config);
   return verified;
 }
 
@@ -7925,9 +7960,10 @@ async function executeOneTask(
   try {
   return await withWorkspaceSkillActivationLock(task.workspaceId, task.target.provider, async () => {
   if (task.target.deviceId !== config.deviceId) throw new Error('Task target does not match this enrolled device.');
-  const serverPublicKey = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: config.serverPublicKeyEd25519 }, format: 'jwk' });
-  const serverPublicKeyResolver = config.serverSigningKeyset
-    ? createActionDecisionPublicKeyResolver(config.serverSigningKeyset)
+  const serverTrust = await anchoredServerSigningTrust(config);
+  const serverPublicKey = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: serverTrust.serverPublicKeyEd25519 }, format: 'jwk' });
+  const serverPublicKeyResolver = serverTrust.serverSigningKeyset
+    ? createActionDecisionPublicKeyResolver(serverTrust.serverSigningKeyset)
     : undefined;
   const activeSkill = await activeSkillAuthorization(
     task.target.provider, task.workspaceId, String(workspace.repositoryAgentId || ''), config,
