@@ -61,7 +61,7 @@ that was already completed and has a stored receipt still returns that receipt.
 | `bubblewrap_missing` | Install bubblewrap from the distribution, then restart the relay. |
 | `bubblewrap_too_old` | Install bubblewrap 0.6.0 or newer. |
 | `bubblewrap_untrusted` | Reinstall bubblewrap so `/usr/bin/bwrap` is a root-owned, non-setuid file that only root can change. |
-| `user_namespaces_unavailable` | Allow unprivileged user namespaces for bubblewrap (an administrator setting), use WSL2 rather than WSL1, and run the relay on the host rather than in a container. When AppArmor's restriction is the only cause (the detail shows `apparmor_restrict_unprivileged_userns=1`, and neither `max_user_namespaces=0` nor `unprivileged_userns_clone=0`), the fix line is `SANDBOX_FIX_APPARMOR_USERNS`: install the `bwrap-dharma` profile below. |
+| `user_namespaces_unavailable` | Allow unprivileged user namespaces for bubblewrap (an administrator setting) and run the relay on a Linux host rather than in a container. When AppArmor's restriction is the only cause (the detail shows `apparmor_restrict_unprivileged_userns=1`, and neither `max_user_namespaces=0` nor `unprivileged_userns_clone=0`), the fix line is `SANDBOX_FIX_APPARMOR_USERNS`: install the `bwrap-dharma` profile below. |
 | `sandbox_probe_failed` | The sandbox started but a policy check failed. Run the relay on a supported host and report the named check. |
 | `network_not_denied` | Give tasks that name registered commands the network authority `deny`. |
 
@@ -72,7 +72,11 @@ with the probe result or the reason and fix line.
 
 - Linux with bubblewrap 0.6.0 or newer at `/usr/bin/bwrap` (or
   `/bin/bwrap`), root-owned and not setuid. WSL2 refuses with
-  `wsl2_unqualified` until it is qualified.
+  `wsl2_unqualified` until it is qualified. The probe treats the host as WSL2
+  when the kernel release names Microsoft, or, for a self-built WSL2 kernel,
+  when `WSL_DISTRO_NAME` or `WSL_INTEROP` is set or
+  `/proc/sys/fs/binfmt_misc/WSLInterop` or `/run/WSL` exists; these are reads
+  only. An unreadable kernel release refuses with `sandbox_probe_failed`.
 - Unprivileged user namespaces allowed for bubblewrap.
 - Git 2.41 or later for tasks that write `.gitattributes` files. An older Git
   cannot read attributes from the starting commit, so such a task fails closed

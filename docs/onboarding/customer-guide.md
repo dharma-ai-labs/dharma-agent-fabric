@@ -503,7 +503,7 @@ A refused task ends with one `failed` event with
 | `bubblewrap_missing` | Install bubblewrap from the distribution. |
 | `bubblewrap_too_old` | Install bubblewrap 0.6.0 or newer. |
 | `bubblewrap_untrusted` | Reinstall bubblewrap so `/usr/bin/bwrap` is root-owned, not setuid and changeable only by root. |
-| `user_namespaces_unavailable` | If the fix line names the `bwrap-dharma` profile (the detail shows `apparmor_restrict_unprivileged_userns=1`, and neither `max_user_namespaces=0` nor `unprivileged_userns_clone=0`), install the profile above. Otherwise allow unprivileged user namespaces for bubblewrap, use WSL2 rather than WSL1, and run the relay on the host rather than in a container. |
+| `user_namespaces_unavailable` | If the fix line names the `bwrap-dharma` profile (the detail shows `apparmor_restrict_unprivileged_userns=1`, and neither `max_user_namespaces=0` nor `unprivileged_userns_clone=0`), install the profile above. Otherwise allow unprivileged user namespaces for bubblewrap and run the relay on a Linux host rather than in a container. |
 | `sandbox_probe_failed` | Run the relay on a supported host; report the named check. |
 | `network_not_denied` | Give the task network authority `deny`. |
 
