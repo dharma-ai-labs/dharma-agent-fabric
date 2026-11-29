@@ -283,6 +283,16 @@ The user can:
   trust-on-first-use: a missing anchor is never filled from `device.json`.
   Every enrollment since the anchor was introduced writes one, and a device
   without one already cannot open a relay session.
+- An interrupted keyset install leaves the anchor, its write-ahead record,
+  one keyset ahead of `device.json` with the same pin. The anchor check runs
+  before session open, so it completes that install with the same verified
+  recovery session open runs. The recovery refuses a keyset the pinned key
+  did not sign and never changes the pin.
+- At relay start and at the `policy_verification` stage, these anchor
+  refusals record `connection_trust_requires_recovery`, as at session open.
+  The lost-authorization refusal below records
+  `workspace_policy_authorization_missing`. `dharma status` gives the remedy
+  for each.
 - Every disclosure mode is verified. A policy file that holds a server
   authorization is checked against the anchored pin, the organization and
   the workspace, and its signed evidence fields replace the file's.

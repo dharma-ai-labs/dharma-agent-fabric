@@ -36,7 +36,8 @@
           "connection_identity_requires_recovery",
           "connection_trust_requires_recovery",
           "connection_identity_store_unavailable",
-          "connection_identity_store_busy"
+          "connection_identity_store_busy",
+          "workspace_policy_authorization_missing"
         ]},
         "httpStatus": {"type": "integer", "minimum": 100, "maximum": 599},
         "errorCode": {"type": "string", "pattern": "^(?:[A-Z][A-Z0-9_]{1,79}|[a-z0-9_]{1,80})$(?![\\s\\S])"}

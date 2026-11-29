@@ -6378,9 +6378,22 @@ async function readDeviceConfig(): Promise<DeviceConfig | null> {
  * rewrite that file. The value comes from the secure-store enrollment anchor, which refuses a config
  * whose pin or keyset differs from it ("does not match the secure enrollment anchor") and a device
  * that has no anchor ("not anchored in secure storage"); both name `dharma login` as the remedy.
- * Read-only: it takes no enrollment lock and migrates nothing, so it is safe under signing control. */
+ * Read-only: it takes no enrollment lock and migrates nothing. Only on a mismatch does it run the verified
+ * enrollment recovery, which takes the enrollment lock under signing control (reentrant within a hold). */
 async function anchoredServerSigningTrust(config: DeviceConfig) {
-  const enrollment = await loadDeviceEnrollmentAnchor({ config, hostScope: currentBootstrapHostScope(), readOnly: true });
+  const hostScope = currentBootstrapHostScope();
+  let enrollment: Awaited<ReturnType<typeof loadDeviceEnrollmentAnchor>>;
+  try { enrollment = await loadDeviceEnrollmentAnchor({ config, hostScope, readOnly: true }); }
+  catch (error) {
+    if ((error as Error | undefined)?.message
+      !== 'Device configuration does not match the secure enrollment anchor. Run dharma login again.') throw error;
+    // An interrupted keyset install leaves the anchor, its write-ahead record, one keyset ahead of device.json.
+    // This check runs before session open, which completes that install, so complete it here the same way.
+    // The recovery verifies the keyset and refuses a pin that differs from the anchor.
+    const recovered = await recoverDeviceEnrollmentConsistency({ configPath: configPath(), hostScope });
+    if (recovered.serverPublicKeyEd25519 !== config.serverPublicKeyEd25519) throw error;
+    enrollment = await loadDeviceEnrollmentAnchor({ config: recovered, hostScope, readOnly: true });
+  }
   return { serverPublicKeyEd25519: enrollment.serverPublicKeyEd25519, serverSigningKeyset: enrollment.serverSigningKeyset };
 }
 
@@ -9369,7 +9382,9 @@ async function currentSessionOpenFailure() {
     const current = currentRepositoryRelayFailure({ receipt: await read(resolve(repository, 'last-failure.json')),
       organizationId: String(config?.organizationId), deviceId: String(config?.deviceId), workspaceId, pid,
       relayPidMtimeMs: pidState?.mtimeMs ?? null, relayPidCtimeMs: pidState?.ctimeMs ?? null, lastSuccessfulPollAt: null });
-    if (current?.stage === 'session_open' && (!failure || Date.parse(String(current.at)) > Date.parse(String(failure.at)))) {
+    // The workspace policy check before session open reads the same enrollment anchor; only its known codes count here.
+    const opening = current?.stage === 'session_open' || (current?.stage === 'policy_verification' && Boolean(current.failureCode));
+    if (current && opening && (!failure || Date.parse(String(current.at)) > Date.parse(String(failure.at)))) {
       failure = current;
     }
   }
@@ -10271,9 +10286,11 @@ export async function run(argv: string[], captureContext?: AssignedCaptureComman
     const lastSuccessfulPollAt = acknowledgedWorkspace && typeof lastPoll?.at === 'string' ? lastPoll.at : null;
     const pollAge = lastSuccessfulPollAt ? Date.now() - Date.parse(lastSuccessfulPollAt) : NaN;
     const sessionOpenFailure = relay === 'running' ? await currentSessionOpenFailure() : null;
-    const lastFailure = sessionOpenFailure ?? (relay !== 'running' && supervisor === 'running'
+    const childFailure = !sessionOpenFailure && relay !== 'running' && supervisor === 'running'
       ? currentRelayChildFailure(await readFile(relayChildFailurePath(), 'utf8')
-        .then(value => JSON.parse(value) as unknown).catch(() => null), supervisorPid) : null);
+        .then(value => JSON.parse(value) as unknown).catch(() => null), supervisorPid) : null;
+    const childRemedy = childFailure ? await relayOpenFailureRemedyForHost(childFailure.code) : undefined;
+    const lastFailure = sessionOpenFailure ?? (childFailure ? { ...childFailure, ...(childRemedy ? { remedy: childRemedy } : {}) } : null);
     // #514: a later success hides lastFailure, so name each workspace that failed in the last 24 hours.
     const failureHistories = relay === 'running' ? await currentRepositoryRelayFailureHistories()
       : new Map<string, RepositoryRelayFailureHistory>();

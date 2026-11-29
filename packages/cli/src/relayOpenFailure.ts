@@ -13,7 +13,11 @@ const TRUST_MESSAGES = new Set([
   'Legacy device enrollment must be reauthenticated with dharma login before relay access.',
   'Device configuration does not match the secure enrollment anchor. Run dharma login again.',
   'Device enrollment is not anchored in secure storage. Run dharma login again.',
-  'Protected enrollment anchor is corrupt.']);
+  'Protected enrollment anchor is corrupt.',
+  'Interrupted server signing keyset installation could not be verified. Run dharma login again.']);
+// The workspace policy check runs before session open and reads the same secure enrollment anchor.
+const POLICY_AUTHORIZATION_MISSING = 'Workspace policy lost its server authorization. Run dharma workspace sync again.';
+export type PolicyVerificationFailureCode = 'connection_trust_requires_recovery' | 'workspace_policy_authorization_missing';
 // Codes the secure-store package sets on a failed credential read. An unreadable answer needs the user;
 // a helper that timed out or went away is transient and keeps the normal short retry.
 const STORE_UNREADABLE_CODES = new Set(['read_response_invalid', 'read_response_too_large']);
@@ -46,6 +50,18 @@ export function relayOpenFailureCode(error: unknown): RelayOpenFailureCode | und
   return undefined;
 }
 
+/** The code for a workspace policy check failure, at relay start or at the policy_verification stage. */
+export function policyVerificationFailureCode(error: unknown): PolicyVerificationFailureCode | undefined {
+  const message = field(error, 'message');
+  if (typeof message !== 'string') return undefined;
+  if (TRUST_MESSAGES.has(message)) return 'connection_trust_requires_recovery';
+  if (message === POLICY_AUTHORIZATION_MISSING) return 'workspace_policy_authorization_missing';
+  return undefined;
+}
+
+const POLICY_AUTHORIZATION_REMEDY = 'The workspace policy lost its server authorization. '
+  + 'Run dharma workspace sync to fetch a signed policy again.';
+
 const WINDOWS_CREDENTIALS_REMEDY = 'Device credentials cannot be read. If the Windows password was reset by an administrator, '
   + 'restore the previous password or re-enroll this device.';
 
@@ -63,6 +79,7 @@ export function relayOpenFailureRemedy(code: unknown, platform: NodeJS.Platform 
       return 'The credential store did not answer in time; the relay keeps retrying.';
     case 'connection_trust_requires_recovery':
       return 'Device enrollment trust cannot be verified. Run dharma login to re-authenticate this device.';
+    case 'workspace_policy_authorization_missing': return POLICY_AUTHORIZATION_REMEDY;
     case 'connection_anchor_lock_unavailable':
       return 'The device enrollment lock cannot be checked. Close other Dharma relays for this user; the relay retries on its own.';
     // An ownerless primary lock is quarantined on its own (#417). These stops are a lock that is not a regular file, a lock
@@ -83,6 +100,7 @@ export async function relayOpenFailureRemedyForHost(code: unknown,
   if (relayOpenFailureRemedy(code) === undefined) return undefined;
   // The lock remedy is the same on every platform, so it never needs the credential store.
   if (code === 'connection_anchor_lock_invalid' || code === 'connection_anchor_recovery_required') return LOCK_RECONCILIATION_REMEDY;
+  if (code === 'workspace_policy_authorization_missing') return POLICY_AUTHORIZATION_REMEDY;
   const platform = await openStore().then(store => BACKEND_PLATFORM[store.backend] ?? process.platform, () => process.platform);
   return relayOpenFailureRemedy(code, platform);
 }

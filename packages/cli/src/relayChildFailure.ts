@@ -1,3 +1,5 @@
+import { policyVerificationFailureCode } from './relayOpenFailure.js';
+
 // The local receipt for a relay child that exited. It holds stable codes only:
 // error text can quote paths or server values, so it is never stored here.
 const SCHEMA = 'dharma.local-relay-child-failure/v1';
@@ -15,7 +17,8 @@ export function relayChildFailureCode(error: unknown): string {
   if (message.startsWith('Another relay process') || message.startsWith('Cannot start a second relay')) {
     return 'relay_lease_unavailable';
   }
-  return 'relay_start_failed';
+  // Relay start checks the workspace policy, which reads the secure enrollment anchor, before any session open.
+  return policyVerificationFailureCode(error) ?? 'relay_start_failed';
 }
 
 export function relayStartFailureReceipt(input: { error: unknown; pid: number; version: string;
