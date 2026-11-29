@@ -243,6 +243,40 @@ test('status gives a one-line remedy when the relay cannot open its device ident
   }
 });
 
+const TRUST_REMEDY = 'Device enrollment trust cannot be verified. Run dharma login to re-authenticate this device.';
+const POLICY_AUTHORIZATION_REMEDY = 'The workspace policy lost its server authorization. '
+  + 'Run dharma workspace sync to fetch a signed policy again.';
+
+// The workspace policy check runs before session open and reads the secure enrollment anchor.
+test('status gives the recovery remedy when a running relay stops at the workspace policy check', async t => {
+  const f = await runningRelayHome(t);
+  for (const [failureCode, remedy] of [['connection_trust_requires_recovery', TRUST_REMEDY],
+    ['workspace_policy_authorization_missing', POLICY_AUTHORIZATION_REMEDY]] as const) {
+    await f.writeReceipt({...f.receipt, stage: 'policy_verification', failureCode});
+    assert.deepEqual(await f.reconnect(), {state: 'failing', lastSuccessfulPollAt: null, lastFailure: {
+      code: failureCode, at: f.at, stage: 'policy_verification', category: 'unexpected', remedy}});
+  }
+  // A policy check failure with no known code is not a device-wide failure.
+  const {failureCode: _failureCode, ...uncoded} = f.receipt;
+  await f.writeReceipt({...uncoded, stage: 'policy_verification'});
+  assert.equal((await f.reconnect()).state, 'awaiting_acknowledgement');
+});
+
+test('status gives the recovery remedy when the supervised relay child stops at the workspace policy check', async t => {
+  const home = await temporaryRoot(t, 'dharma-status-child-policy-');
+  await fs.mkdir(join(home, 'relay'));
+  await fs.writeFile(join(home, 'relay', 'supervisor.pid'), `${process.pid}\n`);
+  const at = new Date().toISOString();
+  const reconnect = async () => withHome(home, async () => (await run(['status']) as {reconnect: unknown}).reconnect);
+  for (const [code, remedy] of [['connection_trust_requires_recovery', TRUST_REMEDY],
+    ['workspace_policy_authorization_missing', POLICY_AUTHORIZATION_REMEDY]] as const) {
+    await fs.writeFile(join(home, 'relay', 'last-child-failure.json'), JSON.stringify({schema: 'dharma.local-relay-child-failure/v1',
+      code, at, pid: 4242, version: '0.2.214', workspaceId: null, supervisorPid: process.pid, exitCode: 1, signal: null}));
+    assert.deepEqual(await reconnect(), {state: 'failing', lastSuccessfulPollAt: null, lastFailure: {
+      code, at, exitCode: 1, signal: null, remedy}});
+  }
+});
+
 test('a session open failure without a known code still reads as failing, with no free text', async t => {
   const f = await runningRelayHome(t);
   await f.writeReceipt({...f.receipt, failureCode: 'C:/Users/someone/.secret'});
@@ -433,6 +467,13 @@ test('failure receipts keep stable codes and never store error text', () => {
     ['Relay policy is not registered to this enrolled device.', 'relay_policy_not_registered'],
     ['Another relay process is already running for this device.', 'relay_lease_unavailable'],
     ['Cannot start a second relay while process state is unknown.', 'relay_lease_unavailable'],
+    // The workspace policy check at relay start reads the secure enrollment anchor (before any session open).
+    ['Device configuration does not match the secure enrollment anchor. Run dharma login again.', 'connection_trust_requires_recovery'],
+    ['Device enrollment is not anchored in secure storage. Run dharma login again.', 'connection_trust_requires_recovery'],
+    ['Interrupted server signing keyset installation could not be verified. Run dharma login again.',
+      'connection_trust_requires_recovery'],
+    ['Workspace policy lost its server authorization. Run dharma workspace sync again.', 'workspace_policy_authorization_missing'],
+    [`Device configuration does not match the secure enrollment anchor. ${canary}`, 'relay_start_failed'],
     [canary, 'relay_start_failed'],
   ] as const) assert.equal(relayChildFailureCode(new Error(message)), code);
   const started = relayStartFailureReceipt({error: new Error(canary), pid: 10, version: '0.2.214', workspaceId: null});
@@ -461,6 +502,14 @@ test('the failure receipt schema admits both receipt forms and refuses text or a
   for (const receipt of [start, stamped, stamp({pid: 10, exitCode: null, signal: 'SIGKILL'}),
     stamp({pid: null, exitCode: null, signal: null})]) {
     assert.equal(validate(receipt), true, JSON.stringify(validate.errors));
+  }
+  for (const message of ['Device enrollment is not anchored in secure storage. Run dharma login again.',
+    'Workspace policy lost its server authorization. Run dharma workspace sync again.']) {
+    const coded = relayStartFailureReceipt({error: new Error(message), pid: 10, version, workspaceId: null});
+    assert.notEqual(coded.code, 'relay_start_failed');
+    assert.equal(validate(coded), true, JSON.stringify(validate.errors));
+    assert.equal(validate(relayChildExitReceipt({previous: coded, exit: {pid: 10, exitCode: 1, signal: null},
+      supervisorPid: 20, version})), true, JSON.stringify(validate.errors));
   }
   const {exitCode: _exitCode, ...withoutExitCode} = stamped;
   for (const receipt of [{...start, message: canary}, {...start, code: canary}, {...start, at: 'not-a-time'},
