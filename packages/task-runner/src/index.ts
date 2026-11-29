@@ -1684,6 +1684,7 @@ export function detectRegisteredCommandSandbox(options: { relayStateDirectory: s
     execPath: process.execPath,
     homedir,
     relayPid: process.pid,
+    env: process.env,
     lstat: path => lstat(path),
     readlink: path => readlink(path),
     realpath: path => realpath(path),
