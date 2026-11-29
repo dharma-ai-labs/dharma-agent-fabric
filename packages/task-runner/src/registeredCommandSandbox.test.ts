@@ -237,15 +237,22 @@ test('macOS and native Windows refuse with no file access and no process start',
 });
 
 test('bubblewrap is looked up only at fixed paths and must be trusted and recent', async () => {
+  // The WSL signal paths stay absent so the host is Linux; every other path gets the case's file.
+  const bwrapOnly = (value: ReturnType<typeof stats>) => async (path: string) => {
+    if (path === '/proc/sys/fs/binfmt_misc/WSLInterop' || path === '/run/WSL') {
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    }
+    return value;
+  };
   const cases: Array<[string, Partial<ProbeDependencies>, SandboxRefusalReason]> = [
     ['missing', { lstat: async () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); } }, 'bubblewrap_missing'],
     ['too old', { execFile: async () => ({ stdout: 'bubblewrap 0.5.0\n', stderr: '' }) }, 'bubblewrap_too_old'],
     ['unparseable version', { execFile: async () => ({ stdout: 'bwrap\n', stderr: '' }) }, 'bubblewrap_too_old'],
-    ['not root-owned', { lstat: async () => stats({ uid: 1000 }) }, 'bubblewrap_untrusted'],
-    ['writable by others', { lstat: async () => stats({ mode: 0o100777 }) }, 'bubblewrap_untrusted'],
-    ['writable by group', { lstat: async () => stats({ mode: 0o100775 }) }, 'bubblewrap_untrusted'],
-    ['setuid', { lstat: async () => stats({ mode: 0o104755 }) }, 'bubblewrap_untrusted'],
-    ['symbolic link', { lstat: async () => stats({ file: false, link: true }) }, 'bubblewrap_untrusted'],
+    ['not root-owned', { lstat: bwrapOnly(stats({ uid: 1000 })) }, 'bubblewrap_untrusted'],
+    ['writable by others', { lstat: bwrapOnly(stats({ mode: 0o100777 })) }, 'bubblewrap_untrusted'],
+    ['writable by group', { lstat: bwrapOnly(stats({ mode: 0o100775 })) }, 'bubblewrap_untrusted'],
+    ['setuid', { lstat: bwrapOnly(stats({ mode: 0o104755 })) }, 'bubblewrap_untrusted'],
+    ['symbolic link', { lstat: bwrapOnly(stats({ file: false, link: true })) }, 'bubblewrap_untrusted'],
   ];
   for (const [name, overrides, reason] of cases) {
     const calls: Call[] = [];
