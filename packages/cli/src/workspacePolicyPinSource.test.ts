@@ -183,7 +183,9 @@ test('an expired no-content authorization still loads offline, as before', async
 
 test('a file relabelled no-content cannot carry an expired content grant past the expiry check', async t => {
   const f = await fixture(t);
-  const relabelled = f.signedPolicy(f.server, 'content', f.expired());
+  // A content policy cannot be built from an expired grant, so the expired signed envelope is put in by hand.
+  const relabelled = f.signedPolicy(f.server, 'content');
+  relabelled.serverAuthorization = f.envelope(f.server, 'content', f.expired()) as OrganizationPolicy['serverAuthorization'];
   relabelled.evidence.automaticDisclosure = {mode: 'local_analysis'};
   await f.write(relabelled);
   await assert.rejects(f.load(), /invalid or expired/);
