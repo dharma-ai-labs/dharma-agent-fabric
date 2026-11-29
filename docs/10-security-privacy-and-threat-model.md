@@ -201,8 +201,11 @@ with, or `unavailable` when its journal entry predates the tuple.
   whether evidence is uploaded; it never supplies a command or its argv.
 - WSL2 has not been qualified on a real host, so a WSL2 host refuses tasks
   that name registered commands with `wsl2_unqualified` before bubblewrap is
-  looked up or any command starts. Tasks without registered commands are
-  unaffected. The WSL2 detection and the `wsl_interop_cut` probe check stay in
+  looked up or any command starts. A self-built WSL2 kernel whose release
+  lacks "microsoft" is still classed as WSL2 from `WSL_DISTRO_NAME`,
+  `WSL_INTEROP`, `/proc/sys/fs/binfmt_misc/WSLInterop` or `/run/WSL`, and an
+  unreadable kernel release refuses with `sandbox_probe_failed`. Tasks without
+  registered commands are unaffected. The WSL2 detection and the `wsl_interop_cut` probe check stay in
   the code, so re-enabling WSL2 after a recorded qualification is a one-line
   change; until then no receipt records host `wsl2`.
 - Tasks with registered commands and a network grant are refused; there is no
