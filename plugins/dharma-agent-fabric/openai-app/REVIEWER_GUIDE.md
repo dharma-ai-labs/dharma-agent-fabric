@@ -42,6 +42,11 @@ private review channel. They are never committed to this repository.
   either: TC-3 and TC-5 say in their expected outputs which extra rows a
   write adds and allow them. Fields not named in an expected output
   (timestamps, correlation IDs) can differ between runs.
+- Each expected output names fields of the tool's return. ChatGPT's reply can
+  leave out some named fields: in our runs it left out the OAuth scopes in
+  TC-1, the agent keys in TC-2 on mobile, and `validation_results` and
+  `capsule_hash` in TC-4. A case passes when ChatGPT calls the named tool once
+  and nothing it shows contradicts a named field.
 
 ## Run order
 
