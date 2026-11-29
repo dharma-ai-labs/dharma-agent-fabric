@@ -525,8 +525,7 @@ test('WSL2 is refused as wsl2_unqualified before bubblewrap is looked up or any 
 
 test('a WSL2 host whose kernel release lacks "microsoft" is refused from a second WSL signal, with only reads made', async () => {
   // A WSL2 user can boot a self-built kernel (kernel= in .wslconfig) whose release has no "microsoft".
-  const release = '6.10.3-custom
-';
+  const release = '6.10.3-custom\n';
   const enoent = () => Object.assign(new Error('missing'), { code: 'ENOENT' });
   const cases: Array<[string, Readonly<Record<string, string>>, string | null, Call[]]> = [
     ['WSL_DISTRO_NAME', { WSL_DISTRO_NAME: 'Ubuntu' }, null, ['readFile:/proc/sys/kernel/osrelease']],
@@ -655,8 +654,7 @@ test('the customer guide names what is not visible inside the sandbox and asks f
 test('the user_namespaces_unavailable rows in the README and customer guide do not recommend WSL2', async () => {
   for (const url of [new URL('../README.md', import.meta.url), new URL('../../../docs/onboarding/customer-guide.md', import.meta.url)]) {
     const text = await readFile(url, 'utf8');
-    const rows = text.split('
-').filter(line => line.startsWith('| `user_namespaces_unavailable` |'));
+    const rows = text.split('\n').filter(line => line.startsWith('| `user_namespaces_unavailable` |'));
     assert.equal(rows.length, 1, url.pathname);
     assert.doesNotMatch(rows[0]!, /WSL/, `${url.pathname}: WSL2 refuses tasks that name registered commands`);
   }
