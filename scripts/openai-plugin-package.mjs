@@ -140,6 +140,13 @@ export function validatePluginPackage(entries, { allowPlaceholders = false } = {
   for (const key of ['test_credentials', 'reviewer_instructions']) {
     if (text.includes(`"${key}"`)) problems.push(`plugin.json must not contain ${key}: ZIP metadata rejects it`);
   }
+  // Placeholders stand for reviewer values from the private seed receipt, so
+  // they belong only in the review cases. A public field is never filled from
+  // the private copy, so a placeholder there is refused even in a draft.
+  const publicManifest = structuredClone(manifest);
+  delete publicManifest.extensions['com.openai'].review?.test_cases;
+  const publicLeft = [...new Set(JSON.stringify(publicManifest).match(PLACEHOLDER) ?? [])];
+  if (publicLeft.length) problems.push(`plugin.json has placeholder ${publicLeft.join(', ')} outside the review cases: public fields are never filled from the private copy`);
   if (!allowPlaceholders) {
     const left = [...new Set(text.match(PLACEHOLDER) ?? [])];
     if (left.length) problems.push(`unsubstituted placeholders: ${left.join(', ')} (pass --submission <substituted copy>)`);
@@ -148,8 +155,11 @@ export function validatePluginPackage(entries, { allowPlaceholders = false } = {
   if (!entries.has('mcp.json')) {
     problems.push('mcp.json is missing at the ZIP root');
   } else {
+    const mcpText = entries.get('mcp.json').toString('utf8');
+    const mcpLeft = [...new Set(mcpText.match(PLACEHOLDER) ?? [])];
+    if (mcpLeft.length) problems.push(`mcp.json has placeholder ${mcpLeft.join(', ')}: it is public and never filled from the private copy`);
     try {
-      const servers = Object.entries(JSON.parse(entries.get('mcp.json').toString('utf8')).mcpServers ?? {});
+      const servers = Object.entries(JSON.parse(mcpText).mcpServers ?? {});
       if (servers.length !== 1) problems.push(`mcp.json must declare exactly one MCP server (has ${servers.length})`);
       for (const [name, server] of servers) {
         if (!server.type) problems.push(`mcp.json server ${name} needs a transport type`);
@@ -249,6 +259,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename
   mkdirSync(dirname(resolve(options.out)), { recursive: true });
   writeFileSync(options.out, zip);
   const manifest = JSON.parse(entries.get('plugin.json').toString('utf8'));
+  const reviewPlaceholders = [...new Set(entries.get('plugin.json').toString('utf8').match(PLACEHOLDER) ?? [])].map(name => name.slice(2, -2)).sort();
   process.stdout.write(`${JSON.stringify({
     ok: true,
     out: options.out,
@@ -256,6 +267,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename
     version: manifest.version,
     entries: [...entries.keys()].sort(),
     draft: options.allowPlaceholders,
+    reviewPlaceholders,
     demoRecordingUrl: Boolean(options.demoRecordingUrl),
   })}\n`);
 }

@@ -66,3 +66,31 @@ jobs:
         run: |
           npm sbom --workspaces --include-workspace-root --sbom-format cyclonedx > agent-fabric.cdx.json
           node -e "const fs=require('fs'); const bom=JSON.parse(fs.readFileSync('agent-fabric.cdx.json')); if (bom.bomFormat !== 'CycloneDX' || !Array.isArray(bom.components)) process.exit(1)"
+
+  openai-plugin-package:
+    name: OpenAI plugin package (draft ZIP)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Use Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.22.0
+
+      # Public CI has no reviewer values, so it builds the draft: placeholders
+      # are allowed only in the review cases, and the packager refuses any in
+      # a public field. The upload ZIP is built from the private substituted
+      # copy, never from this artifact.
+      - name: Build the draft plugin ZIP
+        run: node scripts/openai-plugin-package.mjs --allow-placeholders --out dist/openai-plugin/dharma-agent-fabric-plugin-draft.zip
+
+      - name: Upload the draft plugin ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: openai-plugin-package-draft
+          path: dist/openai-plugin/dharma-agent-fabric-plugin-draft.zip
+          if-no-files-found: error
+          retention-days: 30

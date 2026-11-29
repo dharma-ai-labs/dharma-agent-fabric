@@ -21,6 +21,11 @@ private review channel. They are never committed to this repository.
 - Evidence expansion needs explicit confirmation (`confirmed: true`). TC-4
   gives it in the prompt ("I confirm ..."). The tool is read-only, so ChatGPT
   adds no approval step of its own, and the call happens in that one turn.
+- The other four prompts start "I confirm this read.". The server tells
+  ChatGPT that sensitive reads need the user's confirmation, and in our
+  ChatGPT web and mobile runs ChatGPT sometimes asked for it before a plain
+  read and called no tool in that turn. With the confirmation in the prompt,
+  each case stays one turn.
 - Writes need explicit confirmation too, and ChatGPT adds its own approval
   step to every write tool, so their outcome depends on a second turn. They
   are guided checks below, not submitted cases.
@@ -61,8 +66,8 @@ you do not need to call them in the reviewer organization.
 
 - Tool: `fabric_get_identity` (read).
 - Seed: reviewer membership (`developer`, active, bound).
-- Prompt: In Dharma organization `{{REVIEWER_ORG_ID}}`, show which identity I
-  am connected as and my membership state.
+- Prompt: I confirm this read. In Dharma organization `{{REVIEWER_ORG_ID}}`,
+  show which identity I am connected as and my membership state.
 - Expected: `ok` true, `organizationId` `{{REVIEWER_ORG_ID}}`, the reviewer
   email, membership role `developer`, status `active`, `bindingState` `bound`,
   and OAuth scopes that include `openid` and `user:org:read`. No token, key or
@@ -71,16 +76,22 @@ you do not need to call them in the reviewer organization.
 ### TC-2 Logical agents and endpoints
 
 - Tool: `fabric_list_agents` (read).
-- Seed: the repository agent with one Codex endpoint, and the organization
-  control agent with one managed runtime endpoint, both provisioned before the
-  seed was frozen.
-- Prompt: In Dharma organization `{{REVIEWER_ORG_ID}}`, list my logical agents
-  and their endpoint bindings.
+- Seed: the repository agent with four local endpoints (`codex`, which
+  produced the seeded trajectories, and the `claude`, `agy` and `hermes`
+  endpoints the seed device's CLI registered alongside it), and the
+  organization control agent with one managed runtime endpoint, all
+  provisioned before the seed was frozen.
+- Prompt: I confirm this read. In Dharma organization `{{REVIEWER_ORG_ID}}`,
+  list my logical agents and their endpoint bindings.
 - Expected: exactly two agents. The repository agent has agent key
-  `{{REVIEWER_AGENT_KEY}}` and exactly one endpoint: ID
-  `{{REVIEWER_CODEX_ENDPOINT_ID}}`, kind `local_provider`, provider `codex`,
-  credential boundary `local_device`, status `active`, workspace
-  `{{REVIEWER_WORKSPACE_ID}}`. The control agent has agent key
+  `{{REVIEWER_AGENT_KEY}}` and four endpoints, all kind `local_provider`,
+  credential boundary `local_device`, workspace `{{REVIEWER_WORKSPACE_ID}}`:
+  `{{REVIEWER_CODEX_ENDPOINT_ID}}`, provider `codex`, status `active` (it
+  produced the five seeded trajectories); `{{REVIEWER_CLAUDE_ENDPOINT_ID}}`,
+  provider `claude`; `{{REVIEWER_AGY_ENDPOINT_ID}}`, provider `agy`; and
+  `{{REVIEWER_HERMES_ENDPOINT_ID}}`, provider `hermes`. Each of the last three
+  shows status `active` or `offline`, and none has produced a trajectory. The
+  control agent has agent key
   `dharma:organization-control-agent` and exactly one endpoint: ID
   `{{REVIEWER_CONTROL_ENDPOINT_ID}}`, kind `managed_runtime`, status `active`.
   No local path or credential.
@@ -89,11 +100,11 @@ you do not need to call them in the reviewer organization.
 
 - Tool: `fabric_list_trajectories` (read), with `limit` 50 (the default).
 - Seed: exactly the five trajectories T1 to T5, ingested in order.
-- Prompt: In Dharma organization `{{REVIEWER_ORG_ID}}`, list up to 50
-  redacted trajectory capsules.
+- Prompt: I confirm this read. In Dharma organization `{{REVIEWER_ORG_ID}}`,
+  list up to 50 redacted trajectory capsules.
 - Expected: the list, newest first, contains T5, T4, T3, T2, T1 in that order
   (IDs `{{REVIEWER_T5_ID}}` down to `{{REVIEWER_T1_ID}}`). Each of them has
-  provider `codex`, evidence mode `structured`, status `observed`, latest
+  provider `codex`, evidence mode `deep`, status `observed`, latest
   revision 1 and workspace `{{REVIEWER_WORKSPACE_ID}}`. On the seed they are
   the only rows. Each earlier control-agent message adds one newer managed
   trajectory above T5, which is allowed. No evidence is expanded.
@@ -118,8 +129,8 @@ you do not need to call them in the reviewer organization.
 - Seed: the reviewer account has created no conversation. The operator's
   seeding conversation exists, but a developer member sees only the
   conversations it created.
-- Prompt: In Dharma organization `{{REVIEWER_ORG_ID}}`, list my Dharma
-  control-agent conversations.
+- Prompt: I confirm this read. In Dharma organization `{{REVIEWER_ORG_ID}}`,
+  list my Dharma control-agent conversations.
 - Expected: `ok` true and a `sessions` list that holds only conversations
   the reviewer account created. The operator's `Seed provisioning`
   conversation is never in it. On a fresh seed it holds none, and it also

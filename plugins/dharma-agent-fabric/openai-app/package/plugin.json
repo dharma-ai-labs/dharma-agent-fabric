@@ -5,7 +5,6 @@
   "description": "Connect local coding agents to organization-wide trajectory evaluation, bounded task orchestration, A2A communication, and signed Skill remediation.",
   "author": {
     "name": "Dharma AI Labs",
-    "email": "nikita@dharma-ai.io",
     "url": "https://www.dharma-ai.io"
   },
   "homepage": "https://www.dharma-ai.io",

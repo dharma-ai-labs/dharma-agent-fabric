@@ -113,6 +113,8 @@ Rules the packager checks (`npm run plugin:openai-package:check` tests them):
 - no `test_credentials` or `reviewer_instructions`: the reviewer password is
   entered in the portal's Review details form, never in the ZIP;
 - no `{{...}}` placeholder left, unless `--allow-placeholders` builds a draft;
+  even a draft refuses a placeholder outside the review cases, since public
+  fields and `mcp.json` are never filled from the private copy;
 - exactly one MCP server with a transport type and an `https` URL, and its
   `extensions["com.openai"].auth` object (the portal reads auth settings from
   `mcp.json`): `oauth` with `client.mode` `dcr`, since the server uses Clerk
@@ -128,13 +130,16 @@ node scripts/openai-plugin-package.mjs --submission <substituted-copy.json> --de
 ```
 
 A draft from the committed file (`--allow-placeholders`) is for checking the
-layout only and must never be uploaded for review.
+layout only and must never be uploaded for review. CI builds that draft on
+every push in the `openai-plugin-package` job and keeps it as the workflow
+artifact `openai-plugin-package-draft`; its build summary lists the review
+placeholders the private copy supplies.
 
-The icons are the Dharma mark already shipped as the Claude plugin icon
-(`plugins/claude/dharma-agent-fabric/assets/logo.png`). Brand OS still lists
-the mark as proposed, so the owner confirms it, or supplies a replacement,
-before upload. Country availability (`publication.countries`) and the video
-walkthrough URL are not set in the package yet.
+Both icons are the cleaned Dharma mark: the Claude plugin icon
+(`plugins/claude/dharma-agent-fabric/assets/logo.png`) without the faint
+four-point sparkle in its bottom-right corner, 512x512 PNG. Country
+availability (`publication.countries`) and the video walkthrough URL are not
+set in the package yet.
 
 The fifth positive case of the earlier app submission was dropped: it
 expected `fabric_list_workspaces` to fail with `insufficient_scope` for a

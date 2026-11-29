@@ -30,8 +30,9 @@ Codex share one plugin directory, so one plugin ZIP submission covers both.
 - [x] Reviewer OAuth installation and staging reviewer script recorded; production proof is the post-deploy gate.
 - [x] Plugin ZIP layout: root `plugin.json` with `extensions["com.openai"]`, root `mcp.json`, skills, no hooks and no `.app.json`, built and validated by `node scripts/openai-plugin-package.mjs` (`npm run plugin:openai-package:check`).
 - [x] Exactly five positive and three negative review cases in `chatgpt-app-submission.json`, carried into `plugin.json` `review.test_cases` by the packager.
-- [x] `logo` and `composerIcon` declared and shipped under `assets/` (square PNG, 512 pixels).
-- [ ] Owner confirms the Dharma mark used for `logo` and `composerIcon`, or supplies the final brand asset (Brand OS lists the mark as proposed).
+- [x] `logo` and `composerIcon` declared and shipped under `assets/` (square PNG, 512 pixels): the cleaned Dharma mark, without the sparkle in the bottom-right corner.
+- [ ] Owner sees the cleaned mark on the portal page before submitting.
+- [x] CI builds the draft plugin ZIP (`openai-plugin-package-draft` artifact); no placeholder is left in a public field.
 - [ ] Video walkthrough of the five cases and the plugin recorded, its reviewer-accessible URL passed as `--demo-recording-url`.
 - [ ] Reviewer test account works with no MFA and no email code, and its password is entered in the portal's Review details form, not in the ZIP.
 - [ ] The five positive and three negative cases also observed in Codex in the ChatGPT desktop app, if OpenAI review covers Codex surfaces for this plugin.

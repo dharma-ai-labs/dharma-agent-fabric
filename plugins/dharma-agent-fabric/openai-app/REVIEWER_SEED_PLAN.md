@@ -79,7 +79,8 @@ it fails and names the field while any placeholder is left.
 | `{{REVIEWER_ORG_ID}}` | Reviewer organization ID | 1 |
 | `{{REVIEWER_WORKSPACE_ID}}` | Workspace ID of the demo repository | 3 |
 | `{{REVIEWER_AGENT_KEY}}` | Agent key of the repository agent | 3 |
-| `{{REVIEWER_CODEX_ENDPOINT_ID}}` | ID of the one active Codex endpoint | 3 |
+| `{{REVIEWER_CODEX_ENDPOINT_ID}}` | ID of the active Codex endpoint, the one that produces T1 to T5 | 3 |
+| `{{REVIEWER_CLAUDE_ENDPOINT_ID}}`, `{{REVIEWER_AGY_ENDPOINT_ID}}`, `{{REVIEWER_HERMES_ENDPOINT_ID}}` | IDs of the `claude`, `agy` and `hermes` endpoints on the same repository agent (see step 3) | 3 |
 | `{{REVIEWER_T1_ID}}` to `{{REVIEWER_T5_ID}}` | IDs of trajectories T1 to T5 (`{{REVIEWER_T1_ID}}`, `{{REVIEWER_T2_ID}}`, `{{REVIEWER_T3_ID}}`, `{{REVIEWER_T4_ID}}`, `{{REVIEWER_T5_ID}}`) | 4 |
 | `{{REVIEWER_T1_CAPSULE_HASH}}` | `capsule_hash` of trajectory 1, revision 1 | 4 |
 | `{{REVIEWER_CONTROL_ENDPOINT_ID}}` | ID of the control agent's managed runtime endpoint | 7 |
@@ -106,9 +107,9 @@ rebuild changes the substituted copy and never the committed package.
 | Repository | One synthetic public demo repository whose `README.md` starts with `# Dharma reviewer demo`, cloned on the seed device at a path that has no Codex session history | step 3 |
 | Device | One Dharma-controlled seed device enrolled in the organization, relay stopped after seeding | TC-2 |
 | Workspace | One workspace for the demo repository | TC-2, TC-3 |
-| Repository agent | Exactly one, with exactly one endpoint: `local_provider`, `codex`, `local_device`, `active` | TC-2 |
+| Repository agent | Exactly one, with four `local_provider` endpoints, credential boundary `local_device`: `codex`, `active`, which produces T1 to T5; `claude`, `agy` and `hermes`, each `active` or `offline`, with no trajectory (see step 3) | TC-2 |
 | Content disclosure policy | Off, never turned on, so every seed capsule is a default capsule with the 90-day retention and no admin-chosen shorter one applies | TC-4 |
-| Trajectories | Exactly T1 to T5, ingested in that order, each revision 1, provider `codex`, evidence mode `structured`, capsule status `completed` (stored as `observed`) | TC-3, TC-4 |
+| Trajectories | Exactly T1 to T5, ingested in that order, each revision 1, provider `codex`, evidence mode `deep`, capsule status `completed` (stored as `observed`) | TC-3, TC-4 |
 | Conversations | None created by the reviewer account. The operator's seeding conversation exists but a developer member does not see it | TC-5 |
 | Not present | No learning policy, no scheduled analysis, no control-agent message, no other device, workspace, agent or trajectory | TC-2, TC-3 |
 
@@ -185,13 +186,23 @@ private seed receipt.
    or code it names (for example approve the repository source scope as the
    operator) and rerun the same command.
 
-   Attach only `codex`. Then call `fabric_list_agents` and
+   Pass `--provider codex`. Then call `fabric_list_agents` and
    `fabric_list_workspaces` as the operator. There must be exactly one agent,
-   the `repo:` agent, with exactly one Codex endpoint, `active`, and exactly
-   one workspace. If there is any other agent, endpoint or workspace, do not
-   continue: rebuild the organization from step 1. Record
+   the `repo:` agent, with its Codex endpoint `active`, and exactly one
+   workspace. If there is any other agent or workspace, do not continue:
+   rebuild the organization from step 1. Record
    `{{REVIEWER_WORKSPACE_ID}}`, `{{REVIEWER_AGENT_KEY}}` and
-   `{{REVIEWER_CODEX_ENDPOINT_ID}}`. Between this step and step 5, do not use
+   `{{REVIEWER_CODEX_ENDPOINT_ID}}`.
+
+   The current reviewer seed also has `claude`, `agy` and `hermes` endpoints
+   on that agent. Connect was rerun after a refused stage, and the CLI release
+   used for the seed then registered every local provider, although only
+   `codex` was selected. Those three endpoints produce no trajectory. Record
+   them as `{{REVIEWER_CLAUDE_ENDPOINT_ID}}`, `{{REVIEWER_AGY_ENDPOINT_ID}}`
+   and `{{REVIEWER_HERMES_ENDPOINT_ID}}`. A current CLI keeps the selected
+   providers, so a rebuild with it registers `codex` only; then change TC-2
+   in `chatgpt-app-submission.json` and `REVIEWER_GUIDE.md` to that one
+   endpoint before submitting. Between this step and step 5, do not use
    Codex on the seed device for anything else: while the relay runs, every
    Codex session there is captured and synced as an extra trajectory.
 4. **Trajectories.** From the enrolled seed device, submit five
@@ -199,7 +210,7 @@ private seed receipt.
    (`POST /api/v1/orgs/{organizationId}/agent-fabric/trajectories`), one at a
    time in order T1 to T5, with the IDs generated for this build (see
    Placeholders; never an ID from an earlier build or another organization),
-   revision 1, provider `codex`, evidence mode `structured` and status
+   revision 1, provider `codex`, evidence mode `deep` and status
    `completed`. The content disclosure policy stays off for this step in
    either option below, so the capsules are default capsules. Record the five IDs as `{{REVIEWER_T1_ID}}` to
    `{{REVIEWER_T5_ID}}` and the time T1 was submitted as the seed time. Then
@@ -216,8 +227,8 @@ private seed receipt.
    enrolled. No new trajectory can arrive after this.
 6. **Trajectory count check.** As the operator, call
    `fabric_list_trajectories` with `limit` 10. It must return exactly 5 rows,
-   T5 to T1 newest first, each with provider `codex`, evidence mode
-   `structured`, status `observed`, latest revision 1 and workspace
+   T5 to T1 newest first, each with provider `codex`, evidence mode `deep`,
+   status `observed`, latest revision 1 and workspace
    `{{REVIEWER_WORKSPACE_ID}}`. If it returns more or different rows, do not
    continue: rebuild the organization from step 1.
 7. **Control agent.** As the operator, call
