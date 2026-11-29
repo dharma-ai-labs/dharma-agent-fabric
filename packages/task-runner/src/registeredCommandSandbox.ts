@@ -42,6 +42,17 @@ export const SANDBOX_FIX: Readonly<Record<SandboxRefusalReason, string>> = Objec
   network_not_denied: 'Give tasks that name registered commands the network authority deny.',
 });
 
+/**
+ * The fix line for `user_namespaces_unavailable` when AppArmor's user-namespace restriction is the
+ * only one on this host (Ubuntu 23.10 and later, 24.04 included, with no AppArmor profile for
+ * bubblewrap). The profile is `packaging/apparmor/bwrap-dharma`, printed in the customer guide.
+ */
+export const SANDBOX_FIX_APPARMOR_USERNS = 'AppArmor restricts user namespaces on this host. As an administrator, save the '
+  + 'bwrap-dharma profile from the customer guide (Host requirements for registered commands) as /etc/apparmor.d/bwrap-dharma, '
+  + 'then run sudo apparmor_parser -r /etc/apparmor.d/bwrap-dharma. Any local user can run bubblewrap with it; the programs '
+  + 'bubblewrap starts get no capabilities and cannot create user namespaces. '
+  + 'Do not set kernel.apparmor_restrict_unprivileged_userns=0, which lifts the restriction for every program.';
+
 export type HostLayoutEntry = 'symlink' | 'directory' | 'absent';
 export type HostLayout = Record<typeof LAYOUT_NAMES[number], HostLayoutEntry>;
 
@@ -374,8 +385,8 @@ export interface ProbeDependencies {
   commandEnvironment?: (source: NodeJS.ProcessEnv, cwd: string) => Record<string, string>;
 }
 
-function refused(reason: SandboxRefusalReason, detail: string): RefusedSandbox {
-  return { usable: false, reason, detail, fix: SANDBOX_FIX[reason] };
+function refused(reason: SandboxRefusalReason, detail: string, fix = SANDBOX_FIX[reason]): RefusedSandbox {
+  return { usable: false, reason, detail, fix };
 }
 
 function version(text: string): [number, number, number] | null {
@@ -393,16 +404,19 @@ function atLeast(value: readonly number[], minimum: readonly number[]) {
 const missing = (error: unknown) => ['ENOENT', 'ENOTDIR'].includes(String((error as NodeJS.ErrnoException)?.code));
 
 async function hostSettings(deps: ProbeDependencies) {
-  const values: string[] = [];
+  const values: Record<string, string> = {};
   for (const [name, path] of [
     ['apparmor_restrict_unprivileged_userns', '/proc/sys/kernel/apparmor_restrict_unprivileged_userns'],
     ['max_user_namespaces', '/proc/sys/user/max_user_namespaces'],
     ['unprivileged_userns_clone', '/proc/sys/kernel/unprivileged_userns_clone'],
   ] as const) {
     const value = await deps.readFile(path).then(buffer => buffer.toString('utf8').trim(), () => 'absent');
-    values.push(`${name}=${/^\d+$/.test(value) ? value : 'absent'}`);
+    values[name] = /^\d+$/.test(value) ? value : 'absent';
   }
-  return values.join(' ');
+  // AppArmor is the cause only when it restricts user namespaces and nothing else turns them off.
+  const apparmorOnly = values.apparmor_restrict_unprivileged_userns === '1' && values.max_user_namespaces !== '0'
+    && values.unprivileged_userns_clone !== '0';
+  return { text: Object.entries(values).map(([name, value]) => `${name}=${value}`).join(' '), apparmorOnly };
 }
 
 /**
@@ -519,8 +533,9 @@ async function runProbe(deps: ProbeDependencies, sandbox: UsableSandbox, node: s
     // that, with bubblewrap's own message and no probe output.
     const setupFailed = run.started && run.exitCode !== 0 && !run.stdout.trim() && firstLine.startsWith('bwrap:');
     if (!run.started || setupFailed) {
-      return refused('user_namespaces_unavailable',
-        `${firstLine.slice(0, 200)}${firstLine ? '; ' : ''}${await hostSettings(deps)}`);
+      const settings = await hostSettings(deps);
+      return refused('user_namespaces_unavailable', `${firstLine.slice(0, 200)}${firstLine ? '; ' : ''}${settings.text}`,
+        settings.apparmorOnly ? SANDBOX_FIX_APPARMOR_USERNS : SANDBOX_FIX.user_namespaces_unavailable);
     }
     if (run.timedOut) return refused('sandbox_probe_failed', 'probe timed out');
     if (run.exitCode !== 0) return refused('sandbox_probe_failed', `probe exit code ${run.exitCode}`);
