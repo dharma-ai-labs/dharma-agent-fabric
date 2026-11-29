@@ -1228,6 +1228,7 @@ test('workspace synchronization validates policy against the server-returned can
     registry: async () => [requested, canonical],
     reconcileWorkspaceRegistration: reconcile,
     readDeviceConfig: async () => ({ serverPublicKeyEd25519: 'fixture_key' }),
+    anchoredServerSigningTrust: async () => ({ serverPublicKeyEd25519: 'fixture_key' }),
     materializeWorkspacePolicy: async (input: { workspaceId: string; dryRun: boolean }) => {
       calls.push('verify');
       assert.equal(input.workspaceId, canonical.workspaceId);
@@ -1315,6 +1316,7 @@ test('canonical registration cannot bypass signed-policy verification or bind af
     receiptAwareProviderCapabilities: async () => [], selectedProviderAdapters: () => [],
     registry: async () => [f.canonical], reconcileWorkspaceRegistration: reconcile,
     readDeviceConfig: async () => ({ serverPublicKeyEd25519: 'fixture_key' }),
+    anchoredServerSigningTrust: async () => ({ serverPublicKeyEd25519: 'fixture_key' }),
     materializeWorkspacePolicy: async () => { throw new Error('signature invalid'); },
   });
   const fabric = { registerWorkspace: async () => ({ ...f.response, organizationPolicyAuthorization: {} }) };
