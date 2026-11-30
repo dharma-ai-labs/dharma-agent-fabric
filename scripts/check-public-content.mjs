@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
+import { privateTerms, prohibitedPublicText } from './public-content-patterns.mjs';
 
 const prohibitedPaths = [
   [/^docs\/superpowers\//i, 'implementation plans belong in a private engineering repository'],
@@ -9,20 +10,8 @@ const prohibitedPaths = [
   [/^\.github\/workflows\/deploy-/i, 'production deployment workflows belong in the private control plane'],
 ];
 
-const prohibitedPublicText = [
-  [/\bDIA-\d+\b/g, 'private work-tracker identifier'],
-  [/\borg_[A-Za-z0-9]{18,}\b/g, 'live organization identifier'],
-];
-
 function lineNumber(source, offset) {
   return source.slice(0, offset).split('\n').length;
-}
-
-function privateTerms() {
-  return String(process.env.DHARMA_PUBLIC_CONTENT_DENYLIST || '')
-    .split(/[\n,]/)
-    .map((value) => value.trim().toLowerCase())
-    .filter((value) => value.length >= 3);
 }
 
 function trackedFiles() {
