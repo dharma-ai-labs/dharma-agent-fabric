@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { prohibitedPublicText } from './public-content-patterns.mjs';
+import { privateTerms, prohibitedPublicText } from './public-content-patterns.mjs';
 
 const prohibitedPaths = [
   [/^docs\/superpowers\//i, 'implementation plans belong in a private engineering repository'],
@@ -12,13 +12,6 @@ const prohibitedPaths = [
 
 function lineNumber(source, offset) {
   return source.slice(0, offset).split('\n').length;
-}
-
-function privateTerms() {
-  return String(process.env.DHARMA_PUBLIC_CONTENT_DENYLIST || '')
-    .split(/[\n,]/)
-    .map((value) => value.trim().toLowerCase())
-    .filter((value) => value.length >= 3);
 }
 
 function trackedFiles() {

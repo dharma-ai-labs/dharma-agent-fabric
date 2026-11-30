@@ -2,7 +2,13 @@ name: Pull request metadata
 
 # Branch names, titles, bodies and commit messages are public and cannot be
 # scrubbed after a push. `edited` re-runs the check after a title or body fix.
+# The push to main run checks the commit messages that landed, including text
+# typed in the merge dialog or pushed directly. It can only detect, not scrub;
+# only a ruleset that requires this check on main can stop a merge.
 on:
+  push:
+    branches:
+      - main
   pull_request:
     types:
       - opened
@@ -14,7 +20,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: pr-metadata-${{ github.event.pull_request.number }}
+  group: pr-metadata-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -34,12 +40,14 @@ jobs:
         with:
           node-version: 22.22.0
 
-      # Untrusted text reaches the script only through the environment.
+      # Untrusted text reaches the script only through the environment. Fork pull
+      # requests get no secrets, so they run without the private denylist.
       - name: Check branch name, title, body and commit messages
         env:
+          DHARMA_PUBLIC_CONTENT_DENYLIST: ${{ secrets.DHARMA_PUBLIC_CONTENT_DENYLIST }}
           PR_HEAD_REF: ${{ github.head_ref }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.after }}
         run: node scripts/check-pr-metadata.mjs

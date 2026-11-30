@@ -1,12 +1,15 @@
 // Pull request metadata (head branch name, title, body and commit messages) is
 // published with the pull request and cannot be scrubbed after a push. Hold it to
-// the same patterns as tracked files. Findings name the field, never the match.
+// the same boundary as tracked files: the shared patterns and the private
+// DHARMA_PUBLIC_CONTENT_DENYLIST terms. On a push to main the same command checks
+// the pushed commit messages, which catches text typed in the merge dialog or
+// pushed directly. Findings name the field, never the match.
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { prohibitedPublicText } from './public-content-patterns.mjs';
+import { privateTerms, prohibitedPublicText } from './public-content-patterns.mjs';
 
-export function checkPullRequestMetadata({ branch = '', title = '', body = '', commits = [] }) {
+export function checkPullRequestMetadata({ branch = '', title = '', body = '', commits = [] }, denylist = privateTerms()) {
   const fields = [
     ['branch name', branch],
     ['pull request title', title],
@@ -19,6 +22,8 @@ export function checkPullRequestMetadata({ branch = '', title = '', body = '', c
       // search() ignores and restores lastIndex, so the shared global patterns stay stateless.
       if (String(text).search(pattern) !== -1) findings.push(`${field}: ${reason}`);
     }
+    const lower = String(text).toLowerCase();
+    if (denylist.some((term) => lower.includes(term))) findings.push(`${field}: private denylist match`);
   }
   return findings;
 }
