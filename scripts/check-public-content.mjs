@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
+import { prohibitedPublicText } from './public-content-patterns.mjs';
 
 const prohibitedPaths = [
   [/^docs\/superpowers\//i, 'implementation plans belong in a private engineering repository'],
@@ -7,11 +8,6 @@ const prohibitedPaths = [
   [/^docs\/(?:00-product-specification|01-system-architecture|02-repository-and-module-layout|13-host-adapter-plan|14-openai-plugin-and-app)\.md$/i, 'internal product and implementation planning is not public'],
   [/^docs\/onboarding\/(?!customer-guide\.md$).*(?:first-ga|production-launch|customer-specific).*\.md$/i, 'customer-specific launch guides are private'],
   [/^\.github\/workflows\/deploy-/i, 'production deployment workflows belong in the private control plane'],
-];
-
-const prohibitedPublicText = [
-  [/\bDIA-\d+\b/g, 'private work-tracker identifier'],
-  [/\borg_[A-Za-z0-9]{18,}\b/g, 'live organization identifier'],
 ];
 
 function lineNumber(source, offset) {
