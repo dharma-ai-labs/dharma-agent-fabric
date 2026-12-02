@@ -1189,6 +1189,23 @@ test('batch capture requires an explicit bound before touching the workspace', a
   await assert.rejects(() => run(['evidence', 'capture-batch']), /requires --maximum-sessions or --session-ids-file/);
 });
 
+test('segment upload and the relay capture timer are not refused before HQ is asked', async () => {
+  // HQ answers in workspace registration (serverCapabilities.sessionSegmentUpload)
+  // on every run, so nothing is refused up front: these stop at their own next step.
+  const home = await mkdtemp(join(tmpdir(), 'dharma-cli-segment-gate-'));
+  const previous = process.env.DHARMA_HOME;
+  process.env.DHARMA_HOME = home;
+  try {
+    await assert.rejects(() => run(['evidence', 'capture-segments', '--sync', '--provider', 'claude']),
+      /Missing required option --workspace\./);
+    await assert.rejects(() => run(['relay', 'start', '--policy', join(home, 'policy.json'), '--capture-sessions']),
+      /Relay requires current enrollment\./);
+  } finally {
+    if (previous === undefined) delete process.env.DHARMA_HOME;
+    else process.env.DHARMA_HOME = previous;
+  }
+});
+
 test('single capture selects an older session exactly and advances a changing session revision', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dharma-cli-capture-'));
   const home = join(root, 'home');
@@ -1769,6 +1786,55 @@ test('queued capsules from a replaced device are retained locally but never sent
   assert.deepEqual(discarded, [{ trajectoryId: old.trajectoryId, reason: 'device_binding_changed' }]);
   assert.deepEqual(sent, [current.trajectoryId]);
   assert.equal(old.deviceId, '11111111-1111-4111-8111-111111111111');
+});
+
+test('queued session segments stay queued unless the caller holds the segment upload answer from its own refresh', async () => {
+  const base = await materializeWorkspacePolicy({
+    workspace: await mkdtemp(join(tmpdir(), 'dharma-queued-segments-')),
+    organizationId: 'org_northstar', revision: 'local',
+  });
+  const workspaceId = 'workspace-northstar';
+  const deviceId = '22222222-2222-4222-8222-222222222222';
+  const session = {
+    provider: 'codex' as const, sessionId: 'long-session', sourcePath: '/private/codex.jsonl',
+    workspace: '/repo', coverage: 'observed' as const,
+    startedAt: '2026-09-23T00:00:00.000Z', endedAt: '2026-09-23T00:00:01.000Z',
+    records: [{ native: { type: 'message' }, sourcePath: '/private/codex.jsonl', line: 1,
+      workspace: '/repo', timestamp: '2026-09-23T00:00:00.000Z', kind: 'metadata' as const }],
+  };
+  const build = (segment?: { index: number }) => buildTrajectoryCapsule({
+    organizationId: 'org_northstar', deviceId, workspaceId, session, policy: base.policy,
+    rawContentId: `sha256:${'a'.repeat(64)}`, rawBytes: 32, ...(segment ? { segment } : {}),
+  });
+  const whole = build();
+  const segment = build({ index: 0 });
+  assert.match(String(segment.sessionId), /:segment:000000$/);
+  // A segment's session id is the session pseudonym plus its index; under local
+  // analysis it must not be retired from the queue as an unauthorized capsule.
+  assert.doesNotThrow(() => assertCapsuleAuthorizedByCurrentPolicy(segment as never, base.policy));
+  assert.throws(() => assertCapsuleAuthorizedByCurrentPolicy({ ...segment, sessionId: `${segment.sessionId}/x` } as never,
+    base.policy), /unauthorized identity or policy metadata/);
+  const pending = [segment, whole];
+  const sent: string[] = [];
+  const vault = {
+    listPendingCapsuleSyncs: async () => pending.map(capsule => ({ trajectoryId: capsule.trajectoryId,
+      revision: capsule.revision, capsule })),
+    markCapsuleSynced: (trajectoryId: string) => { pending.splice(pending.findIndex(c => c.trajectoryId === trajectoryId), 1); },
+    discardPendingCapsuleSync: (trajectoryId: string) => {
+      pending.splice(pending.findIndex(c => c.trajectoryId === trajectoryId), 1);
+    },
+  };
+  const fabric = { config: { organizationId: 'org_northstar', deviceId },
+    syncTrajectory: async (capsule: { trajectoryId: string }) => { sent.push(capsule.trajectoryId); } };
+  // The ordinary queue drain (evidence sync, relay pass, evidence request) has no segment answer.
+  assert.equal(await syncPendingRetentionCapsules(vault as never, fabric as never, base.policy, workspaceId), 1);
+  assert.deepEqual(sent, [whole.trajectoryId]);
+  assert.deepEqual(pending.map(c => c.trajectoryId), [segment.trajectoryId], 'the segment is kept, not discarded');
+  // Segment capture passes HQ's 'available' answer from its own refresh.
+  const drain = syncPendingRetentionCapsules as unknown as (...args: unknown[]) => Promise<number>;
+  assert.equal(await drain(vault, fabric, base.policy, workspaceId, { sessionSegmentUpload: 'available' }), 1);
+  assert.deepEqual(sent, [whole.trajectoryId, segment.trajectoryId]);
+  assert.equal(pending.length, 0);
 });
 
 test('definitive secret rejection retires only its upload queue row and leaves later work eligible', async () => {
