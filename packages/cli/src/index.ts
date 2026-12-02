@@ -9539,6 +9539,19 @@ async function relayStart(flags: Map<string, string | boolean>,
       .then(value => ({ relayPidMtimeMs: value.mtimeMs, relayPidCtimeMs: value.ctimeMs }))
       .catch(() => null);
     const diagnosticWriters = new Map<string, ReturnType<typeof serializeRelayWork>>();
+    // A loop failure, or an evidence failure the loop isolated, goes to that workspace's failure history.
+    const recordRelayFailure = async (event: RepositoryRelayObservation) => {
+      if (event.code !== 'repository_relay_failed' || !event.workspaceId || !UUID_PATTERN.test(event.workspaceId)) return;
+      const pidState = await relayPidState;
+      if (!pidState) return;
+      let writer = diagnosticWriters.get(event.workspaceId);
+      if (!writer) {
+        writer = serializeRelayWork();
+        diagnosticWriters.set(event.workspaceId, writer);
+      }
+      await writer(() => recordRepositoryRelayFailure(event, { organizationId: config.organizationId,
+        deviceId: config.deviceId, pid: process.pid, ...pidState }));
+    };
     await runRegisteredRepositoryRelays({ signal: controller.signal, list: async () => {
       const currentConfig = await readDeviceConfig();
       if (currentConfig?.organizationId !== config.organizationId || currentConfig.deviceId !== config.deviceId) {
@@ -9547,20 +9560,10 @@ async function relayStart(flags: Map<string, string | boolean>,
       const records = JSON.parse(await readFile(workspaceRegistryPath(), 'utf8')) as WorkspaceRecord[];
       if (!Array.isArray(records)) throw new Error('Invalid workspace registry.');
       return selectRepositoryRelayRegistrations(records, config, loadOrganizationPolicy);
-    }, run: (row, signal) => relayWorkspaceLoop(new Map([...flags, ['policy', row.policyPath]]), signal, serialized),
+    }, run: (row, signal) => relayWorkspaceLoop(new Map([...flags, ['policy', row.policyPath]]), signal, serialized, recordRelayFailure),
     observe: async event => {
       process.stderr.write(`${JSON.stringify({ event: 'repository_relay', ...event })}\n`);
-      if (event.code === 'repository_relay_failed' && event.workspaceId && UUID_PATTERN.test(event.workspaceId)) {
-        const pidState = await relayPidState;
-        if (!pidState) return;
-        let writer = diagnosticWriters.get(event.workspaceId);
-        if (!writer) {
-          writer = serializeRelayWork();
-          diagnosticWriters.set(event.workspaceId, writer);
-        }
-        await writer(() => recordRepositoryRelayFailure(event, { organizationId: config.organizationId,
-          deviceId: config.deviceId, pid: process.pid, ...pidState }));
-      }
+      await recordRelayFailure(event);
     } });
     return { ok: true, stopped: true };
   } finally {
@@ -9585,7 +9588,8 @@ async function relayStartWithFailureReceipt(flags: Map<string, string | boolean>
 }
 
 async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: AbortSignal,
-  serialized: ReturnType<typeof serializeRelayWork>): Promise<Output> {
+  serialized: ReturnType<typeof serializeRelayWork>,
+  recordStageFailure?: (event: RepositoryRelayObservation) => Promise<void>): Promise<Output> {
   signal.throwIfAborted();
   const policyPath = resolve(required(flags, 'policy'));
   const declaredPolicy = await loadOrganizationPolicy(policyPath);
@@ -9891,7 +9895,7 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
         }), { signal, report: failure => {
           process.stderr.write(`${JSON.stringify({ event: 'relay_evidence_sync_failed',
             workspaceId: canonicalWorkspace.workspaceId, ...failure })}\n`);
-        } });
+        }, workspaceId: canonicalWorkspace.workspaceId, record: recordStageFailure });
         const evidenceCycle = isolated.state === 'completed' ? isolated.value : null;
         if (!evidenceCycle) {
           // Tasks keep polling every pass; evidence is tried again after a minute.

@@ -91,15 +91,23 @@ export interface RepositoryRelayStageFailure { stage: RepositoryRelayStage; cate
 // Evidence sync must never stop a workspace's task poll: one capsule HQ keeps refusing would otherwise end the loop
 // on every pass. The failure is reported by its stage and stable codes only, and the caller polls tasks anyway.
 // A stopping loop still ends.
+// With `record`, the failure also enters the workspace failure history, so `status` still names the workspace
+// as it did when this failure ended the loop.
 export async function isolateRelayEvidenceStage<T>(operation: () => Promise<T>, input: { signal: AbortSignal;
-  report: (failure: RepositoryRelayStageFailure) => void }): Promise<{ state: 'completed'; value: T } | { state: 'failed' }> {
+  report: (failure: RepositoryRelayStageFailure) => void; workspaceId?: string;
+  record?: (event: RepositoryRelayObservation) => unknown }): Promise<{ state: 'completed'; value: T } | { state: 'failed' }> {
   try { return { state: 'completed', value: await operation() }; }
   catch (error) {
     if (input.signal.aborted) throw error;
-    try {
-      input.report({ stage: error instanceof StagedRepositoryRelayError ? error.stage : 'evidence_sync',
-        category: failureCategory(error), ...failureClass(error) });
-    } catch { /* A reporting failure must not end the loop either. */ }
+    const failure: RepositoryRelayStageFailure = { stage: error instanceof StagedRepositoryRelayError ? error.stage
+      : 'evidence_sync', category: failureCategory(error), ...failureClass(error) };
+    try { input.report(failure); } catch { /* A reporting failure must not end the loop either. */ }
+    if (input.record && input.workspaceId) {
+      try {
+        await input.record({ workspaceId: input.workspaceId, code: 'repository_relay_failed', ...failure,
+          at: new Date().toISOString() });
+      } catch { /* Nor a recording failure. */ }
+    }
     return { state: 'failed' };
   }
 }
