@@ -937,17 +937,24 @@ function claudeTurnStart(native: Record<string, unknown>): boolean {
  * Streams a whole Claude or Codex session file as consecutive turns, without
  * the head/tail window used by discovery. Each turn is a contiguous byte range,
  * so a caller can resume from any turn's end offset. A final line without its
- * newline is still being written and is left for the next read.
+ * newline is still being written and is left for the next read. A turn whose
+ * byte range would pass the turn limit is yielded in consecutive parts, so one
+ * turn (or a file without turn boundaries) is never held in memory whole.
  */
 export async function* readSessionTurns(input: {
   provider: 'claude' | 'codex'; path: string; workspace: string; startOffset?: number; maximumRecordBytes?: number;
+  maximumTurnBytes?: number;
 }): AsyncGenerator<SessionTurn> {
   const maximumRecordBytes = Math.min(Math.max(input.maximumRecordBytes ?? 16 * 1_048_576, 4_096), 64 * 1_048_576);
+  const maximumTurnBytes = Math.min(Math.max(input.maximumTurnBytes ?? 32 * 1_048_576, maximumRecordBytes), 128 * 1_048_576);
   const startOffset = input.startOffset ?? 0;
   if (!Number.isSafeInteger(startOffset) || startOffset < 0) throw new Error('provider_session_offset_invalid');
   const handle = await open(input.path, 'r');
   let turn: SessionTurn | null = null;
   let codexTurnId: string | null = null;
+  // Codex records the working directory on the turn context, not on each item:
+  // the last one seen governs the items after it.
+  let codexContextOutside = false;
   let opened = false;
   let position = startOffset;
   const pending: Buffer[] = [];
@@ -975,7 +982,8 @@ export async function* readSessionTurns(input: {
     // Records before the first turn start (a summary, a session header, or the
     // rest of a turn a resumed read starts inside) belong to that first turn.
     let completed: SessionTurn | null = null;
-    if (!turn || (starts && opened && turn.records.length > 0)) {
+    const full = turn !== null && turn.records.length > 0 && lineEnd - turn.startOffset > maximumTurnBytes;
+    if (!turn || (starts && opened && turn.records.length > 0) || full) {
       completed = turn;
       turn = { records: [], coverage: 'observed', startOffset: lineStart, endOffset: lineStart, atEndOfFile: false };
     }
@@ -987,7 +995,8 @@ export async function* readSessionTurns(input: {
       return completed;
     }
     const cwd = findString(native, ['cwd', 'workspace', 'workspace_path', 'working_directory']);
-    if (cwd && !insideWorkspace(input.workspace, cwd)) {
+    if (cwd && input.provider === 'codex') codexContextOutside = !insideWorkspace(input.workspace, cwd);
+    if ((cwd && !insideWorkspace(input.workspace, cwd)) || (!cwd && codexContextOutside)) {
       turn.coverage = 'partial';
       return completed;
     }
