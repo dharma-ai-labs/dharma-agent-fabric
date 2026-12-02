@@ -26,7 +26,9 @@ const LOCAL_PROVIDER_IDS = ['codex', 'claude', 'agy', 'hermes'];
 // The actual source of the connect path and of both policy syncs that run without a
 // provider list. Every network, enrollment and process boundary below them is injected.
 const SOURCE_FUNCTIONS = ['repositoriesConnect', 'repositoryKeyAssignments', 'required', 'onboard',
-  'registerWorkspaceBeforeRepositoryBind', 'syncWorkspacePolicy', 'refreshVerifiedWorkspacePolicyForTransmission'];
+  'registerWorkspaceBeforeRepositoryBind', 'syncWorkspacePolicy', 'refreshVerifiedWorkspacePolicyForTransmission',
+  // The transmission refresh delegates to this shared helper, which also returns HQ's server capabilities.
+  'refreshVerifiedWorkspacePolicyWithServerCapabilities'];
 // Helpers the fix adds. They are compiled when the source has them, so this file also runs
 // against the code before the fix and shows the selection being lost there.
 const SCOPE_FUNCTIONS = ['connectedProviderScope', 'recordConnectedProviderScope', 'clearConnectedProviderScope'];
