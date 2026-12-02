@@ -765,8 +765,10 @@ export function assertCapsuleAuthorizedByCurrentPolicy(capsule: Record<string, u
       event && typeof event === 'object' && !Array.isArray(event)
         ? String((event as Record<string, unknown>).skillBundleId || '') : ''
     )).filter(Boolean))];
+    const sessionId = String(capsule.sessionId || '');
     if (!isLocalProviderId(provider)
-      || !digest.test(String(capsule.sessionId || ''))
+      // A session segment carries the session pseudonym plus its index.
+      || !(digest.test(sessionId) || trajectorySegmentSessionLink(sessionId))
       || (signedTaskCapture
         ? !uuid.test(String(capsule.taskId || ''))
           || !digest.test(String(captureProvenance.taskReceiptHash || ''))
