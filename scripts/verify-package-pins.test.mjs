@@ -199,3 +199,22 @@ test('CLI pins a relay client published with the Linux credential store setup fa
   assert.ok(relay.version.localeCompare('0.2.42', undefined, {numeric: true}) >= 0, `relay-client ${relay.version} has no credential_store_unavailable reason`);
   assert.equal(cli.dependencies[relay.name], relay.version);
 });
+
+test('CLI pins provider-adapters, evidence-reduction, task-runner and local-vault published with session segment capture', async () => {
+  const manifest = async workspace => JSON.parse(await readFile(resolve(sourceRoot, 'packages', workspace, 'package.json'), 'utf8'));
+  const [cli, provider, evidence, runner, vault, lifecycle] = await Promise.all(
+    ['cli', 'provider-adapters', 'evidence-reduction', 'task-runner', 'local-vault', 'lifecycle-adapter'].map(manifest));
+  const atLeast = (version, floor) => version.localeCompare(floor, undefined, {numeric: true}) >= 0;
+  // provider-adapters 0.1.44 is on npm without readSessionTurns, listProviderSessionFiles, providerSessionId and
+  // sessionWorkspaceQualified, and evidence-reduction 0.2.43 without trajectorySegmentSessionLink,
+  // TRAJECTORY_SEGMENT_TOO_LARGE and segment capsules (#502). A published CLI pinned to either would stop at
+  // module load. The CLI loads both from npm, directly and through task-runner and local-vault, so each of
+  // those pins the later versions and the CLI pins them all.
+  assert.ok(atLeast(provider.version, '0.1.45'), `provider-adapters ${provider.version} is published without readSessionTurns`);
+  assert.ok(atLeast(evidence.version, '0.2.44'), `evidence-reduction ${evidence.version} is published without segment capsules`);
+  assert.equal(evidence.dependencies[provider.name], provider.version);
+  assert.equal(runner.dependencies[provider.name], provider.version);
+  assert.equal(vault.dependencies[evidence.name], evidence.version);
+  assert.equal(lifecycle.dependencies[evidence.name], evidence.version);
+  for (const runtime of [provider, evidence, runner, vault]) assert.equal(cli.dependencies[runtime.name], runtime.version);
+});
