@@ -1788,7 +1788,7 @@ test('queued capsules from a replaced device are retained locally but never sent
   assert.equal(old.deviceId, '11111111-1111-4111-8111-111111111111');
 });
 
-test('queued session segments stay queued unless the caller holds this refresh's segment upload answer', async () => {
+test('queued session segments stay queued unless the caller holds the segment upload answer from its own refresh', async () => {
   const base = await materializeWorkspacePolicy({
     workspace: await mkdtemp(join(tmpdir(), 'dharma-queued-segments-')),
     organizationId: 'org_northstar', revision: 'local',
