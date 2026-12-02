@@ -1788,6 +1788,50 @@ test('queued capsules from a replaced device are retained locally but never sent
   assert.equal(old.deviceId, '11111111-1111-4111-8111-111111111111');
 });
 
+test('queued session segments stay queued unless the caller holds this refresh's segment upload answer', async () => {
+  const base = await materializeWorkspacePolicy({
+    workspace: await mkdtemp(join(tmpdir(), 'dharma-queued-segments-')),
+    organizationId: 'org_northstar', revision: 'local',
+  });
+  const workspaceId = 'workspace-northstar';
+  const deviceId = '22222222-2222-4222-8222-222222222222';
+  const session = {
+    provider: 'codex' as const, sessionId: 'long-session', sourcePath: '/private/codex.jsonl',
+    workspace: '/repo', coverage: 'observed' as const,
+    startedAt: '2026-09-23T00:00:00.000Z', endedAt: '2026-09-23T00:00:01.000Z',
+    records: [{ native: { type: 'message' }, sourcePath: '/private/codex.jsonl', line: 1,
+      workspace: '/repo', timestamp: '2026-09-23T00:00:00.000Z', kind: 'metadata' as const }],
+  };
+  const build = (segment?: { index: number }) => buildTrajectoryCapsule({
+    organizationId: 'org_northstar', deviceId, workspaceId, session, policy: base.policy,
+    rawContentId: `sha256:${'a'.repeat(64)}`, rawBytes: 32, ...(segment ? { segment } : {}),
+  });
+  const whole = build();
+  const segment = build({ index: 0 });
+  assert.match(String(segment.sessionId), /:segment:000000$/);
+  const pending = [segment, whole];
+  const sent: string[] = [];
+  const vault = {
+    listPendingCapsuleSyncs: async () => pending.map(capsule => ({ trajectoryId: capsule.trajectoryId,
+      revision: capsule.revision, capsule })),
+    markCapsuleSynced: (trajectoryId: string) => { pending.splice(pending.findIndex(c => c.trajectoryId === trajectoryId), 1); },
+    discardPendingCapsuleSync: (trajectoryId: string) => {
+      pending.splice(pending.findIndex(c => c.trajectoryId === trajectoryId), 1);
+    },
+  };
+  const fabric = { config: { organizationId: 'org_northstar', deviceId },
+    syncTrajectory: async (capsule: { trajectoryId: string }) => { sent.push(capsule.trajectoryId); } };
+  // The ordinary queue drain (evidence sync, relay pass, evidence request) has no segment answer.
+  assert.equal(await syncPendingRetentionCapsules(vault as never, fabric as never, base.policy, workspaceId), 1);
+  assert.deepEqual(sent, [whole.trajectoryId]);
+  assert.deepEqual(pending.map(c => c.trajectoryId), [segment.trajectoryId], 'the segment is kept, not discarded');
+  // Segment capture passes HQ's 'available' answer from its own refresh.
+  const drain = syncPendingRetentionCapsules as unknown as (...args: unknown[]) => Promise<number>;
+  assert.equal(await drain(vault, fabric, base.policy, workspaceId, { sessionSegmentUpload: 'available' }), 1);
+  assert.deepEqual(sent, [whole.trajectoryId, segment.trajectoryId]);
+  assert.equal(pending.length, 0);
+});
+
 test('definitive secret rejection retires only its upload queue row and leaves later work eligible', async () => {
   const base = await materializeWorkspacePolicy({
     workspace: await mkdtemp(join(tmpdir(), 'dharma-secret-rejection-')),
