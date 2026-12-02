@@ -9,18 +9,6 @@ export interface CommandPolicy {
   workingDirectory?: string;
 }
 
-/**
- * What a capsule keeps of each record when content disclosure is on. `full` (the
- * default) keeps the redacted native record; `prompts_and_responses` keeps only
- * the typed prompts and the assistant's text and leaves out tool and MCP content.
- */
-export type CaptureContent = 'full' | 'prompts_and_responses';
-export const CAPTURE_CONTENT_MODES: readonly CaptureContent[] = ['full', 'prompts_and_responses'];
-
-export function isCaptureContent(value: unknown): value is CaptureContent {
-  return CAPTURE_CONTENT_MODES.includes(value as CaptureContent);
-}
-
 export interface OrganizationPolicy {
   schema: 'dharma.organization-policy/v1' | 'dharma.organization-policy/v2';
   organizationId: string;
@@ -38,7 +26,6 @@ export interface OrganizationPolicy {
     maximumDailyUploadBytes: number;
     maximumExpansionBytes: number;
     pseudonymizeIdentity?: boolean;
-    captureContent?: CaptureContent;
   };
   tasks: {
     defaultNetwork: 'deny' | 'package_registry_only' | 'allowlisted_domains' | 'inherit_local_provider';
@@ -71,7 +58,6 @@ export interface OrganizationPolicy {
         maximumExpansionBytes: number;
         excludePaths: string[];
         pseudonymizeIdentity: true;
-        captureContent?: CaptureContent;
       };
     };
     issuedAt: string;
@@ -140,11 +126,7 @@ export function verifyServerAuthorizedPolicy(input: {
     || signedEvidence.maximumExpansionBytes !== input.policy.evidence.maximumExpansionBytes
     || JSON.stringify(canonicalValue(signedEvidence.excludePaths)) !== JSON.stringify(canonicalValue(input.policy.evidence.excludePaths))
     || signedEvidence.pseudonymizeIdentity !== true
-    || input.policy.evidence.pseudonymizeIdentity !== true
-    // HQ may narrow capture; a workspace may narrow it further but never loosen it.
-    || (signedEvidence.captureContent !== undefined && !isCaptureContent(signedEvidence.captureContent))
-    || (signedEvidence.captureContent === 'prompts_and_responses'
-      && input.policy.evidence.captureContent !== 'prompts_and_responses')) {
+    || input.policy.evidence.pseudonymizeIdentity !== true) {
     throw new Error('Local evidence policy does not match its signed server authorization.');
   }
   verifiedContentPolicies.set(input.policy, {
@@ -172,9 +154,6 @@ export function assertPolicy(policy: OrganizationPolicy, options: { allowUnverif
     || policy.evidence.maximumCapsuleBytes < 1
     || policy.evidence.maximumCapsuleBytes > MAXIMUM_TRAJECTORY_CAPSULE_BYTES) {
     throw new Error(`maximumCapsuleBytes must be between 1 and ${MAXIMUM_TRAJECTORY_CAPSULE_BYTES}.`);
-  }
-  if (policy.evidence.captureContent !== undefined && !isCaptureContent(policy.evidence.captureContent)) {
-    throw new Error('captureContent must be full or prompts_and_responses.');
   }
   const disclosure = policy.evidence.automaticDisclosure;
   if (policy.schema === 'dharma.organization-policy/v1' && disclosure !== undefined) {

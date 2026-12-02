@@ -6,8 +6,8 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { canonicalize, signCanonicalObject, validateContract } from '@dharma-ai-labs/agent-fabric-contracts';
-import type { TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
-import { assertPolicy, verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
+import { policyCaptureContent, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
+import { verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import { applyServerEvidencePolicy } from './index.js';
 import { captureSessionSegments, type SessionSegmentCaptureInput } from './sessionSegmentCapture.js';
 
@@ -258,14 +258,20 @@ for (const provider of ['claude', 'codex'] as const) {
   });
 }
 
-test('a workspace cannot loosen a signed prompts_and_responses setting', () => {
-  assert.throws(() => contentPolicy({ signed: 'prompts_and_responses' }), /does not match its signed server authorization/);
-  assert.throws(() => contentPolicy({ signed: 'prompts_and_responses', local: 'full' }), /does not match its signed server authorization/);
-  assert.doesNotThrow(() => contentPolicy({ local: 'prompts_and_responses' }), 'a workspace may narrow capture on its own');
+test('a workspace cannot loosen HQ's signed prompts_and_responses, and may narrow capture on its own', async () => {
+  assert.equal(policyCaptureContent(contentPolicy({ signed: 'prompts_and_responses' })), 'prompts_and_responses');
+  assert.equal(policyCaptureContent(contentPolicy({ signed: 'prompts_and_responses', local: 'full' })), 'prompts_and_responses');
+  assert.equal(policyCaptureContent(contentPolicy({ local: 'prompts_and_responses' })), 'prompts_and_responses');
+  assert.equal(policyCaptureContent(contentPolicy({ signed: 'full' })), 'full');
+  assert.equal(policyCaptureContent(contentPolicy()), 'full');
+  const loosened = await capture('claude', contentPolicy({ signed: 'prompts_and_responses', local: 'full' }), 'loosened');
+  const encoded = canonicalize(loosened);
+  for (const marker of TOOL_MARKERS) assert.equal(encoded.includes(marker), false, `${marker} is left out`);
+  assert.deepEqual(omittedToolCalls(loosened), CLAUDE_TOOL_CALLS);
 });
 
 test('an unknown captureContent value is refused locally and from HQ', () => {
-  assert.throws(() => assertPolicy(basePolicy('tool_output_too'), { allowUnverifiedAuthorization: true }), /captureContent/);
+  assert.throws(() => policyCaptureContent(basePolicy('tool_output_too')), /captureContent/);
   const authorization = signedAuthorization('tool_output_too');
   assert.throws(() => applyServerEvidencePolicy(basePolicy(), authorization.envelope, authorization.publicKeyEd25519,
     ORGANIZATION, WORKSPACE_ID, authorization.now), /invalid/);

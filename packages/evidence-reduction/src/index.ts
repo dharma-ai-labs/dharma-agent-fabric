@@ -474,6 +474,35 @@ function excludedContentClasses(record: SourceRecord): string[] {
   return [...classes];
 }
 
+/**
+ * What a capsule keeps of each record when content disclosure is on. `full` (the
+ * default) keeps the redacted native record; `prompts_and_responses` keeps only
+ * the typed prompts and the assistant's text and leaves out tool and MCP content.
+ */
+export type CaptureContent = 'full' | 'prompts_and_responses';
+export const CAPTURE_CONTENT_MODES: readonly CaptureContent[] = ['full', 'prompts_and_responses'];
+
+export function isCaptureContent(value: unknown): value is CaptureContent {
+  return CAPTURE_CONTENT_MODES.includes(value as CaptureContent);
+}
+
+/**
+ * The capture content a policy applies: `evidence.captureContent`, narrowed by
+ * HQ's signed value. HQ's `prompts_and_responses` cannot be loosened in the
+ * workspace file, and a workspace may narrow capture on its own.
+ */
+export function policyCaptureContent(policy: OrganizationPolicy): CaptureContent {
+  const local = (policy.evidence as unknown as { captureContent?: unknown }).captureContent;
+  const signedEvidence = policy.serverAuthorization?.policy?.evidence as unknown as { captureContent?: unknown } | undefined;
+  const signed = signedEvidence?.captureContent;
+  for (const value of [local, signed]) {
+    if (value !== undefined && !isCaptureContent(value)) {
+      throw new Error('captureContent must be full or prompts_and_responses.');
+    }
+  }
+  return local === 'prompts_and_responses' || signed === 'prompts_and_responses' ? 'prompts_and_responses' : 'full';
+}
+
 const SAFE_TOOL_NAME = /^[A-Za-z0-9_.:-]{1,80}$/;
 // Output of a shell command run from the prompt (`!` in Claude Code) or of a local slash command.
 const LOCAL_COMMAND_OUTPUT = /^\s*<(?:bash-stdout|bash-stderr|local-command-stdout|local-command-stderr)>/;
@@ -615,7 +644,7 @@ export function buildTrajectoryCapsule(input: {
   const events: AgentEvent[] = [];
   const excludedClasses = new Set<string>();
   const mode = disclosureMode(input.policy);
-  const promptsAndResponses = input.policy.evidence.captureContent === 'prompts_and_responses';
+  const promptsAndResponses = policyCaptureContent(input.policy) === 'prompts_and_responses';
   if (promptsAndResponses) stats.classes.add('automatic_content_omission');
   let automaticInputBytes = 0;
   let automaticOutputBytes = 0;
