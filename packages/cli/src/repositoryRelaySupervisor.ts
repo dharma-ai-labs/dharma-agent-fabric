@@ -85,6 +85,25 @@ function failureCategory(error: unknown): RepositoryRelayFailureCategory {
   return 'unexpected';
 }
 
+export interface RepositoryRelayStageFailure { stage: RepositoryRelayStage; category: RepositoryRelayFailureCategory;
+  httpStatus?: number; errorCode?: string }
+
+// Evidence sync must never stop a workspace's task poll: one capsule HQ keeps refusing would otherwise end the loop
+// on every pass. The failure is reported by its stage and stable codes only, and the caller polls tasks anyway.
+// A stopping loop still ends.
+export async function isolateRelayEvidenceStage<T>(operation: () => Promise<T>, input: { signal: AbortSignal;
+  report: (failure: RepositoryRelayStageFailure) => void }): Promise<{ state: 'completed'; value: T } | { state: 'failed' }> {
+  try { return { state: 'completed', value: await operation() }; }
+  catch (error) {
+    if (input.signal.aborted) throw error;
+    try {
+      input.report({ stage: error instanceof StagedRepositoryRelayError ? error.stage : 'evidence_sync',
+        category: failureCategory(error), ...failureClass(error) });
+    } catch { /* A reporting failure must not end the loop either. */ }
+    return { state: 'failed' };
+  }
+}
+
 // Status trusts a relay time only in the exact form the relay writes and never from the future.
 export function repositoryRelayTimestampMs(value: unknown, now = Date.now()) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return null;
