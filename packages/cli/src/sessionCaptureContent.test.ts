@@ -134,17 +134,10 @@ function codexSession(cwd: string) {
     { type: 'session_meta', timestamp: at(0), payload: { cwd, instructions: 'TOOL-INPUT-READ-MARKER system text' } },
     // Codex adds the repository's AGENTS.md and its environment to the conversation as user text.
     { type: 'response_item', timestamp: at(0), payload: { type: 'message', role: 'user', content: [
-      { type: 'input_text', text: `# AGENTS.md instructions for ${cwd}
-
-<INSTRUCTIONS>
-CONTEXT-AGENTS-MARKER deploy notes
-</INSTRUCTIONS>` },
+      { type: 'input_text', text: `# AGENTS.md instructions for ${cwd}\n\n<INSTRUCTIONS>\nCONTEXT-AGENTS-MARKER deploy notes\n</INSTRUCTIONS>` },
     ] } },
     { type: 'response_item', timestamp: at(0), payload: { type: 'message', role: 'user', content: [
-      { type: 'input_text', text: `<environment_context>
-  <cwd>${cwd}</cwd>
-  <shell>CONTEXT-ENVIRONMENT-MARKER</shell>
-</environment_context>` },
+      { type: 'input_text', text: `<environment_context>\n  <cwd>${cwd}</cwd>\n  <shell>CONTEXT-ENVIRONMENT-MARKER</shell>\n</environment_context>` },
     ] } },
     { type: 'turn_context', timestamp: at(1), payload: { turn_id: turnA, cwd, model: 'test-model' } },
     { type: 'response_item', timestamp: at(2), payload: { type: 'message', role: 'user', content: [
@@ -346,8 +339,7 @@ test('an evidence response leaves out tool and MCP content under prompts_and_res
       for (const marker of [...TOOL_MARKERS, ...CONTEXT_MARKERS]) {
         assert.equal(reduced.includes(marker), false, `${provider} ${label}: ${marker} is left out`);
       }
-      assert.equal(reduced.split('
-').length, records.length, `${provider} ${label}: one line per source record`);
+      assert.equal(reduced.split('\n').length, records.length, `${provider} ${label}: one line per source record`);
       assert.ok(stats.classes.has('automatic_content_omission'), `${provider} ${label}: the receipt records the omission`);
     }
     const stats = emptyStats();
