@@ -474,6 +474,76 @@ function excludedContentClasses(record: SourceRecord): string[] {
   return [...classes];
 }
 
+const SAFE_TOOL_NAME = /^[A-Za-z0-9_.:-]{1,80}$/;
+// Output of a shell command run from the prompt (`!` in Claude Code) or of a local slash command.
+const LOCAL_COMMAND_OUTPUT = /^\s*<(?:bash-stdout|bash-stderr|local-command-stdout|local-command-stderr)>/;
+
+function objectValue(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function textBlocks(content: unknown): string[] {
+  if (typeof content === 'string') return [content];
+  if (!Array.isArray(content)) return [];
+  return content.map(objectValue)
+    .filter((block) => block && ['text', 'input_text', 'output_text'].includes(String(block.type)) && typeof block.text === 'string')
+    .map((block) => block!.text as string);
+}
+
+/**
+ * The part of one provider record that `prompts_and_responses` capture keeps: a
+ * typed prompt or the assistant's text, and the names of the tool calls it made.
+ * Tool inputs and results (MCP included), reasoning, compaction summaries and
+ * every other field are left out.
+ */
+function promptAndResponseContent(native: Record<string, unknown>): Record<string, unknown> {
+  let role: unknown = null;
+  let text: string[] = [];
+  const toolNames: string[] = [];
+  const message = objectValue(native.message);
+  const payload = objectValue(native.payload);
+  if (message && (native.type === 'user' || native.type === 'assistant')) {
+    // Claude Code: tool results arrive as user records; their blocks are not text blocks.
+    role = message.role ?? native.type;
+    if (native.isCompactSummary !== true && native.isMeta !== true) text = textBlocks(message.content);
+    if (Array.isArray(message.content)) {
+      for (const block of message.content.map(objectValue)) {
+        if (block && /tool_use$/.test(String(block.type))) toolNames.push(String(block.name));
+      }
+    }
+  } else if (payload && native.type === 'response_item') {
+    // Codex: messages and tool calls are response items.
+    if (payload.type === 'message') {
+      role = payload.role;
+      text = textBlocks(payload.content);
+    }
+    if (payload.type === 'function_call' || payload.type === 'custom_tool_call') toolNames.push(String(payload.name));
+    if (payload.type === 'local_shell_call') toolNames.push('local_shell');
+    if (payload.type === 'web_search_call') toolNames.push('web_search');
+  } else if (payload && native.type === 'event_msg' && typeof payload.message === 'string') {
+    role = payload.type === 'user_message' ? 'user' : payload.type === 'agent_message' ? 'assistant' : null;
+    text = [payload.message];
+  }
+  text = text.filter((item) => item.trim() && !LOCAL_COMMAND_OUTPUT.test(item));
+  const kept: Record<string, unknown> = { captureContent: 'prompts_and_responses' };
+  if ((role === 'user' || role === 'assistant') && text.length) {
+    kept.role = role;
+    kept.text = text.join('\n');
+  } else {
+    kept.contentOmitted = true;
+    kept.omissionReason = 'automatic_content_omission';
+  }
+  if (toolNames.length) {
+    const counts: Record<string, number> = {};
+    for (const name of toolNames) {
+      const safe = SAFE_TOOL_NAME.test(name) ? name : 'unknown';
+      counts[safe] = (counts[safe] ?? 0) + 1;
+    }
+    kept.omittedToolCalls = counts;
+  }
+  return kept;
+}
+
 export function buildTrajectoryCapsule(input: {
   organizationId: string;
   deviceId: string;
@@ -545,6 +615,8 @@ export function buildTrajectoryCapsule(input: {
   const events: AgentEvent[] = [];
   const excludedClasses = new Set<string>();
   const mode = disclosureMode(input.policy);
+  const promptsAndResponses = input.policy.evidence.captureContent === 'prompts_and_responses';
+  if (promptsAndResponses) stats.classes.add('automatic_content_omission');
   let automaticInputBytes = 0;
   let automaticOutputBytes = 0;
   for (const [index, record] of input.session.records.entries()) {
@@ -556,7 +628,7 @@ export function buildTrajectoryCapsule(input: {
     }
     const redactedNative = excludedPath
       ? { contentOmitted: true, omissionReason: 'configured_excluded_path' }
-      : redactValue(record.native, stats, '', {
+      : redactValue(promptsAndResponses ? promptAndResponseContent(record.native) : record.native, stats, '', {
         pseudonymizeIdentity: input.policy.evidence.pseudonymizeIdentity,
       });
     const payload: Record<string, unknown> & { recordBytes: number } = {

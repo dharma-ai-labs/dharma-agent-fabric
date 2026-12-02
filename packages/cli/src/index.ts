@@ -14,7 +14,7 @@ import {
   type ProviderCapability, type ProviderId, type TrustedServerSigningKeyset,
 } from '@dharma-ai-labs/agent-fabric-contracts';
 import { buildTrajectoryCapsule, containsDisallowedLocalPath, redactValue, referencesExcludedPath, trajectoryCapsuleHash, trajectorySegmentSessionLink, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
-import { assertPolicy, loadOrganizationPolicy, verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
+import { assertPolicy, isCaptureContent, loadOrganizationPolicy, verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import { agyAdapter, claudeAdapter, codexAdapter, hermesAdapter, listProviderSessionFiles, providerAdapters, providerExecutionRecords, providerLaunch, providerProcessEnvironment, providerSessionId, sessionWorkspaceQualified, type ProviderSession } from '@dharma-ai-labs/agent-fabric-provider-adapters';
 import { RELAY_SESSION_CAPTURE_TICK_MS, assertSessionSegmentUploadAvailable, captureSessionSegments, relaySessionCaptureBlocked, relaySessionCaptureSettings, sessionFailureCode, type SessionSegmentCaptureReport } from './sessionSegmentCapture.js';
 import {
@@ -1639,6 +1639,9 @@ export function applyServerEvidencePolicy(
     || excludePaths.length < 1 || excludePaths.some((item) => !item || item.length > 200)) {
     throw new Error('Server workspace policy limits or revision are invalid.');
   }
+  if (grant.captureContent !== undefined && !isCaptureContent(grant.captureContent)) {
+    throw new Error('Server workspace policy captureContent is invalid.');
+  }
   const policy: OrganizationPolicy = {
     ...structuredClone(base),
     schema: 'dharma.organization-policy/v2',
@@ -1655,6 +1658,8 @@ export function applyServerEvidencePolicy(
       maximumExpansionBytes,
       excludePaths,
       pseudonymizeIdentity: true,
+      // HQ's narrower setting replaces a local one; a narrower workspace setting is kept.
+      ...(grant.captureContent === 'prompts_and_responses' ? { captureContent: 'prompts_and_responses' as const } : {}),
     },
     serverAuthorization: envelope as OrganizationPolicy['serverAuthorization'],
   };

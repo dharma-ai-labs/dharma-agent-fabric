@@ -180,8 +180,9 @@ async function sessionFixture(provider: 'claude' | 'codex') {
   return { root, workspace: canonical, source };
 }
 
-async function capture(provider: 'claude' | 'codex', policy: OrganizationPolicy, label: string) {
-  const base = await sessionFixture(provider);
+async function capture(provider: 'claude' | 'codex', policy: OrganizationPolicy, label: string,
+  existing?: Awaited<ReturnType<typeof sessionFixture>>) {
+  const base = existing ?? await sessionFixture(provider);
   const committed: TrajectoryCapsule[] = [];
   const input: SessionSegmentCaptureInput = {
     organizationId: ORGANIZATION, deviceId: DEVICE, workspaceId: WORKSPACE_ID, workspacePath: base.workspace,
@@ -244,8 +245,9 @@ for (const provider of ['claude', 'codex'] as const) {
   });
 
   test(`${provider}: without the setting, or with 'full', the capsule is unchanged and keeps tool content`, async () => {
-    const unset = await capture(provider, contentPolicy(), 'unset');
-    const full = await capture(provider, contentPolicy({ signed: 'full', local: 'full' }), 'full');
+    const session = await sessionFixture(provider);
+    const unset = await capture(provider, contentPolicy(), 'unset', session);
+    const full = await capture(provider, contentPolicy({ signed: 'full', local: 'full' }), 'full', session);
     const encoded = canonicalize(unset);
     for (const marker of ['TOOL-OUTPUT-BASH-MARKER', 'TOOL-OUTPUT-ROW-MARKER', 'TOOL-INPUT-SQL-MARKER']) {
       assert.ok(encoded.includes(marker), `${marker} is still captured by default`);
