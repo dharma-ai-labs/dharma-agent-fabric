@@ -344,10 +344,25 @@ export async function executeProviderTask(input: {
     }
     const bashTools = input.allowedCommandArgv.map((parts) => `Bash(${parts.join(' ')})`);
     const allowedTools = input.allowWrites ? ['Read', 'Edit', 'Write', ...bashTools] : ['Read', ...bashTools];
+    // --allowedTools only pre-approves tools; --tools removes every other built-in
+    // tool, so Edit and Write do not exist for a read-only task. Glob and Grep
+    // only read and need no approval inside the worktree. acceptEdits also
+    // auto-approves edits and filesystem shell commands such as touch, so a
+    // read-only task uses dontAsk, which denies any built-in tool call that
+    // --allowedTools does not pre-approve. These flags limit built-in tools only.
+    // Allow rules from the settings sources Claude loads (user and project), MCP
+    // tools and project hooks are not limited here.
+    const availableTools = [
+      'Read', 'Glob', 'Grep',
+      ...(input.allowWrites ? ['Edit', 'Write'] : []),
+      ...(bashTools.length > 0 ? ['Bash'] : []),
+    ];
     argv = [
       '--print', '--verbose', '--safe-mode', '--no-session-persistence',
       ...(configuredModel ? ['--model', configuredModel] : []),
-      '--input-format', 'text', '--output-format', 'stream-json', '--permission-mode', 'acceptEdits',
+      '--input-format', 'text', '--output-format', 'stream-json',
+      '--permission-mode', input.allowWrites ? 'acceptEdits' : 'dontAsk',
+      '--tools', availableTools.join(','),
       '--allowedTools', allowedTools.join(','), '--disallowedTools', 'WebFetch,WebSearch',
     ];
   } else if (input.provider === 'agy') {
@@ -473,13 +488,13 @@ export async function executableVersion(
   probe?: (
     executable: string,
     argv: string[],
-    options: { encoding: 'utf8'; timeout: number; env: NodeJS.ProcessEnv },
+    options: { encoding: 'utf8'; timeout: number; env: NodeJS.ProcessEnv; windowsHide: boolean },
   ) => { status: number | null; stdout: string; stderr: string },
 ): Promise<string | null> {
   const run = probe || (await import('node:child_process')).spawnSync;
   const env = providerProcessEnvironment(source);
   const launch = providerLaunch(command, ['--version'], env);
-  const result = run(launch.command, launch.argv, { encoding: 'utf8', timeout: 5_000, env });
+  const result = run(launch.command, launch.argv, { encoding: 'utf8', timeout: 5_000, env, windowsHide: true });
   if (result.status !== 0) return null;
   const stdout = typeof result.stdout === 'string' ? result.stdout : result.stdout?.toString('utf8') || '';
   const stderr = typeof result.stderr === 'string' ? result.stderr : result.stderr?.toString('utf8') || '';
@@ -489,7 +504,7 @@ export async function executableVersion(
 type SynchronousProbe = (
   executable: string,
   argv: string[],
-  options: { encoding: 'utf8'; timeout: number; env: NodeJS.ProcessEnv },
+  options: { encoding: 'utf8'; timeout: number; env: NodeJS.ProcessEnv; windowsHide: boolean },
 ) => { status: number | null; stdout: string | Buffer; stderr: string | Buffer };
 
 function probeText(value: string | Buffer): string {
@@ -505,7 +520,7 @@ export async function providerTaskReadiness(
   const run = probe || (await import('node:child_process')).spawnSync;
   const env = providerProcessEnvironment(source);
   const launch = providerLaunch(command, provider === 'claude' ? ['auth', 'status'] : ['login', 'status'], env);
-  const result = run(launch.command, launch.argv, { encoding: 'utf8', timeout: 5_000, env });
+  const result = run(launch.command, launch.argv, { encoding: 'utf8', timeout: 5_000, env, windowsHide: true });
   const stdout = probeText(result.stdout);
   const stderr = probeText(result.stderr);
   if (result.status !== 0) return 'partial';
@@ -1327,7 +1342,7 @@ export const hermesAdapter: ProviderAdapter = {
     const { stdout } = await execFileAsync(launch.command, launch.argv, {
       timeout: 60_000,
       maxBuffer: 67_108_864,
-      env,
+      env, windowsHide: true,
     });
     return parseHermesSessionExport(String(stdout), request.workspace, request);
   },
@@ -1349,14 +1364,16 @@ function cliCapability(provider: Exclude<ProviderId, 'agy' | 'hermes'>, version:
   return {
     provider,
     version,
-    evidence: 'available',
-    configuredAssets: 'partial',
+    // With no executable the provider cannot run, so it reports nothing available, like Agy and Hermes. The platform
+    // marks an endpoint offline only when evidence and task execution are both unavailable.
+    evidence: version ? 'available' : 'unavailable',
+    configuredAssets: version ? 'partial' : 'unavailable',
     taskExecution,
     sessionContinuation: 'unavailable',
     skillInstall: version ? 'available' : 'unavailable',
-    activation: 'next_session',
+    activation: version ? 'next_session' : 'unavailable',
     skillRollback: version ? 'available' : 'unavailable',
-    usageEvidence: 'partial',
+    usageEvidence: version ? 'partial' : 'unavailable',
   };
 }
 
