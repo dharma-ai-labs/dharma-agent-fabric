@@ -258,7 +258,7 @@ for (const provider of ['claude', 'codex'] as const) {
   });
 }
 
-test('a workspace cannot loosen HQ's signed prompts_and_responses, and may narrow capture on its own', async () => {
+test('a workspace cannot loosen the HQ signed prompts_and_responses, and may narrow capture on its own', async () => {
   assert.equal(policyCaptureContent(contentPolicy({ signed: 'prompts_and_responses' })), 'prompts_and_responses');
   assert.equal(policyCaptureContent(contentPolicy({ signed: 'prompts_and_responses', local: 'full' })), 'prompts_and_responses');
   assert.equal(policyCaptureContent(contentPolicy({ local: 'prompts_and_responses' })), 'prompts_and_responses');
