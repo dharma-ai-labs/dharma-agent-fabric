@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { canonicalize, signCanonicalObject, validateContract } from '@dharma-ai-labs/agent-fabric-contracts';
-import { policyCaptureContent, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
+import { policyCaptureContent, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import { verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import { applyServerEvidencePolicy } from './index.js';
 import { captureSessionSegments, type SessionSegmentCaptureInput } from './sessionSegmentCapture.js';
@@ -132,6 +132,20 @@ function codexSession(cwd: string) {
   const turnB = '019fcaac-6c8e-7432-bfb7-fc63efa3d729';
   return [
     { type: 'session_meta', timestamp: at(0), payload: { cwd, instructions: 'TOOL-INPUT-READ-MARKER system text' } },
+    // Codex adds the repository's AGENTS.md and its environment to the conversation as user text.
+    { type: 'response_item', timestamp: at(0), payload: { type: 'message', role: 'user', content: [
+      { type: 'input_text', text: `# AGENTS.md instructions for ${cwd}
+
+<INSTRUCTIONS>
+CONTEXT-AGENTS-MARKER deploy notes
+</INSTRUCTIONS>` },
+    ] } },
+    { type: 'response_item', timestamp: at(0), payload: { type: 'message', role: 'user', content: [
+      { type: 'input_text', text: `<environment_context>
+  <cwd>${cwd}</cwd>
+  <shell>CONTEXT-ENVIRONMENT-MARKER</shell>
+</environment_context>` },
+    ] } },
     { type: 'turn_context', timestamp: at(1), payload: { turn_id: turnA, cwd, model: 'test-model' } },
     { type: 'response_item', timestamp: at(2), payload: { type: 'message', role: 'user', content: [
       { type: 'input_text', text: 'PROMPT-MARKER-ONE fix the failing build' },
@@ -296,5 +310,49 @@ test('the CLI reads captureContent from HQ\'s signed workspace policy and keeps 
   for (const policy of [fromHq, narrowedLocally]) {
     const result = await validateContract(schemas, 'https://schemas.dharma-ai.io/organization-policy/v2', policy);
     assert.equal(result.ok, true, JSON.stringify('errors' in result ? result.errors : null));
+  }
+});
+
+// Text the provider adds as user text, not typed by the user: Codex's AGENTS.md and environment.
+const CONTEXT_MARKERS = ['CONTEXT-AGENTS-MARKER', 'CONTEXT-ENVIRONMENT-MARKER'];
+
+test('codex: prompts_and_responses leaves out the AGENTS.md and environment text that Codex adds as user text', async () => {
+  const session = await sessionFixture('codex');
+  const full = canonicalize(await capture('codex', contentPolicy(), 'context-full', session));
+  for (const marker of CONTEXT_MARKERS) assert.ok(full.includes(marker), `${marker} is in the full capture`);
+  const reduced = canonicalize(await capture('codex', contentPolicy({ local: 'prompts_and_responses' }), 'context-reduced', session));
+  assert.ok(reduced.includes('PROMPT-MARKER-ONE'), 'the typed prompt is kept');
+  for (const marker of CONTEXT_MARKERS) assert.equal(reduced.includes(marker), false, `${marker} is left out`);
+});
+
+const emptyStats = (): RedactionStats => ({ classes: new Set(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 });
+
+test('an evidence response leaves out tool and MCP content under prompts_and_responses, as a capsule does', async () => {
+  const cli = await import('./index.js') as unknown as Record<string, unknown>;
+  const expansion = cli.evidenceExpansionContent as
+    undefined | ((records: unknown[], policy: OrganizationPolicy, stats: RedactionStats) => string);
+  assert.equal(typeof expansion, 'function', 'evidence responses are built by evidenceExpansionContent');
+  for (const provider of ['claude', 'codex'] as const) {
+    const records = provider === 'claude' ? claudeSession('/work/repo') : codexSession('/work/repo');
+    for (const [label, policy] of [
+      ['signed', contentPolicy({ signed: 'prompts_and_responses' })],
+      ['workspace', contentPolicy({ local: 'prompts_and_responses' })],
+    ] as const) {
+      const stats = emptyStats();
+      const reduced = expansion!(records, policy, stats);
+      for (const marker of ['PROMPT-MARKER-ONE', 'PROMPT-MARKER-TWO', 'RESPONSE-MARKER-ONE', 'RESPONSE-MARKER-TWO']) {
+        assert.ok(reduced.includes(marker), `${provider} ${label}: ${marker} is kept`);
+      }
+      for (const marker of [...TOOL_MARKERS, ...CONTEXT_MARKERS]) {
+        assert.equal(reduced.includes(marker), false, `${provider} ${label}: ${marker} is left out`);
+      }
+      assert.equal(reduced.split('
+').length, records.length, `${provider} ${label}: one line per source record`);
+      assert.ok(stats.classes.has('automatic_content_omission'), `${provider} ${label}: the receipt records the omission`);
+    }
+    const stats = emptyStats();
+    const full = expansion!(records, contentPolicy(), stats);
+    assert.ok(full.includes('TOOL-OUTPUT-ROW-MARKER'), `${provider}: the default response keeps tool output`);
+    assert.equal(stats.classes.has('automatic_content_omission'), false);
   }
 });
