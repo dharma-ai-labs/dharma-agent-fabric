@@ -1894,6 +1894,114 @@ test('definitive secret rejection retires only its upload queue row and leaves l
   assert.deepEqual(discarded, ['secret_disclosure_forbidden']);
 });
 
+test('a definitive capsule contract rejection retires that revision after checking the accepted head', async () => {
+  const base = await materializeWorkspacePolicy({
+    workspace: await mkdtemp(join(tmpdir(), 'dharma-contract-rejection-')),
+    organizationId: 'org_northstar', revision: 'local',
+  });
+  const deviceId = '22222222-2222-4222-8222-222222222222';
+  const session = (sessionId: string) => ({
+    provider: 'codex' as const, sessionId, sourcePath: '/private/codex.jsonl',
+    workspace: '/repo', coverage: 'observed' as const,
+    startedAt: '2026-11-30T00:00:00.000Z', endedAt: '2026-11-30T00:00:01.000Z',
+    records: [{ native: { type: 'message' }, sourcePath: '/private/codex.jsonl', line: 1,
+      workspace: '/repo', timestamp: '2026-11-30T00:00:00.000Z', kind: 'metadata' as const }],
+  });
+  const previousRevisionHash = `sha256:${'c'.repeat(64)}`;
+  const rejected = buildTrajectoryCapsule({
+    organizationId: 'org_northstar', deviceId, workspaceId: 'workspace-northstar',
+    session: session('long-running'), policy: base.policy,
+    rawContentId: `sha256:${'a'.repeat(64)}`, rawBytes: 32, revision: 2, previousRevisionHash,
+  });
+  const later = buildTrajectoryCapsule({
+    organizationId: 'org_northstar', deviceId, workspaceId: 'workspace-northstar',
+    session: session('later-work'), policy: base.policy,
+    rawContentId: `sha256:${'b'.repeat(64)}`, rawBytes: 32,
+  });
+  const pending = [rejected, later];
+  const discarded: Array<{ trajectoryId: string; revision: number; reason: string }> = [];
+  const synced: string[] = [];
+  const heads: string[] = [];
+  let head: { revision: number; capsuleHash: string } | null = { revision: 1, capsuleHash: previousRevisionHash };
+  const contractRejection = () => new AgentFabricRequestError({ error: { code: 'invalid_trajectory_capsule',
+    message: 'redactionReceipt.redactedValues is invalid.' } }, 400, true);
+  let rejection: () => Error = contractRejection;
+  const vault = {
+    listPendingCapsuleSyncs: async () => pending.map(capsule => ({ trajectoryId: capsule.trajectoryId,
+      revision: capsule.revision, capsule })),
+    markCapsuleSynced: (trajectoryId: string) => {
+      synced.push(trajectoryId); pending.splice(pending.findIndex(c => c.trajectoryId === trajectoryId), 1);
+    },
+    discardPendingCapsuleSync: (trajectoryId: string, revision: number, reason: string) => {
+      discarded.push({ trajectoryId, revision, reason });
+      pending.splice(pending.findIndex(c => c.trajectoryId === trajectoryId), 1);
+    },
+  };
+  const fabric = {
+    config: { organizationId: 'org_northstar', deviceId },
+    getTrajectoryHead: async ({ trajectoryId }: { trajectoryId: string }) => {
+      heads.push(trajectoryId);
+      return { trajectoryId, head };
+    },
+    syncTrajectory: async (capsule: { trajectoryId: string }) => {
+      if (capsule.trajectoryId === rejected.trajectoryId) throw rejection();
+    },
+  };
+  const drain = async () => {
+    const stderr: string[] = [];
+    const write = process.stderr.write;
+    process.stderr.write = ((chunk: string) => { stderr.push(String(chunk)); return true; }) as typeof process.stderr.write;
+    try {
+      return { count: await syncPendingRetentionCapsules(vault as never, fabric as never, base.policy, 'workspace-northstar'),
+        stderr: stderr.join('') };
+    } finally {
+      process.stderr.write = write;
+    }
+  };
+
+  // The queue is not blocked: the rejected revision is retired with its reason and the later capsule syncs.
+  const first = await drain();
+  assert.equal(first.count, 1);
+  assert.deepEqual(discarded, [{ trajectoryId: rejected.trajectoryId, revision: 2,
+    reason: 'server_contract_rejected:invalid_trajectory_capsule' }]);
+  assert.deepEqual(synced, [later.trajectoryId]);
+  assert.deepEqual(heads, [rejected.trajectoryId]);
+  assert.match(first.stderr, /rejected by HQ \(invalid_trajectory_capsule\) was retired from the upload queue/);
+  assert.ok(!first.stderr.includes('redactedValues'), 'the server message is free text and is not echoed');
+
+  // A head that already holds this exact revision means it was accepted: it is marked synced, not retired.
+  pending.push(rejected);
+  head = { revision: 2, capsuleHash: rejected.capsuleHash };
+  assert.equal((await drain()).count, 1);
+  assert.deepEqual(synced, [later.trajectoryId, rejected.trajectoryId]);
+  assert.equal(discarded.length, 1);
+
+  // A head that conflicts with the queued revision keeps the capsule and fails loudly.
+  pending.push(rejected);
+  head = { revision: 3, capsuleHash: `sha256:${'d'.repeat(64)}` };
+  await assert.rejects(drain, /conflicts with the accepted server head/);
+  assert.equal(pending.length, 1);
+
+  // A retryable failure, or any other definitive code, keeps the capsule queued.
+  head = { revision: 1, capsuleHash: previousRevisionHash };
+  rejection = () => new AgentFabricRequestError({ error: { code: 'invalid_trajectory_capsule',
+    message: 'temporarily unavailable' } }, 503, false);
+  await assert.rejects(drain, /invalid_trajectory_capsule/);
+  rejection = () => new AgentFabricRequestError({ error: { code: 'trajectory_revision_conflict',
+    message: 'conflict' } }, 409, true);
+  await assert.rejects(drain, /trajectory_revision_conflict/);
+  assert.equal(pending.length, 1);
+  assert.equal(discarded.length, 1);
+
+  // The automatic content rule is a contract rejection too.
+  rejection = () => new AgentFabricRequestError({ error: { code: 'automatic_capsule_content_forbidden',
+    message: 'content is not allowed' } }, 400, true);
+  assert.equal((await drain()).count, 0);
+  assert.deepEqual(discarded.at(-1), { trajectoryId: rejected.trajectoryId, revision: 2,
+    reason: 'server_contract_rejected:automatic_capsule_content_forbidden' });
+  assert.equal(pending.length, 0);
+});
+
 test('oversized queued current-device revision is retired only after checking the accepted head', async () => {
   const base = await materializeWorkspacePolicy({
     workspace: await mkdtemp(join(tmpdir(), 'dharma-oversized-capsule-')),
