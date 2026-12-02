@@ -1809,6 +1809,11 @@ test('queued session segments stay queued unless the caller holds the segment up
   const whole = build();
   const segment = build({ index: 0 });
   assert.match(String(segment.sessionId), /:segment:000000$/);
+  // A segment's session id is the session pseudonym plus its index; under local
+  // analysis it must not be retired from the queue as an unauthorized capsule.
+  assert.doesNotThrow(() => assertCapsuleAuthorizedByCurrentPolicy(segment as never, base.policy));
+  assert.throws(() => assertCapsuleAuthorizedByCurrentPolicy({ ...segment, sessionId: `${segment.sessionId}/x` } as never,
+    base.policy), /unauthorized identity or policy metadata/);
   const pending = [segment, whole];
   const sent: string[] = [];
   const vault = {
