@@ -124,6 +124,49 @@ test('Codex sessions split at turn identifiers and carry their prefix into the f
   assert.ok(turns.every((turn) => turn.coverage === 'observed'));
 });
 
+test('one turn is never held in memory past the turn byte limit, even without turn identifiers', async () => {
+  const { root, workspace } = await fixtureWorkspace('dharma-turns-bounded-');
+  const path = join(root, 'rollout.jsonl');
+  // An older Codex rollout without turn_id is one turn for the whole file.
+  const records = Array.from({ length: 40 }, (_, index) => ({ type: 'response_item', timestamp: at(0, index),
+    payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `${index}:${'x'.repeat(10_240)}` }] } }));
+  await writeFile(path, jsonl([{ type: 'session_meta', payload: { cwd: workspace }, timestamp: at(0) }, ...records]));
+  const maximumTurnBytes = 65_536;
+  const options = { provider: 'codex' as const, path, workspace, maximumRecordBytes: 16_384, maximumTurnBytes };
+  const turns = await collect(readSessionTurns(options));
+  assert.ok(turns.length > 1, 'the oversized turn is yielded in parts');
+  for (const turn of turns) assert.ok(turn.endOffset - turn.startOffset <= maximumTurnBytes);
+  for (let index = 1; index < turns.length; index += 1) assert.equal(turns[index]!.startOffset, turns[index - 1]!.endOffset);
+  assert.equal(turns.reduce((total, turn) => total + turn.records.length, 0), 41, 'no record is lost at a part boundary');
+  assert.equal(turns.at(-1)!.endOffset, (await stat(path)).size);
+  assert.deepEqual(turns.map((turn) => turn.atEndOfFile), turns.map((_, index) => index === turns.length - 1));
+});
+
+test('Codex records after a turn context outside the workspace are left out until the workspace returns', async () => {
+  const { root, workspace } = await fixtureWorkspace('dharma-turns-codex-cwd-');
+  const path = join(root, 'rollout.jsonl');
+  const elsewhere = join(root, 'other-repository');
+  const turnA = '019fcaab-6c8e-7432-bfb7-fc63efa3d728';
+  const turnB = '019fcaac-6c8e-7432-bfb7-fc63efa3d729';
+  const turnC = '019fcaad-6c8e-7432-bfb7-fc63efa3d72a';
+  await writeFile(path, jsonl([
+    { type: 'session_meta', payload: { cwd: workspace }, timestamp: at(0) },
+    { type: 'turn_context', payload: { turn_id: turnA, cwd: workspace }, timestamp: at(0, 1) },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: 'inside first' }, timestamp: at(0, 2) },
+    // `codex resume` from another repository: this turn's items carry no cwd of their own.
+    { type: 'turn_context', payload: { turn_id: turnB, cwd: elsewhere }, timestamp: at(1) },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: 'OTHER-REPOSITORY-MARKER' }, timestamp: at(1, 1) },
+    { type: 'response_item', payload: { type: 'function_call_output', output: 'OTHER-REPOSITORY-MARKER' }, timestamp: at(1, 2) },
+    { type: 'turn_context', payload: { turn_id: turnC, cwd: workspace }, timestamp: at(2) },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: 'inside again' }, timestamp: at(2, 1) },
+  ]));
+  const turns = await collect(readSessionTurns({ provider: 'codex', path, workspace }));
+  assert.ok(!JSON.stringify(turns.map((turn) => turn.records.map((record) => record.native))).includes('OTHER-REPOSITORY-MARKER'));
+  assert.ok(turns.some((turn) => turn.coverage === 'partial'), 'the left-out turn is marked partial');
+  assert.ok(JSON.stringify(turns.at(-1)!.records.map((record) => record.native)).includes('inside again'),
+    'records after the workspace returns are kept');
+});
+
 test('session files are listed newest first and qualified by their first recorded working directory', async () => {
   const { root, workspace } = await fixtureWorkspace('dharma-turns-list-');
   const projects = join(root, 'projects', 'slug');
