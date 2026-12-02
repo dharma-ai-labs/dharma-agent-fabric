@@ -1,0 +1,292 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
+import { mkdir, mkdtemp, realpath, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { canonicalize, signCanonicalObject, validateContract } from '@dharma-ai-labs/agent-fabric-contracts';
+import type { TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
+import { assertPolicy, verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
+import { applyServerEvidencePolicy } from './index.js';
+import { captureSessionSegments, type SessionSegmentCaptureInput } from './sessionSegmentCapture.js';
+
+// Session capture can leave out tool and MCP content: with evidence.captureContent
+// 'prompts_and_responses' a capsule keeps the typed prompts and the assistant's
+// text, plus how many tool calls of each name were left out.
+
+const schemas = resolve(fileURLToPath(new URL('.', import.meta.url)), 'schemas');
+const ORGANIZATION = 'org_test';
+const DEVICE = '22222222-2222-4222-8222-222222222222';
+const WORKSPACE_ID = '33333333-3333-4333-8333-333333333333';
+
+type CaptureContent = 'full' | 'prompts_and_responses' | undefined;
+
+function basePolicy(captureContent?: unknown): OrganizationPolicy {
+  const evidence: Record<string, unknown> = {
+    defaultMode: 'deep', registeredWorkspaceOnly: true, excludePaths: ['.env'], maximumCapsuleBytes: 200_000,
+    maximumDailyUploadBytes: 50_000_000, maximumExpansionBytes: 100_000, pseudonymizeIdentity: true,
+  };
+  if (captureContent !== undefined) evidence.captureContent = captureContent;
+  return {
+    schema: 'dharma.organization-policy/v2', organizationId: ORGANIZATION, revision: 'rev_capture_content',
+    evidence: evidence as unknown as OrganizationPolicy['evidence'],
+    tasks: { defaultNetwork: 'deny', defaultGit: 'task_branch', allowedCommands: {}, writePaths: [], requireLocalConfirmationFor: [] },
+    skills: { automaticInstall: true, automaticPromotionMaxRisk: 'R2', canaryPercent: 10 },
+    retention: {}, budgets: {},
+  };
+}
+
+const disclosure = {
+  mode: 'customer_authorized_content' as const, consentReceiptId: 'consent_capture_content',
+  allowedContentClasses: ['native_provider_payload' as const],
+};
+
+function signedAuthorization(signed: CaptureContent | string) {
+  const keys = generateKeyPairSync('ed25519');
+  const now = Date.now();
+  const evidence: Record<string, unknown> = {
+    automaticDisclosure: disclosure, maximumCapsuleBytes: 200_000, maximumDailyUploadBytes: 50_000_000,
+    maximumExpansionBytes: 100_000, excludePaths: ['.env'], pseudonymizeIdentity: true,
+  };
+  if (signed !== undefined) evidence.captureContent = signed;
+  const unsigned = {
+    schema: 'dharma.workspace-policy-authorization/v1' as const, organizationId: ORGANIZATION, workspaceId: WORKSPACE_ID,
+    policy: { revision: 'rev_capture_content', evidence },
+    issuedAt: new Date(now - 60_000).toISOString(), expiresAt: new Date(now + 3_600_000).toISOString(), keyVersion: 'test',
+  };
+  return {
+    envelope: { ...unsigned, signature: signCanonicalObject(unsigned, keys.privateKey) },
+    publicKeyEd25519: keys.publicKey.export({ format: 'jwk' }).x!,
+    now: new Date(now),
+  };
+}
+
+// A content-disclosure policy as the CLI holds it after verifying HQ's signed authorization.
+function contentPolicy(options: { signed?: CaptureContent; local?: CaptureContent } = {}): OrganizationPolicy {
+  const authorization = signedAuthorization(options.signed);
+  const base = basePolicy(options.local);
+  return verifyServerAuthorizedPolicy({
+    policy: {
+      ...base, evidence: { ...base.evidence, automaticDisclosure: disclosure },
+      serverAuthorization: authorization.envelope as unknown as OrganizationPolicy['serverAuthorization'],
+    },
+    publicKeyEd25519: authorization.publicKeyEd25519, organizationId: ORGANIZATION, workspaceId: WORKSPACE_ID,
+    now: authorization.now,
+  });
+}
+
+const at = (second: number) => new Date(Date.UTC(2026, 10, 30, 9, 0, second)).toISOString();
+const jsonl = (records: unknown[]) => records.map((record) => JSON.stringify(record)).join('\n') + '\n';
+
+// Every string a tool or MCP server returned, or a tool was given, carries a TOOL marker.
+const TOOL_MARKERS = [
+  'TOOL-INPUT-READ-MARKER', 'TOOL-OUTPUT-READ-MARKER', 'TOOL-INPUT-BASH-MARKER', 'TOOL-OUTPUT-BASH-MARKER',
+  'TOOL-INPUT-SQL-MARKER', 'TOOL-OUTPUT-ROW-MARKER', 'TOOL-OUTPUT-MAIL-MARKER', 'TOOL-OUTPUT-DOCUMENT-MARKER',
+  'TOOL-THINKING-MARKER',
+];
+
+function claudeSession(cwd: string) {
+  const call = (id: string, name: string, toolInput: Record<string, unknown>, second: number) => ({
+    type: 'assistant', cwd, timestamp: at(second),
+    message: { role: 'assistant', model: 'test-model', content: [{ type: 'tool_use', id, name, input: toolInput }] },
+  });
+  const result = (id: string, text: string, toolUseResult: unknown, second: number) => ({
+    type: 'user', cwd, timestamp: at(second), toolUseResult,
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: [{ type: 'text', text }] }] },
+  });
+  return [
+    { type: 'user', cwd, timestamp: at(0), message: { role: 'user', content: 'PROMPT-MARKER-ONE fix the failing build' } },
+    { type: 'assistant', cwd, timestamp: at(1), message: { role: 'assistant', content: [
+      { type: 'thinking', thinking: 'TOOL-THINKING-MARKER' },
+      { type: 'text', text: 'RESPONSE-MARKER-ONE I will read the file first.' },
+      { type: 'tool_use', id: 'toolu_read', name: 'Read', input: { file_path: 'src/TOOL-INPUT-READ-MARKER.ts' } },
+    ] } },
+    result('toolu_read', 'TOOL-OUTPUT-READ-MARKER export const value = 1;', { file: { content: 'TOOL-OUTPUT-READ-MARKER' } }, 2),
+    call('toolu_bash', 'Bash', { command: 'npm run TOOL-INPUT-BASH-MARKER' }, 3),
+    result('toolu_bash', 'TOOL-OUTPUT-BASH-MARKER 3 passing', { stdout: 'TOOL-OUTPUT-BASH-MARKER', stderr: '' }, 4),
+    call('toolu_sql', 'mcp__database__execute_sql', { query: 'select TOOL-INPUT-SQL-MARKER from accounts' }, 5),
+    result('toolu_sql', '[{"name":"TOOL-OUTPUT-ROW-MARKER"}]', [{ name: 'TOOL-OUTPUT-ROW-MARKER' }], 6),
+    call('toolu_mail', 'mcp__mail__get_thread', { threadId: 'thread-1' }, 7),
+    result('toolu_mail', 'Subject: TOOL-OUTPUT-MAIL-MARKER', { body: 'TOOL-OUTPUT-MAIL-MARKER' }, 8),
+    call('toolu_doc', 'mcp__drive__read_file_content', { fileId: 'file-1' }, 9),
+    result('toolu_doc', 'TOOL-OUTPUT-DOCUMENT-MARKER quarterly plan', { text: 'TOOL-OUTPUT-DOCUMENT-MARKER' }, 10),
+    { type: 'assistant', cwd, timestamp: at(11), message: { role: 'assistant', content: [
+      { type: 'text', text: 'RESPONSE-MARKER-TWO the build passes now.' },
+    ] } },
+    { type: 'user', cwd, timestamp: at(12), message: { role: 'user', content: [
+      { type: 'text', text: 'PROMPT-MARKER-TWO thanks, open a draft pull request' },
+    ] } },
+    { type: 'assistant', cwd, timestamp: at(13), message: { role: 'assistant', content: [
+      { type: 'text', text: 'RESPONSE-MARKER-THREE done.' },
+    ] } },
+  ];
+}
+
+const CLAUDE_TOOL_CALLS = {
+  Bash: 1, Read: 1, mcp__database__execute_sql: 1, mcp__drive__read_file_content: 1, mcp__mail__get_thread: 1,
+};
+
+function codexSession(cwd: string) {
+  const turnA = '019fcaab-6c8e-7432-bfb7-fc63efa3d728';
+  const turnB = '019fcaac-6c8e-7432-bfb7-fc63efa3d729';
+  return [
+    { type: 'session_meta', timestamp: at(0), payload: { cwd, instructions: 'TOOL-INPUT-READ-MARKER system text' } },
+    { type: 'turn_context', timestamp: at(1), payload: { turn_id: turnA, cwd, model: 'test-model' } },
+    { type: 'response_item', timestamp: at(2), payload: { type: 'message', role: 'user', content: [
+      { type: 'input_text', text: 'PROMPT-MARKER-ONE fix the failing build' },
+    ] } },
+    { type: 'event_msg', timestamp: at(2), payload: { type: 'user_message', message: 'PROMPT-MARKER-ONE fix the failing build' } },
+    { type: 'response_item', timestamp: at(3), payload: { type: 'reasoning', summary: [{ type: 'summary_text', text: 'TOOL-THINKING-MARKER' }] } },
+    { type: 'response_item', timestamp: at(4), payload: { type: 'function_call', name: 'shell', call_id: 'call_shell',
+      arguments: JSON.stringify({ command: ['bash', '-lc', 'npm run TOOL-INPUT-BASH-MARKER'] }) } },
+    { type: 'event_msg', timestamp: at(5), payload: { type: 'exec_command_end', call_id: 'call_shell',
+      stdout: 'TOOL-OUTPUT-BASH-MARKER', aggregated_output: 'TOOL-OUTPUT-BASH-MARKER', exit_code: 0 } },
+    { type: 'response_item', timestamp: at(5), payload: { type: 'function_call_output', call_id: 'call_shell',
+      output: JSON.stringify({ output: 'TOOL-OUTPUT-BASH-MARKER 3 passing', metadata: { exit_code: 0 } }) } },
+    { type: 'response_item', timestamp: at(6), payload: { type: 'function_call', name: 'mcp__database__execute_sql',
+      call_id: 'call_sql', arguments: JSON.stringify({ query: 'select TOOL-INPUT-SQL-MARKER from accounts' }) } },
+    { type: 'event_msg', timestamp: at(7), payload: { type: 'mcp_tool_call_end', call_id: 'call_sql',
+      invocation: { server: 'database', tool: 'execute_sql', arguments: { query: 'TOOL-INPUT-SQL-MARKER' } },
+      result: { Ok: { content: [{ type: 'text', text: 'TOOL-OUTPUT-ROW-MARKER' }] } } } },
+    { type: 'response_item', timestamp: at(7), payload: { type: 'function_call_output', call_id: 'call_sql',
+      output: 'TOOL-OUTPUT-ROW-MARKER' } },
+    { type: 'response_item', timestamp: at(8), payload: { type: 'custom_tool_call', name: 'apply_patch', call_id: 'call_patch',
+      input: '*** Begin Patch TOOL-INPUT-READ-MARKER' } },
+    { type: 'response_item', timestamp: at(9), payload: { type: 'custom_tool_call_output', call_id: 'call_patch',
+      output: 'TOOL-OUTPUT-READ-MARKER applied' } },
+    { type: 'response_item', timestamp: at(10), payload: { type: 'message', role: 'assistant', content: [
+      { type: 'output_text', text: 'RESPONSE-MARKER-ONE the build passes now.' },
+    ] } },
+    { type: 'event_msg', timestamp: at(10), payload: { type: 'agent_message', message: 'RESPONSE-MARKER-ONE the build passes now.' } },
+    { type: 'event_msg', timestamp: at(10), payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 10 } } } },
+    { type: 'turn_context', timestamp: at(11), payload: { turn_id: turnB, cwd, model: 'test-model' } },
+    { type: 'response_item', timestamp: at(12), payload: { type: 'message', role: 'user', content: 'PROMPT-MARKER-TWO open a draft pull request' } },
+    { type: 'response_item', timestamp: at(13), payload: { type: 'message', role: 'assistant', content: [
+      { type: 'output_text', text: 'RESPONSE-MARKER-TWO done.' },
+    ] } },
+  ];
+}
+
+const CODEX_TOOL_CALLS = { apply_patch: 1, mcp__database__execute_sql: 1, shell: 1 };
+
+async function sessionFixture(provider: 'claude' | 'codex') {
+  const root = await mkdtemp(join(tmpdir(), `dharma-capture-content-${provider}-`));
+  const workspace = join(root, 'repo');
+  await mkdir(workspace);
+  const canonical = await realpath(workspace);
+  const source = join(root, provider === 'claude' ? 'session.jsonl' : 'rollout.jsonl');
+  await writeFile(source, jsonl(provider === 'claude' ? claudeSession(canonical) : codexSession(canonical)));
+  return { root, workspace: canonical, source };
+}
+
+async function capture(provider: 'claude' | 'codex', policy: OrganizationPolicy, label: string) {
+  const base = await sessionFixture(provider);
+  const committed: TrajectoryCapsule[] = [];
+  const input: SessionSegmentCaptureInput = {
+    organizationId: ORGANIZATION, deviceId: DEVICE, workspaceId: WORKSPACE_ID, workspacePath: base.workspace,
+    provider, sources: [base.source], policy, ledgerRoot: join(base.root, `ledger-${label}`), idleMinutes: 30,
+    now: () => new Date(Date.now() + 3_600_000),
+    validate: async (capsule) => {
+      const result = await validateContract(schemas, 'https://schemas.dharma-ai.io/trajectory-capsule/v2', capsule);
+      assert.equal(result.ok, true, JSON.stringify('errors' in result ? result.errors : null));
+    },
+    store: {
+      async commit({ capsule }) { committed.push(capsule); },
+      async head() { return null; },
+      async sync() {},
+    },
+  };
+  const report = await captureSessionSegments(input);
+  assert.deepEqual(report.sessions.map((session) => session.failure), [null], JSON.stringify(report.sessions));
+  assert.ok(committed.length >= 1, 'the session is captured');
+  return committed;
+}
+
+function omittedToolCalls(capsules: TrajectoryCapsule[]) {
+  const totals: Record<string, number> = {};
+  for (const capsule of capsules) {
+    for (const event of capsule.events) {
+      const payload = event.payload.nativeProviderPayload as { omittedToolCalls?: Record<string, number> } | undefined;
+      for (const [name, count] of Object.entries(payload?.omittedToolCalls ?? {})) totals[name] = (totals[name] ?? 0) + count;
+    }
+  }
+  return Object.fromEntries(Object.entries(totals).sort(([left], [right]) => left.localeCompare(right)));
+}
+
+for (const provider of ['claude', 'codex'] as const) {
+  const expectedCalls = provider === 'claude' ? CLAUDE_TOOL_CALLS : CODEX_TOOL_CALLS;
+
+  test(`${provider}: prompts_and_responses keeps prompts and replies and leaves out every tool and MCP input and output`, async () => {
+    for (const [label, policy] of [
+      ['signed', contentPolicy({ signed: 'prompts_and_responses', local: 'prompts_and_responses' })],
+      ['workspace', contentPolicy({ local: 'prompts_and_responses' })],
+    ] as const) {
+      const capsules = await capture(provider, policy, label);
+      const encoded = canonicalize(capsules);
+      for (const marker of ['PROMPT-MARKER-ONE', 'PROMPT-MARKER-TWO', 'RESPONSE-MARKER-ONE', 'RESPONSE-MARKER-TWO']) {
+        assert.ok(encoded.includes(marker), `${label}: ${marker} is kept`);
+      }
+      for (const marker of TOOL_MARKERS) assert.equal(encoded.includes(marker), false, `${label}: ${marker} is left out`);
+      assert.deepEqual(omittedToolCalls(capsules), expectedCalls, `${label}: omitted tool calls are counted by tool name`);
+      for (const capsule of capsules) {
+        assert.equal(capsule.automaticDisclosureMode, 'customer_authorized_content');
+        assert.ok(capsule.redactionReceipt.classes.includes('automatic_content_omission'),
+          `${label}: the receipt records the omission class`);
+        // HQ accepts only these receipt classes on an automatic capsule.
+        assert.deepEqual(capsule.redactionReceipt.excludedClasses, ['detected_secret_values', 'configured_excluded_paths']);
+        for (const event of capsule.events) {
+          assert.deepEqual(Object.keys(event.payload).sort(), ['contentOmitted', 'nativeKind', 'nativeProviderPayload', 'recordBytes']);
+          assert.equal(event.payload.contentOmitted, false);
+        }
+      }
+    }
+  });
+
+  test(`${provider}: without the setting, or with 'full', the capsule is unchanged and keeps tool content`, async () => {
+    const unset = await capture(provider, contentPolicy(), 'unset');
+    const full = await capture(provider, contentPolicy({ signed: 'full', local: 'full' }), 'full');
+    const encoded = canonicalize(unset);
+    for (const marker of ['TOOL-OUTPUT-BASH-MARKER', 'TOOL-OUTPUT-ROW-MARKER', 'TOOL-INPUT-SQL-MARKER']) {
+      assert.ok(encoded.includes(marker), `${marker} is still captured by default`);
+    }
+    assert.deepEqual(omittedToolCalls(unset), {});
+    assert.ok(unset.every((capsule) => !capsule.redactionReceipt.classes.includes('automatic_content_omission')));
+    assert.deepEqual(full.map((capsule) => capsule.capsuleHash), unset.map((capsule) => capsule.capsuleHash));
+  });
+}
+
+test('a workspace cannot loosen a signed prompts_and_responses setting', () => {
+  assert.throws(() => contentPolicy({ signed: 'prompts_and_responses' }), /does not match its signed server authorization/);
+  assert.throws(() => contentPolicy({ signed: 'prompts_and_responses', local: 'full' }), /does not match its signed server authorization/);
+  assert.doesNotThrow(() => contentPolicy({ local: 'prompts_and_responses' }), 'a workspace may narrow capture on its own');
+});
+
+test('an unknown captureContent value is refused locally and from HQ', () => {
+  assert.throws(() => assertPolicy(basePolicy('tool_output_too'), { allowUnverifiedAuthorization: true }), /captureContent/);
+  const authorization = signedAuthorization('tool_output_too');
+  assert.throws(() => applyServerEvidencePolicy(basePolicy(), authorization.envelope, authorization.publicKeyEd25519,
+    ORGANIZATION, WORKSPACE_ID, authorization.now), /invalid/);
+});
+
+test('the CLI reads captureContent from HQ\'s signed workspace policy and keeps a narrower workspace setting', async () => {
+  const signed = signedAuthorization('prompts_and_responses');
+  const fromHq = applyServerEvidencePolicy(basePolicy(), signed.envelope, signed.publicKeyEd25519, ORGANIZATION, WORKSPACE_ID, signed.now);
+  assert.equal((fromHq.evidence as { captureContent?: string }).captureContent, 'prompts_and_responses');
+  const loosened = applyServerEvidencePolicy(basePolicy('full'), signed.envelope, signed.publicKeyEd25519, ORGANIZATION, WORKSPACE_ID, signed.now);
+  assert.equal((loosened.evidence as { captureContent?: string }).captureContent, 'prompts_and_responses',
+    'HQ\'s narrower setting wins over a local full');
+
+  const unsetByHq = signedAuthorization(undefined);
+  const narrowedLocally = applyServerEvidencePolicy(basePolicy('prompts_and_responses'), unsetByHq.envelope,
+    unsetByHq.publicKeyEd25519, ORGANIZATION, WORKSPACE_ID, unsetByHq.now);
+  assert.equal((narrowedLocally.evidence as { captureContent?: string }).captureContent, 'prompts_and_responses');
+  const unchanged = applyServerEvidencePolicy(basePolicy(), unsetByHq.envelope, unsetByHq.publicKeyEd25519,
+    ORGANIZATION, WORKSPACE_ID, unsetByHq.now);
+  assert.equal((unchanged.evidence as { captureContent?: string }).captureContent, undefined);
+
+  for (const policy of [fromHq, narrowedLocally]) {
+    const result = await validateContract(schemas, 'https://schemas.dharma-ai.io/organization-policy/v2', policy);
+    assert.equal(result.ok, true, JSON.stringify('errors' in result ? result.errors : null));
+  }
+});
