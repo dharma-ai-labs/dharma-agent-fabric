@@ -218,3 +218,18 @@ test('CLI pins provider-adapters, evidence-reduction, task-runner and local-vaul
   assert.equal(lifecycle.dependencies[evidence.name], evidence.version);
   for (const runtime of [provider, evidence, runner, vault]) assert.equal(cli.dependencies[runtime.name], runtime.version);
 });
+
+test('CLI pins evidence-reduction and local-vault published with HQ-accepted redaction receipt classes', async () => {
+  const manifest = async workspace => JSON.parse(await readFile(resolve(sourceRoot, 'packages', workspace, 'package.json'), 'utf8'));
+  const [cli, evidence, vault, lifecycle] = await Promise.all(
+    ['cli', 'evidence-reduction', 'local-vault', 'lifecycle-adapter'].map(manifest));
+  const atLeast = (version, floor) => version.localeCompare(floor, undefined, {numeric: true}) >= 0;
+  // evidence-reduction 0.2.44 is on npm and reports the receipt classes google_api_key, slack_token and
+  // generic_secret, which HQ's automatic capsule validator rejects. 0.2.45 reports authorization for them and
+  // exports SECRET_REDACTION_RECEIPT_CLASSES. The CLI loads it from npm, directly and through local-vault, so
+  // local-vault pins the later version and the CLI pins both.
+  assert.ok(atLeast(evidence.version, '0.2.45'), `evidence-reduction ${evidence.version} reports redaction classes HQ rejects`);
+  assert.equal(vault.dependencies[evidence.name], evidence.version);
+  assert.equal(lifecycle.dependencies[evidence.name], evidence.version);
+  for (const runtime of [evidence, vault]) assert.equal(cli.dependencies[runtime.name], runtime.version);
+});
