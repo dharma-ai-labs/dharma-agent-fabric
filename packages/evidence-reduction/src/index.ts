@@ -506,6 +506,8 @@ export function policyCaptureContent(policy: OrganizationPolicy): CaptureContent
 const SAFE_TOOL_NAME = /^[A-Za-z0-9_.:-]{1,80}$/;
 // Output of a shell command run from the prompt (`!` in Claude Code) or of a local slash command.
 const LOCAL_COMMAND_OUTPUT = /^\s*<(?:bash-stdout|bash-stderr|local-command-stdout|local-command-stderr)>/;
+// Context Codex adds as user text: the repository's AGENTS.md and the local environment.
+const PROVIDER_CONTEXT_TEXT = /^\s*(?:<environment_context>|<user_instructions>|<INSTRUCTIONS>|# AGENTS\.md instructions)/;
 
 function objectValue(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -553,7 +555,7 @@ function promptAndResponseContent(native: Record<string, unknown>): Record<strin
     role = payload.type === 'user_message' ? 'user' : payload.type === 'agent_message' ? 'assistant' : null;
     text = [payload.message];
   }
-  text = text.filter((item) => item.trim() && !LOCAL_COMMAND_OUTPUT.test(item));
+  text = text.filter((item) => item.trim() && !LOCAL_COMMAND_OUTPUT.test(item) && !PROVIDER_CONTEXT_TEXT.test(item));
   const kept: Record<string, unknown> = { captureContent: 'prompts_and_responses' };
   if ((role === 'user' || role === 'assistant') && text.length) {
     kept.role = role;
@@ -571,6 +573,15 @@ function promptAndResponseContent(native: Record<string, unknown>): Record<strin
     kept.omittedToolCalls = counts;
   }
   return kept;
+}
+
+/**
+ * One provider record as `captureContent` lets it leave the device, before
+ * redaction: whole under `full`, reduced to its prompt or reply under
+ * `prompts_and_responses`. Capsules and evidence responses both use it.
+ */
+export function captureContentRecord(native: unknown, captureContent: CaptureContent): unknown {
+  return captureContent === 'prompts_and_responses' ? promptAndResponseContent(objectValue(native) ?? {}) : native;
 }
 
 export function buildTrajectoryCapsule(input: {
@@ -644,8 +655,8 @@ export function buildTrajectoryCapsule(input: {
   const events: AgentEvent[] = [];
   const excludedClasses = new Set<string>();
   const mode = disclosureMode(input.policy);
-  const promptsAndResponses = policyCaptureContent(input.policy) === 'prompts_and_responses';
-  if (promptsAndResponses) stats.classes.add('automatic_content_omission');
+  const captureContent = policyCaptureContent(input.policy);
+  if (captureContent === 'prompts_and_responses') stats.classes.add('automatic_content_omission');
   let automaticInputBytes = 0;
   let automaticOutputBytes = 0;
   for (const [index, record] of input.session.records.entries()) {
@@ -657,7 +668,7 @@ export function buildTrajectoryCapsule(input: {
     }
     const redactedNative = excludedPath
       ? { contentOmitted: true, omissionReason: 'configured_excluded_path' }
-      : redactValue(promptsAndResponses ? promptAndResponseContent(record.native) : record.native, stats, '', {
+      : redactValue(captureContentRecord(record.native, captureContent), stats, '', {
         pseudonymizeIdentity: input.policy.evidence.pseudonymizeIdentity,
       });
     const payload: Record<string, unknown> & { recordBytes: number } = {

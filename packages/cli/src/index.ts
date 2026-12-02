@@ -13,7 +13,7 @@ import {
   validateTrustedServerSigningKeysetContract, verifyCanonicalObject, verifyInitialServerSigningKeyset,
   type ProviderCapability, type ProviderId, type TrustedServerSigningKeyset,
 } from '@dharma-ai-labs/agent-fabric-contracts';
-import { buildTrajectoryCapsule, containsDisallowedLocalPath, isCaptureContent, redactValue, referencesExcludedPath, trajectoryCapsuleHash, trajectorySegmentSessionLink, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
+import { buildTrajectoryCapsule, captureContentRecord, containsDisallowedLocalPath, isCaptureContent, policyCaptureContent, redactValue, referencesExcludedPath, trajectoryCapsuleHash, trajectorySegmentSessionLink, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import { assertPolicy, loadOrganizationPolicy, verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import { agyAdapter, claudeAdapter, codexAdapter, hermesAdapter, listProviderSessionFiles, providerAdapters, providerExecutionRecords, providerLaunch, providerProcessEnvironment, providerSessionId, sessionWorkspaceQualified, type ProviderSession } from '@dharma-ai-labs/agent-fabric-provider-adapters';
 import { RELAY_SESSION_CAPTURE_TICK_MS, assertSessionSegmentUploadAvailable, captureSessionSegments, relaySessionCaptureBlocked, relaySessionCaptureSettings, sessionFailureCode, type SessionSegmentCaptureReport } from './sessionSegmentCapture.js';
@@ -7450,6 +7450,19 @@ type EvidenceRequest = {
   signature: string;
 };
 
+/**
+ * The redacted lines an evidence response sends for the requested records.
+ * `prompts_and_responses` reduces each record as a capsule does, so a response
+ * never carries tool or MCP content the capsule left out.
+ */
+export function evidenceExpansionContent(sourceRecords: unknown[], policy: OrganizationPolicy, stats: RedactionStats): string {
+  const captureContent = policyCaptureContent(policy);
+  if (captureContent === 'prompts_and_responses') stats.classes.add('automatic_content_omission');
+  return sourceRecords.map((record) => redactValue(captureContentRecord(record, captureContent), stats, '', {
+    pseudonymizeIdentity: policy.evidence.pseudonymizeIdentity,
+  })).map((record) => JSON.stringify(record)).join('\n');
+}
+
 async function processEvidenceRequest(
   fabric: AgentFabricClient,
   policy: Awaited<ReturnType<typeof loadOrganizationPolicy>>,
@@ -7560,9 +7573,7 @@ async function processEvidenceRequest(
           excluded.push({ contentId: selector.contentId, reasonCode: 'configured_excluded_path' });
           continue;
         }
-        const redactedValue = sourceRecords.map((record) => redactValue(record, stats, '', {
-          pseudonymizeIdentity: policy.evidence.pseudonymizeIdentity,
-        })).map((record) => JSON.stringify(record)).join('\n');
+        const redactedValue = evidenceExpansionContent(sourceRecords, policy, stats);
         const redacted = Buffer.from(redactedValue, 'utf8');
         if (redacted.byteLength === 0) {
           excluded.push({ contentId: selector.contentId, reasonCode: 'redacted_empty' });

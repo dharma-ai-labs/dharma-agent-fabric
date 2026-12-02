@@ -256,7 +256,7 @@ To send segments, add `--sync`. Each run first asks HQ, through workspace regist
 - The last segment of a session that is still active waits until the session file has not changed for `--idle-minutes` (30 by default), and until its last tool call has its result.
 - A session that cannot be read is reported with `session_capture_failed` and a failure code, and the other sessions are still planned.
 - `--session-ids-file`, `--since`, `--maximum-sessions` (20 by default) and `--source-root` select sessions as in batch capture.
-- To send prompts and replies without tool output, set `"captureContent": "prompts_and_responses"` in the `evidence` block of the workspace policy. Tool inputs and results, MCP results included, are then left out of every capsule, and each tool call is counted by tool name instead. The default, `full`, keeps the redacted records. A setting signed by HQ cannot be loosened in the workspace.
+- To send prompts and replies without tool output, set `"captureContent": "prompts_and_responses"` in the `evidence` block of the workspace policy. Tool inputs and results, MCP results included, are then left out of every capsule and every evidence response, and each tool call is counted by tool name instead. The assistant's replies are kept as written, so a reply that repeats a tool result still carries that text. The default, `full`, keeps the redacted records. A setting signed by HQ cannot be loosened in the workspace.
 
 Do not use `capture` or `capture-batch` and `capture-segments` for the same session. They create different trajectories for the same evidence.
 
