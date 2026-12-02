@@ -13,7 +13,7 @@ import {
   validateTrustedServerSigningKeysetContract, verifyCanonicalObject, verifyInitialServerSigningKeyset,
   type ProviderCapability, type ProviderId, type TrustedServerSigningKeyset,
 } from '@dharma-ai-labs/agent-fabric-contracts';
-import { buildTrajectoryCapsule, containsDisallowedLocalPath, redactValue, referencesExcludedPath, trajectoryCapsuleHash, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
+import { buildTrajectoryCapsule, containsDisallowedLocalPath, redactValue, referencesExcludedPath, trajectoryCapsuleHash, trajectorySegmentSessionLink, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import { assertPolicy, loadOrganizationPolicy, verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import { agyAdapter, claudeAdapter, codexAdapter, hermesAdapter, listProviderSessionFiles, providerAdapters, providerExecutionRecords, providerLaunch, providerProcessEnvironment, providerSessionId, sessionWorkspaceQualified, type ProviderSession } from '@dharma-ai-labs/agent-fabric-provider-adapters';
 import { RELAY_SESSION_CAPTURE_TICK_MS, assertSessionSegmentUploadAvailable, captureSessionSegments, relaySessionCaptureBlocked, relaySessionCaptureSettings, sessionFailureCode, type SessionSegmentCaptureReport } from './sessionSegmentCapture.js';
@@ -547,6 +547,8 @@ export async function syncPendingRetentionCapsules(
   fabric: AgentFabricClient,
   policy: OrganizationPolicy,
   workspaceId: string,
+  // Only segment capture passes this, with HQ's answer from its own refresh.
+  options: { sessionSegmentUpload?: 'available' } = {},
 ): Promise<number> {
   // The caller must obtain this policy from an authoritative control-plane
   // refresh. An expired policy pauses the queue instead of mutating it.
@@ -560,6 +562,10 @@ export async function syncPendingRetentionCapsules(
     let matched = 0;
     for (const item of pending) {
       if (String(item.capsule.workspaceId || '') !== workspaceId) continue;
+      // A queued session segment waits, unchanged, for a drain that holds the
+      // segment upload answer. It is not counted, so the listing still advances.
+      if (options.sessionSegmentUpload !== 'available'
+        && trajectorySegmentSessionLink(String(item.capsule.sessionId || ''))) continue;
       matched += 1;
       if (item.capsule.trajectoryId !== item.trajectoryId || item.capsule.revision !== item.revision) {
         throw new Error('Pending trajectory capsule identity does not match its vault record.');
@@ -4920,7 +4926,9 @@ async function captureSegments(flags: Map<string, string | boolean>): Promise<Ou
   if (fabric) policy = await refreshWorkspacePolicyForSessionSegmentUpload(policyPath, registered.workspaceId, fabric);
   const vault = fabric ? await openBootstrapVault({ root: resolve(dharmaHome(), 'vault'), rawLocalDays: rawLocalRetentionDays(policy) }) : null;
   try {
-    if (vault && fabric) await syncPendingRetentionCapsules(vault, fabric, policy, registered.workspaceId);
+    if (vault && fabric) {
+      await syncPendingRetentionCapsules(vault, fabric, policy, registered.workspaceId, { sessionSegmentUpload: 'available' });
+    }
     const report = await captureWorkspaceSessionSegments({
       workspace: registered, organizationId: device.organizationId, deviceId: device.deviceId, policy, provider,
       roots: typeof root === 'string' ? [root] : undefined,
@@ -9874,6 +9882,9 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
           // runs out continues on the next loop pass, after a task poll.
           const deadline = Date.now() + RELAY_SESSION_CAPTURE_TICK_MS;
           await serialized(async () => {
+            // Segments left queued by an earlier tick are sent only under this tick's answer.
+            await syncPendingRetentionCapsules(vault, fabric, policy, canonicalWorkspace.workspaceId,
+              { sessionSegmentUpload: 'available' });
             for (const provider of sessionCapture.providers) {
               if (stopping) return;
               const report = await captureWorkspaceSessionSegments({
