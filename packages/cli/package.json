@@ -1,6 +1,6 @@
 {
   "name": "@dharma-ai-labs/agent-fabric",
-  "version": "0.2.234",
+  "version": "0.2.235",
   "description": "Local-first CLI for connecting coding agents to Dharma evaluation, orchestration, and signed Skill delivery",
   "license": "MIT",
   "homepage": "https://github.com/dharma-ai-labs/dharma-agent-fabric/tree/main/packages/cli#readme",
@@ -43,7 +43,7 @@
     "@dharma-ai-labs/agent-fabric-sdk": "0.1.10",
     "@dharma-ai-labs/agent-fabric-secure-store": "0.1.10",
     "@dharma-ai-labs/agent-fabric-skill-manager": "0.2.11",
-    "@dharma-ai-labs/agent-fabric-task-runner": "0.1.48",
+    "@dharma-ai-labs/agent-fabric-task-runner": "0.1.49",
     "ajv": "8.20.0",
     "ajv-formats": "3.0.1",
     "fs-native-extensions": "1.5.1"

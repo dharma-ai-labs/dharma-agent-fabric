@@ -186,7 +186,8 @@ concurrent device connections, 10,000 relayed request envelopes, and a
 - only registered workspaces are eligible;
 - secrets, credentials, private keys, excluded paths, and unrelated sessions
   are removed before capsule creation;
-- remote tasks use isolated worktrees and registered commands;
+- remote tasks use isolated worktrees; until command isolation exists, a task
+  that names registered commands is refused with `registered_commands_refused`;
 - installed Skills are immutable signed bundles, never mutable branch heads;
 - merge, deploy, secret, and destructive authority are denied by default.
 
