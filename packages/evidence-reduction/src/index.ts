@@ -4,7 +4,9 @@ import { canonicalize, sha256, type EvidenceState } from '@dharma-ai-labs/agent-
 import { assertPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import type { ProviderSession, SourceRecord } from '@dharma-ai-labs/agent-fabric-provider-adapters';
 
-const SECRET_PATTERNS: Array<{ name: string; pattern: RegExp }> = [
+// `name` labels the redaction marker. `receiptClass` is the class the capsule's redaction receipt reports; HQ's
+// trajectory validator accepts only its own list of classes, so a newer pattern reports an accepted class.
+const SECRET_PATTERNS: Array<{ name: string; receiptClass?: string; pattern: RegExp }> = [
   { name: 'private_key', pattern: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g },
   { name: 'github_token', pattern: /\b(?:gh[opusr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g },
   { name: 'openai_key', pattern: /\bsk-[A-Za-z0-9_-]{20,}\b/g },
@@ -15,10 +17,14 @@ const SECRET_PATTERNS: Array<{ name: string; pattern: RegExp }> = [
   // client must redact labeled secrets before signing instead of relying on a
   // server rejection after the local capsule has been committed.
   { name: 'authorization', pattern: /\b(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|aws[_-]?secret[_-]?access[_-]?key)\s*[:=]\s*[^\s,;]{8,}/gi },
-  { name: 'google_api_key', pattern: /\bAIza[0-9A-Za-z_-]{30,}\b/g },
-  { name: 'slack_token', pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
-  { name: 'generic_secret', pattern: /\b(?:client[_-]?secret|refresh[_-]?token|aws[_-]?secret[_-]?access[_-]?key|auth[_-]?token|x[_-]?api[_-]?key)\s*[:=]\s*["']?[A-Za-z0-9_./+=-]{8,}["']?/gi },
+  { name: 'google_api_key', receiptClass: 'authorization', pattern: /\bAIza[0-9A-Za-z_-]{30,}\b/g },
+  { name: 'slack_token', receiptClass: 'authorization', pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
+  { name: 'generic_secret', receiptClass: 'authorization', pattern: /\b(?:client[_-]?secret|refresh[_-]?token|aws[_-]?secret[_-]?access[_-]?key|auth[_-]?token|x[_-]?api[_-]?key)\s*[:=]\s*["']?[A-Za-z0-9_./+=-]{8,}["']?/gi },
 ];
+
+/** Every redaction class a secret pattern hit can report in a capsule's redaction receipt. */
+export const SECRET_REDACTION_RECEIPT_CLASSES: readonly string[] = Object.freeze(
+  [...new Set(SECRET_PATTERNS.map(rule => rule.receiptClass ?? rule.name))]);
 
 export interface RedactionStats {
   classes: Set<string>;
@@ -215,7 +221,7 @@ function redactString(value: string, stats: RedactionStats, _options: RedactionO
   });
   for (const rule of SECRET_PATTERNS) {
     output = output.replace(rule.pattern, () => {
-      stats.classes.add(rule.name);
+      stats.classes.add(rule.receiptClass ?? rule.name);
       stats.redactedValues += 1;
       return `[REDACTED:${rule.name}]`;
     });
@@ -474,6 +480,116 @@ function excludedContentClasses(record: SourceRecord): string[] {
   return [...classes];
 }
 
+/**
+ * What a capsule keeps of each record when content disclosure is on. `full` (the
+ * default) keeps the redacted native record; `prompts_and_responses` keeps only
+ * the typed prompts and the assistant's text and leaves out tool and MCP content.
+ */
+export type CaptureContent = 'full' | 'prompts_and_responses';
+export const CAPTURE_CONTENT_MODES: readonly CaptureContent[] = ['full', 'prompts_and_responses'];
+
+export function isCaptureContent(value: unknown): value is CaptureContent {
+  return CAPTURE_CONTENT_MODES.includes(value as CaptureContent);
+}
+
+/**
+ * The capture content a policy applies: `evidence.captureContent`, narrowed by
+ * HQ's signed value. HQ's `prompts_and_responses` cannot be loosened in the
+ * workspace file, and a workspace may narrow capture on its own.
+ */
+export function policyCaptureContent(policy: OrganizationPolicy): CaptureContent {
+  const local = (policy.evidence as unknown as { captureContent?: unknown }).captureContent;
+  const signedEvidence = policy.serverAuthorization?.policy?.evidence as unknown as { captureContent?: unknown } | undefined;
+  const signed = signedEvidence?.captureContent;
+  for (const value of [local, signed]) {
+    if (value !== undefined && !isCaptureContent(value)) {
+      throw new Error('captureContent must be full or prompts_and_responses.');
+    }
+  }
+  return local === 'prompts_and_responses' || signed === 'prompts_and_responses' ? 'prompts_and_responses' : 'full';
+}
+
+const SAFE_TOOL_NAME = /^[A-Za-z0-9_.:-]{1,80}$/;
+// Output of a shell command run from the prompt (`!` in Claude Code) or of a local slash command.
+const LOCAL_COMMAND_OUTPUT = /^\s*<(?:bash-stdout|bash-stderr|local-command-stdout|local-command-stderr)>/;
+// Context Codex adds as user text: the repository's AGENTS.md and the local environment.
+const PROVIDER_CONTEXT_TEXT = /^\s*(?:<environment_context>|<user_instructions>|<INSTRUCTIONS>|# AGENTS\.md instructions)/;
+
+function objectValue(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function textBlocks(content: unknown): string[] {
+  if (typeof content === 'string') return [content];
+  if (!Array.isArray(content)) return [];
+  return content.map(objectValue)
+    .filter((block) => block && ['text', 'input_text', 'output_text'].includes(String(block.type)) && typeof block.text === 'string')
+    .map((block) => block!.text as string);
+}
+
+/**
+ * The part of one provider record that `prompts_and_responses` capture keeps: a
+ * typed prompt or the assistant's text, and the names of the tool calls it made.
+ * Tool inputs and results (MCP included), reasoning, compaction summaries and
+ * every other field are left out.
+ */
+function promptAndResponseContent(native: Record<string, unknown>): Record<string, unknown> {
+  let role: unknown = null;
+  let text: string[] = [];
+  const toolNames: string[] = [];
+  const message = objectValue(native.message);
+  const payload = objectValue(native.payload);
+  if (message && (native.type === 'user' || native.type === 'assistant')) {
+    // Claude Code: tool results arrive as user records; their blocks are not text blocks.
+    role = message.role ?? native.type;
+    if (native.isCompactSummary !== true && native.isMeta !== true) text = textBlocks(message.content);
+    if (Array.isArray(message.content)) {
+      for (const block of message.content.map(objectValue)) {
+        if (block && /tool_use$/.test(String(block.type))) toolNames.push(String(block.name));
+      }
+    }
+  } else if (payload && native.type === 'response_item') {
+    // Codex: messages and tool calls are response items.
+    if (payload.type === 'message') {
+      role = payload.role;
+      text = textBlocks(payload.content);
+    }
+    if (payload.type === 'function_call' || payload.type === 'custom_tool_call') toolNames.push(String(payload.name));
+    if (payload.type === 'local_shell_call') toolNames.push('local_shell');
+    if (payload.type === 'web_search_call') toolNames.push('web_search');
+  } else if (payload && native.type === 'event_msg' && typeof payload.message === 'string') {
+    role = payload.type === 'user_message' ? 'user' : payload.type === 'agent_message' ? 'assistant' : null;
+    text = [payload.message];
+  }
+  text = text.filter((item) => item.trim() && !LOCAL_COMMAND_OUTPUT.test(item) && !PROVIDER_CONTEXT_TEXT.test(item));
+  const kept: Record<string, unknown> = { captureContent: 'prompts_and_responses' };
+  if ((role === 'user' || role === 'assistant') && text.length) {
+    kept.role = role;
+    kept.text = text.join('\n');
+  } else {
+    kept.contentOmitted = true;
+    kept.omissionReason = 'automatic_content_omission';
+  }
+  if (toolNames.length) {
+    const counts: Record<string, number> = {};
+    for (const name of toolNames) {
+      const safe = SAFE_TOOL_NAME.test(name) ? name : 'unknown';
+      counts[safe] = (counts[safe] ?? 0) + 1;
+    }
+    kept.omittedToolCalls = counts;
+  }
+  return kept;
+}
+
+/**
+ * One provider record as `captureContent` lets it leave the device, before
+ * redaction: whole under `full`, reduced to its prompt or reply under
+ * `prompts_and_responses`. Capsules and evidence responses both use it.
+ */
+export function captureContentRecord(native: unknown, captureContent: CaptureContent): unknown {
+  return captureContent === 'prompts_and_responses' ? promptAndResponseContent(objectValue(native) ?? {}) : native;
+}
+
 export function buildTrajectoryCapsule(input: {
   organizationId: string;
   deviceId: string;
@@ -545,6 +661,8 @@ export function buildTrajectoryCapsule(input: {
   const events: AgentEvent[] = [];
   const excludedClasses = new Set<string>();
   const mode = disclosureMode(input.policy);
+  const captureContent = policyCaptureContent(input.policy);
+  if (captureContent === 'prompts_and_responses') stats.classes.add('automatic_content_omission');
   let automaticInputBytes = 0;
   let automaticOutputBytes = 0;
   for (const [index, record] of input.session.records.entries()) {
@@ -556,7 +674,7 @@ export function buildTrajectoryCapsule(input: {
     }
     const redactedNative = excludedPath
       ? { contentOmitted: true, omissionReason: 'configured_excluded_path' }
-      : redactValue(record.native, stats, '', {
+      : redactValue(captureContentRecord(record.native, captureContent), stats, '', {
         pseudonymizeIdentity: input.policy.evidence.pseudonymizeIdentity,
       });
     const payload: Record<string, unknown> & { recordBytes: number } = {

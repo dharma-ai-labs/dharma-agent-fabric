@@ -13,7 +13,7 @@ import {
   validateTrustedServerSigningKeysetContract, verifyCanonicalObject, verifyInitialServerSigningKeyset,
   type ProviderCapability, type ProviderId, type TrustedServerSigningKeyset,
 } from '@dharma-ai-labs/agent-fabric-contracts';
-import { buildTrajectoryCapsule, containsDisallowedLocalPath, redactValue, referencesExcludedPath, trajectoryCapsuleHash, trajectorySegmentSessionLink, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
+import { buildTrajectoryCapsule, captureContentRecord, containsDisallowedLocalPath, isCaptureContent, policyCaptureContent, redactValue, referencesExcludedPath, trajectoryCapsuleHash, trajectorySegmentSessionLink, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import { assertPolicy, loadOrganizationPolicy, verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import { agyAdapter, claudeAdapter, codexAdapter, hermesAdapter, listProviderSessionFiles, providerAdapters, providerExecutionRecords, providerLaunch, providerProcessEnvironment, providerSessionId, sessionWorkspaceQualified, type ProviderSession } from '@dharma-ai-labs/agent-fabric-provider-adapters';
 import { RELAY_SESSION_CAPTURE_TICK_MS, assertSessionSegmentUploadAvailable, captureSessionSegments, relaySessionCaptureBlocked, relaySessionCaptureSettings, sessionFailureCode, type SessionSegmentCaptureReport } from './sessionSegmentCapture.js';
@@ -49,7 +49,7 @@ import { currentRepositoryRelayFailure, repositoryRelayObservationReady, runRegi
   selectRepositoryRelayRegistrations, serializeRelayWork, waitForRelayRefresh,
   repositoryRelayFailureReceipt, repositoryRelayTimestampMs, retrySigningControlBusy, withRepositoryRelayStage,
   appendRepositoryRelayFailureHistory, currentRepositoryRelayFailureHistory, recentRepositoryRelayFailure,
-  type RepositoryRelayFailureHistory, type RepositoryRelayObservation } from './repositoryRelaySupervisor.js';
+  isolateRelayEvidenceStage, type RepositoryRelayFailureHistory, type RepositoryRelayObservation } from './repositoryRelaySupervisor.js';
 import { relayOpenFailureRemedyForHost } from './relayOpenFailure.js';
 import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, enableRelayAutostart, inspectOwnedRelayAutostart, relayAutostartStatus, relayAutostartTelemetry, startRelayAutostart, startupPreflightFailure, stopRelayAutostart } from './relayAutostart.js';
 import { runOwnedContainerEntrypoint, inspectOwnedContainerStartup, readContainerProcessIdentity } from './containerRelayLifecycle.js';
@@ -174,7 +174,7 @@ import {inspectNamedCodexRecoveryToolDeclaration} from './codexSigningRecoveryTo
 import {captureCredentialEnvironment, credentialVariable, relayChildEnvironment} from './credentialEnvironment.js';
 import {smokeCommandPolicy} from './smokeCommandEnvironment.js';
 
-const VERSION = '0.2.232';
+const VERSION = '0.2.234';
 const USAGE = CLI_USAGE;
 const execFileAsync = promisify(execFile);
 const LOCAL_PROVIDER_IDS = ['codex', 'claude', 'agy', 'hermes'] as const;
@@ -596,20 +596,26 @@ export async function syncPendingRetentionCapsules(
       const oversized = Buffer.byteLength(canonicalize(item.capsule)) > policy.evidence.maximumCapsuleBytes;
       const containsLocalPath = containsDisallowedLocalPath(item.capsule);
       const timeRangeInverted = capsuleTimeRangeInverted(item.capsule);
-      if (oversized || containsLocalPath || timeRangeInverted) {
+      // A revision HQ will not accept is retired only when the accepted head shows it was never stored and
+      // nothing newer was: a head that holds it marks it synced, and a conflicting head keeps it and fails.
+      const acceptedOrRetirable = async (): Promise<'accepted' | 'retirable'> => {
         const serverHead = acceptedTrajectoryHead(await fabric.getTrajectoryHead({
           trajectoryId: item.trajectoryId, workspaceId,
         }), item.trajectoryId);
         if (serverHead && serverHead.revision === item.revision
-          && serverHead.capsuleHash === item.capsule.capsuleHash) {
-          await vault.markCapsuleSynced(item.trajectoryId, item.revision);
-          synced += 1;
-          continue;
-        }
+          && serverHead.capsuleHash === item.capsule.capsuleHash) return 'accepted';
         if (serverHead ? serverHead.revision !== item.revision - 1
           || serverHead.capsuleHash !== item.capsule.previousRevisionHash
           : item.revision !== 1 || item.capsule.previousRevisionHash !== null) {
           throw new Error('Rejected pending trajectory revision conflicts with the accepted server head.');
+        }
+        return 'retirable';
+      };
+      if (oversized || containsLocalPath || timeRangeInverted) {
+        if (await acceptedOrRetirable() === 'accepted') {
+          await vault.markCapsuleSynced(item.trajectoryId, item.revision);
+          synced += 1;
+          continue;
         }
         await vault.discardPendingCapsuleSync(item.trajectoryId, item.revision,
           containsLocalPath ? 'local_path_disclosure_superseded'
@@ -625,9 +631,19 @@ export async function syncPendingRetentionCapsules(
         await reserveDailyContentUpload(item.capsule, policy);
         await fabric.syncTrajectory(item.capsule);
       } catch (error) {
-        if (!isDefinitiveSecretDisclosureRejection(error)) throw error;
-        await vault.discardPendingCapsuleSync(item.trajectoryId, item.revision, 'secret_disclosure_forbidden');
-        continue;
+        if (isDefinitiveSecretDisclosureRejection(error)) {
+          await vault.discardPendingCapsuleSync(item.trajectoryId, item.revision, 'secret_disclosure_forbidden');
+          continue;
+        }
+        // HQ will refuse this exact capsule on every retry, and it is first in the queue, so re-throwing
+        // would block every later capsule. Retire it with its server code; the raw evidence stays local.
+        const contractCode = definitiveCapsuleContractRejection(error);
+        if (!contractCode) throw error;
+        if (await acceptedOrRetirable() === 'retirable') {
+          await vault.discardPendingCapsuleSync(item.trajectoryId, item.revision, `server_contract_rejected:${contractCode}`);
+          process.stderr.write(`An unsent trajectory capsule rejected by HQ (${contractCode}) was retired from the upload queue. Encrypted raw evidence remains local and eligible sessions can be recaptured.\n`);
+          continue;
+        }
       }
       await vault.markCapsuleSynced(item.trajectoryId, item.revision);
       synced += 1;
@@ -1635,6 +1651,9 @@ export function applyServerEvidencePolicy(
     || excludePaths.length < 1 || excludePaths.some((item) => !item || item.length > 200)) {
     throw new Error('Server workspace policy limits or revision are invalid.');
   }
+  if (grant.captureContent !== undefined && !isCaptureContent(grant.captureContent)) {
+    throw new Error('Server workspace policy captureContent is invalid.');
+  }
   const policy: OrganizationPolicy = {
     ...structuredClone(base),
     schema: 'dharma.organization-policy/v2',
@@ -1651,6 +1670,8 @@ export function applyServerEvidencePolicy(
       maximumExpansionBytes,
       excludePaths,
       pseudonymizeIdentity: true,
+      // HQ's narrower setting replaces a local one; a narrower workspace setting is kept.
+      ...(grant.captureContent === 'prompts_and_responses' ? { captureContent: 'prompts_and_responses' as const } : {}),
     },
     serverAuthorization: envelope as OrganizationPolicy['serverAuthorization'],
   };
@@ -2016,6 +2037,17 @@ function bootstrapEvidenceErrorCode(error: unknown): string {
   const message = String((error as { message?: unknown } | null)?.message || error || '');
   const candidate = message.match(/(?:^|\n)([a-z][a-z0-9_]{2,80})(?=:)/)?.[1];
   return candidate || 'evidence_capture_failed';
+}
+
+// HQ's capsule validator codes. A definitive one means the server will never accept this exact capsule.
+const CAPSULE_CONTRACT_REJECTION_CODES: ReadonlySet<string> = new Set([
+  'invalid_trajectory_capsule', 'automatic_capsule_content_forbidden',
+]);
+
+function definitiveCapsuleContractRejection(error: unknown): string | null {
+  if (!isDefinitiveAgentFabricRejection(error)) return null;
+  const code = (error as { serverCode?: unknown }).serverCode;
+  return typeof code === 'string' && CAPSULE_CONTRACT_REJECTION_CODES.has(code) ? code : null;
 }
 
 function isDefinitiveSecretDisclosureRejection(error: unknown): boolean {
@@ -7370,6 +7402,19 @@ type EvidenceRequest = {
   signature: string;
 };
 
+/**
+ * The redacted lines an evidence response sends for the requested records.
+ * `prompts_and_responses` reduces each record as a capsule does, so a response
+ * never carries tool or MCP content the capsule left out.
+ */
+export function evidenceExpansionContent(sourceRecords: unknown[], policy: OrganizationPolicy, stats: RedactionStats): string {
+  const captureContent = policyCaptureContent(policy);
+  if (captureContent === 'prompts_and_responses') stats.classes.add('automatic_content_omission');
+  return sourceRecords.map((record) => redactValue(captureContentRecord(record, captureContent), stats, '', {
+    pseudonymizeIdentity: policy.evidence.pseudonymizeIdentity,
+  })).map((record) => JSON.stringify(record)).join('\n');
+}
+
 async function processEvidenceRequest(
   fabric: AgentFabricClient,
   policy: Awaited<ReturnType<typeof loadOrganizationPolicy>>,
@@ -7480,9 +7525,7 @@ async function processEvidenceRequest(
           excluded.push({ contentId: selector.contentId, reasonCode: 'configured_excluded_path' });
           continue;
         }
-        const redactedValue = sourceRecords.map((record) => redactValue(record, stats, '', {
-          pseudonymizeIdentity: policy.evidence.pseudonymizeIdentity,
-        })).map((record) => JSON.stringify(record)).join('\n');
+        const redactedValue = evidenceExpansionContent(sourceRecords, policy, stats);
         const redacted = Buffer.from(redactedValue, 'utf8');
         if (redacted.byteLength === 0) {
           excluded.push({ contentId: selector.contentId, reasonCode: 'redacted_empty' });
@@ -9434,6 +9477,19 @@ async function relayStart(flags: Map<string, string | boolean>,
       .then(value => ({ relayPidMtimeMs: value.mtimeMs, relayPidCtimeMs: value.ctimeMs }))
       .catch(() => null);
     const diagnosticWriters = new Map<string, ReturnType<typeof serializeRelayWork>>();
+    // A loop failure, or an evidence failure the loop isolated, goes to that workspace's failure history.
+    const recordRelayFailure = async (event: RepositoryRelayObservation) => {
+      if (event.code !== 'repository_relay_failed' || !event.workspaceId || !UUID_PATTERN.test(event.workspaceId)) return;
+      const pidState = await relayPidState;
+      if (!pidState) return;
+      let writer = diagnosticWriters.get(event.workspaceId);
+      if (!writer) {
+        writer = serializeRelayWork();
+        diagnosticWriters.set(event.workspaceId, writer);
+      }
+      await writer(() => recordRepositoryRelayFailure(event, { organizationId: config.organizationId,
+        deviceId: config.deviceId, pid: process.pid, ...pidState }));
+    };
     await runRegisteredRepositoryRelays({ signal: controller.signal, list: async () => {
       const currentConfig = await readDeviceConfig();
       if (currentConfig?.organizationId !== config.organizationId || currentConfig.deviceId !== config.deviceId) {
@@ -9442,20 +9498,10 @@ async function relayStart(flags: Map<string, string | boolean>,
       const records = JSON.parse(await readFile(workspaceRegistryPath(), 'utf8')) as WorkspaceRecord[];
       if (!Array.isArray(records)) throw new Error('Invalid workspace registry.');
       return selectRepositoryRelayRegistrations(records, config, loadOrganizationPolicy);
-    }, run: (row, signal) => relayWorkspaceLoop(new Map([...flags, ['policy', row.policyPath]]), signal, serialized),
+    }, run: (row, signal) => relayWorkspaceLoop(new Map([...flags, ['policy', row.policyPath]]), signal, serialized, recordRelayFailure),
     observe: async event => {
       process.stderr.write(`${JSON.stringify({ event: 'repository_relay', ...event })}\n`);
-      if (event.code === 'repository_relay_failed' && event.workspaceId && UUID_PATTERN.test(event.workspaceId)) {
-        const pidState = await relayPidState;
-        if (!pidState) return;
-        let writer = diagnosticWriters.get(event.workspaceId);
-        if (!writer) {
-          writer = serializeRelayWork();
-          diagnosticWriters.set(event.workspaceId, writer);
-        }
-        await writer(() => recordRepositoryRelayFailure(event, { organizationId: config.organizationId,
-          deviceId: config.deviceId, pid: process.pid, ...pidState }));
-      }
+      await recordRelayFailure(event);
     } });
     return { ok: true, stopped: true };
   } finally {
@@ -9480,7 +9526,8 @@ async function relayStartWithFailureReceipt(flags: Map<string, string | boolean>
 }
 
 async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: AbortSignal,
-  serialized: ReturnType<typeof serializeRelayWork>): Promise<Output> {
+  serialized: ReturnType<typeof serializeRelayWork>,
+  recordStageFailure?: (event: RepositoryRelayObservation) => Promise<void>): Promise<Output> {
   signal.throwIfAborted();
   const policyPath = resolve(required(flags, 'policy'));
   const declaredPolicy = await loadOrganizationPolicy(policyPath);
@@ -9527,6 +9574,7 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
   let nextPolicyRefreshAt = 0;
   let lastPollReceiptAt = 0;
   let evidencePolicyFresh = false;
+  let nextEvidenceSyncAt = 0;
   const repositorySourceWatcher = new RepositorySourceWatcher();
   const blockedRepositorySourceRetry = new BlockedRepositorySourceRetry();
   let repositorySourceBaselineAvailable = true;
@@ -9767,8 +9815,10 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
         } catch { repositorySourceFailures += 1; }
       }
       let evidenceRequestId: string | undefined;
-      if (canonicalWorkspace.accessMode !== 'knowledge_only' && evidencePolicyFresh && !stopping) {
-        const evidenceCycle = await withRepositoryRelayStage('evidence_sync', async () => {
+      if (canonicalWorkspace.accessMode !== 'knowledge_only' && evidencePolicyFresh && !stopping
+        && Date.now() >= nextEvidenceSyncAt) {
+        // A failed evidence pass is logged and retried after a back-off; the task poll below still runs.
+        const isolated = await isolateRelayEvidenceStage(() => withRepositoryRelayStage('evidence_sync', async () => {
           const synced = await withRepositoryRelayStage('pending_capsule_sync', () =>
             deferUnavailableRelayRetention(() => syncPendingRetentionCapsules(
               vault, fabric, policy, canonicalWorkspace.workspaceId)));
@@ -9780,8 +9830,15 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
             synced: synced.value,
             evidenceRequestId: typeof evidence.value.requestId === 'string' ? evidence.value.requestId : undefined,
           } };
-        });
-        if (evidenceCycle.state === 'deferred') {
+        }), { signal, report: failure => {
+          process.stderr.write(`${JSON.stringify({ event: 'relay_evidence_sync_failed',
+            workspaceId: canonicalWorkspace.workspaceId, ...failure })}\n`);
+        }, workspaceId: canonicalWorkspace.workspaceId, record: recordStageFailure });
+        const evidenceCycle = isolated.state === 'completed' ? isolated.value : null;
+        if (!evidenceCycle) {
+          // Tasks keep polling every pass; evidence is tried again after a minute.
+          nextEvidenceSyncAt = Date.now() + 60_000;
+        } else if (evidenceCycle.state === 'deferred') {
           evidencePolicyFresh = false;
         } else {
           trajectorySyncsCompleted += evidenceCycle.value.synced;
