@@ -612,3 +612,87 @@ test('the default status summary names a workspace only for a failure in the las
   assert.equal(api.recentRepositoryRelayFailure(history, latestAt + 24 * 3_600_000 + 1), null);
   assert.equal(api.recentRepositoryRelayFailure(null, latestAt), null);
 });
+
+type EvidenceIsolationApi = {
+  isolateRelayEvidenceStage: <T>(operation: () => Promise<T>, input: { signal: AbortSignal;
+    report: (failure: Record<string, unknown>) => void }) => Promise<{ state: 'completed'; value: T } | { state: 'failed' }>;
+};
+
+test('a failed evidence stage is reported by its safe class and does not end the workspace loop', async () => {
+  const api = supervisor as unknown as Partial<EvidenceIsolationApi>;
+  assert.equal(typeof api.isolateRelayEvidenceStage, 'function', 'isolateRelayEvidenceStage is exported');
+  const isolate = api.isolateRelayEvidenceStage!;
+  const controller = new AbortController();
+  const reports: Array<Record<string, unknown>> = [];
+  const report = (failure: Record<string, unknown>) => { reports.push(failure); };
+
+  assert.deepEqual(await isolate(async () => 7, { signal: controller.signal, report }), { state: 'completed', value: 7 });
+  assert.deepEqual(reports, []);
+
+  const rejected = Object.assign(new Error('invalid_trajectory_capsule: private-payload'),
+    { status: 400, serverCode: 'invalid_trajectory_capsule' });
+  assert.deepEqual(await isolate(() => withRepositoryRelayStage('evidence_sync', () => withRepositoryRelayStage(
+    'pending_capsule_sync', async () => { throw rejected; })), { signal: controller.signal, report }), { state: 'failed' });
+  assert.deepEqual(reports, [{ stage: 'pending_capsule_sync', category: 'unexpected', httpStatus: 400,
+    errorCode: 'invalid_trajectory_capsule' }]);
+  assert.ok(!JSON.stringify(reports).includes('private-payload'));
+
+  // A reporter that throws cannot turn an isolated failure back into a loop failure.
+  assert.deepEqual(await isolate(async () => { throw new Error('offline'); }, { signal: controller.signal,
+    report: () => { throw new Error('stderr closed'); } }), { state: 'failed' });
+
+  // A stopping loop still ends.
+  controller.abort();
+  await assert.rejects(isolate(async () => { throw new Error('aborted work'); }, { signal: controller.signal, report }),
+    /aborted work/);
+});
+
+test('the relay loop isolates evidence sync so a capsule failure never skips the task poll', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const source = await readFile(new URL('../src/index.ts', import.meta.url), 'utf8');
+  const loop = source.slice(source.indexOf('async function relayWorkspaceLoop('), source.indexOf('export async function run('));
+  const evidence = loop.indexOf("withRepositoryRelayStage('evidence_sync'");
+  const isolated = loop.lastIndexOf('isolateRelayEvidenceStage(', evidence);
+  const poll = loop.indexOf("const result = await withRepositoryRelayStage('task_poll'");
+  assert.ok(evidence > 0 && poll > evidence, 'the evidence stage runs before the task poll');
+  assert.ok(isolated > 0 && evidence - isolated < 200, 'the evidence stage is wrapped by isolateRelayEvidenceStage');
+  assert.equal(loop.split("withRepositoryRelayStage('evidence_sync'").length, 2, 'there is one evidence stage');
+});
+
+test('an isolated evidence failure is recorded in the workspace failure history that status reads', async () => {
+  const controller = new AbortController();
+  const recorded: Array<Record<string, unknown>> = [];
+  const isolate = supervisor.isolateRelayEvidenceStage as unknown as (operation: () => Promise<unknown>, input: {
+    signal: AbortSignal; report: (failure: Record<string, unknown>) => void; workspaceId?: string;
+    record?: (event: Record<string, unknown>) => unknown }) => Promise<{ state: string }>;
+  const conflict = Object.assign(new Error('trajectory_revision_conflict: private-payload'),
+    { status: 409, serverCode: 'trajectory_revision_conflict' });
+  const before = Date.now();
+  assert.deepEqual(await isolate(() => withRepositoryRelayStage('evidence_sync', () => withRepositoryRelayStage(
+    'pending_capsule_sync', async () => { throw conflict; })), { signal: controller.signal, report: () => {},
+  workspaceId: 'a', record: event => { recorded.push(event); } }), { state: 'failed' });
+  // Before isolation the thrown loop reached `fabric status` as a recent relay failure; it still must.
+  assert.equal(recorded.length, 1, 'the isolated failure is recorded, not only written to stderr');
+  const { at, ...event } = recorded[0]!;
+  assert.deepEqual(event, { workspaceId: 'a', code: 'repository_relay_failed', stage: 'pending_capsule_sync',
+    category: 'unexpected', httpStatus: 409, errorCode: 'trajectory_revision_conflict' });
+  assert.ok(Date.parse(String(at)) >= before - 1);
+  assert.ok(!JSON.stringify(recorded).includes('private-payload'));
+  const api = failureHistoryApi();
+  const history = api.currentRepositoryRelayFailureHistory({ record: api.appendRepositoryRelayFailureHistory(null,
+    recorded[0]!, historyBinding), ...historyBinding, now: Date.parse(String(at)) });
+  assert.equal((api.recentRepositoryRelayFailure(history, Date.parse(String(at)))?.latest as { stage?: string })?.stage,
+    'pending_capsule_sync');
+
+  // A recorder that fails cannot turn an isolated failure back into a loop failure.
+  assert.deepEqual(await isolate(async () => { throw new Error('offline'); }, { signal: controller.signal,
+    report: () => {}, workspaceId: 'a', record: async () => { throw new Error('disk full'); } }), { state: 'failed' });
+
+  // The relay supervisor passes its failure recorder to each workspace loop, and the loop hands it to the isolation.
+  const { readFile } = await import('node:fs/promises');
+  const source = await readFile(new URL('../src/index.ts', import.meta.url), 'utf8');
+  const start = source.slice(source.indexOf('async function relayStart('), source.indexOf('async function relayStartWithFailureReceipt('));
+  assert.match(start, /run: \(row, signal\) => relayWorkspaceLoop\([^;]*serialized, recordRelayFailure\)/);
+  const loop = source.slice(source.indexOf('async function relayWorkspaceLoop('), source.indexOf('export async function run('));
+  assert.match(loop, /workspaceId: canonicalWorkspace\.workspaceId, record: recordStageFailure/);
+});

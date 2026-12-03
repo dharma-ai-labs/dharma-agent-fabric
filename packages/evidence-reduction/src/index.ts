@@ -4,7 +4,9 @@ import { canonicalize, sha256, type EvidenceState } from '@dharma-ai-labs/agent-
 import { assertPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import type { ProviderSession, SourceRecord } from '@dharma-ai-labs/agent-fabric-provider-adapters';
 
-const SECRET_PATTERNS: Array<{ name: string; pattern: RegExp }> = [
+// `name` labels the redaction marker. `receiptClass` is the class the capsule's redaction receipt reports; HQ's
+// trajectory validator accepts only its own list of classes, so a newer pattern reports an accepted class.
+const SECRET_PATTERNS: Array<{ name: string; receiptClass?: string; pattern: RegExp }> = [
   { name: 'private_key', pattern: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g },
   { name: 'github_token', pattern: /\b(?:gh[opusr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g },
   { name: 'openai_key', pattern: /\bsk-[A-Za-z0-9_-]{20,}\b/g },
@@ -15,10 +17,14 @@ const SECRET_PATTERNS: Array<{ name: string; pattern: RegExp }> = [
   // client must redact labeled secrets before signing instead of relying on a
   // server rejection after the local capsule has been committed.
   { name: 'authorization', pattern: /\b(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|aws[_-]?secret[_-]?access[_-]?key)\s*[:=]\s*[^\s,;]{8,}/gi },
-  { name: 'google_api_key', pattern: /\bAIza[0-9A-Za-z_-]{30,}\b/g },
-  { name: 'slack_token', pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
-  { name: 'generic_secret', pattern: /\b(?:client[_-]?secret|refresh[_-]?token|aws[_-]?secret[_-]?access[_-]?key|auth[_-]?token|x[_-]?api[_-]?key)\s*[:=]\s*["']?[A-Za-z0-9_./+=-]{8,}["']?/gi },
+  { name: 'google_api_key', receiptClass: 'authorization', pattern: /\bAIza[0-9A-Za-z_-]{30,}\b/g },
+  { name: 'slack_token', receiptClass: 'authorization', pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
+  { name: 'generic_secret', receiptClass: 'authorization', pattern: /\b(?:client[_-]?secret|refresh[_-]?token|aws[_-]?secret[_-]?access[_-]?key|auth[_-]?token|x[_-]?api[_-]?key)\s*[:=]\s*["']?[A-Za-z0-9_./+=-]{8,}["']?/gi },
 ];
+
+/** Every redaction class a secret pattern hit can report in a capsule's redaction receipt. */
+export const SECRET_REDACTION_RECEIPT_CLASSES: readonly string[] = Object.freeze(
+  [...new Set(SECRET_PATTERNS.map(rule => rule.receiptClass ?? rule.name))]);
 
 export interface RedactionStats {
   classes: Set<string>;
@@ -215,7 +221,7 @@ function redactString(value: string, stats: RedactionStats, _options: RedactionO
   });
   for (const rule of SECRET_PATTERNS) {
     output = output.replace(rule.pattern, () => {
-      stats.classes.add(rule.name);
+      stats.classes.add(rule.receiptClass ?? rule.name);
       stats.redactedValues += 1;
       return `[REDACTED:${rule.name}]`;
     });
