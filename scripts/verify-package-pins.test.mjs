@@ -233,3 +233,13 @@ test('CLI pins evidence-reduction and local-vault published with HQ-accepted red
   assert.equal(lifecycle.dependencies[evidence.name], evidence.version);
   for (const runtime of [evidence, vault]) assert.equal(cli.dependencies[runtime.name], runtime.version);
 });
+
+test('CLI pins a task runner published with the registered-command refusal', async () => {
+  const manifest = async workspace => JSON.parse(await readFile(resolve(sourceRoot, 'packages', workspace, 'package.json'), 'utf8'));
+  const runner = await manifest('task-runner'), cli = await manifest('cli');
+  // task-runner 0.1.48 is on npm and runs registered and acceptance commands as the relay's operating-system
+  // user without a sandbox. 0.1.49 refuses every task that names one with registered_commands_refused; an
+  // installed CLI gets the runner check only when it pins the later task-runner.
+  assert.ok(runner.version.localeCompare('0.1.49', undefined, {numeric: true}) >= 0, `task-runner ${runner.version} runs registered commands`);
+  assert.equal(cli.dependencies[runner.name], runner.version);
+});
