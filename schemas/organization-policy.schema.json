@@ -70,6 +70,13 @@
         },
         "pseudonymizeIdentity": {
           "type": "boolean"
+        },
+        "captureContent": {
+          "type": "string",
+          "enum": [
+            "full",
+            "prompts_and_responses"
+          ]
         }
       }
     },

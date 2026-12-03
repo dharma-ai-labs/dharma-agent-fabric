@@ -122,6 +122,20 @@ segment to the local vault and the upload queue, records it in the local segment
 ledger and sends it; a second run skips the segments in the ledger, and one run
 never sends more than `--maximum-upload-bytes` or the policy's daily limit.
 
+The policy's `evidence.captureContent` decides what a content capsule keeps of
+each record. `full` (the default) keeps the redacted native record.
+`prompts_and_responses` keeps only the typed prompts and the assistant's text:
+tool inputs and results, MCP results included, and reasoning are left out. Each
+tool-call event carries `omittedToolCalls`, the left-out calls counted by tool
+name, and the redaction receipt lists `automatic_content_omission`. The text
+Codex adds as user text (the repository's AGENTS.md and the environment) is left
+out too. Evidence responses reduce the requested records in the same way. The
+assistant's text is kept as written, so a reply that repeats a tool result
+still carries that text. HQ may sign
+the setting in the workspace policy; a workspace may set
+`prompts_and_responses` in its own policy file, but cannot loosen HQ's signed
+`prompts_and_responses`.
+
 `dharma relay start --capture-sessions` runs the same segmented capture with
 `--sync` on a timer for every registered workspace. Every tick refreshes the
 policy and asks HQ the same way; when HQ does not answer `available`, the tick
