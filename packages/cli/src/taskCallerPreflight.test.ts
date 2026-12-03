@@ -216,34 +216,47 @@ test('executor rejection after started releases both timers and the activation l
   assert.deepEqual(f.events.map(event => event.event), ['started']);
 });
 
-async function assertCoordinationTimeout(f: ReturnType<typeof fixture>, isolateErrorRealm = false) {
-  const failure = new Error('Timed out waiting for the workspace skill activation lock.');
+const SKILL_LOCK_TIMEOUT = 'Timed out waiting for the workspace skill activation lock.';
+
+// A busy skill activation lock is transient: another worker on this device is preparing or activating skills.
+// The task must not end. The relay posts no event, stops its lease heartbeat and lets the lease run out,
+// so HQ leases the task again on a later poll.
+async function assertCoordinationTimeoutRequeues(f: ReturnType<typeof fixture>, isolateErrorRealm = false) {
   f.dependencies.withWorkspaceSkillActivationLock = async () => {
-    f.calls.push('activation-lock-timeout'); throw failure;
+    f.calls.push('activation-lock-timeout'); throw new Error(SKILL_LOCK_TIMEOUT);
   };
-  await assert.rejects((await taskCaller(f.dependencies, { isolateErrorRealm }))(f.fabric, 30),
-    error => error === failure);
+  const result = await (await taskCaller(f.dependencies, { isolateErrorRealm }))(f.fabric, 30);
+  assert.deepEqual({ ...result }, { ok: false, taskId: null, deferredTaskId: f.task.taskId,
+    code: 'skill_activation_lock_timeout' });
   assert.equal(f.intervalIds.size, 0);
-  assert.equal(f.events.length, 1, 'coordination timeout must post one bounded failure');
-  assert.deepEqual(JSON.parse(JSON.stringify(f.events)), [{ taskId: f.task.taskId, event: 'failed',
-    payload: { phase: 'coordination', code: 'skill_activation_lock_timeout' } }]);
+  assert.deepEqual(f.events, [], 'a busy skill activation lock must not post a terminal task event');
   assert.deepEqual(f.calls, ['poll', 'registry', 'policy-refresh', 'config-read',
-    'interval-create:1', 'activation-lock-timeout', 'event:failed', 'interval-clear:1']);
+    'interval-create:1', 'activation-lock-timeout', 'interval-clear:1']);
 }
 
-test('coordination timeout posts its actual failure classification and clears only the waiting timer', async () => {
-  await assertCoordinationTimeout(fixture());
+test('coordination timeout leaves the task leased for a later poll and clears only the waiting timer', async () => {
+  await assertCoordinationTimeoutRequeues(fixture());
 });
 
-test('an isolated VM Error realm is detected by the timeout-event assertion, not a missing dependency', async () => {
+test('an isolated VM Error realm is not taken for a lock timeout: the error propagates and no event is posted', async () => {
   const f = fixture();
-  await assert.rejects(() => assertCoordinationTimeout(f, true), {
-    code: 'ERR_ASSERTION', message: /coordination timeout must post one bounded failure/,
-  });
+  await assert.rejects(() => assertCoordinationTimeoutRequeues(f, true), { message: SKILL_LOCK_TIMEOUT });
   assert.equal(f.intervalIds.size, 0);
   assert.equal(f.calls.filter(call => call === 'activation-lock-timeout').length, 1);
   assert.equal(f.calls.includes('execute-task'), false);
   assert.deepEqual(f.events, []);
+});
+
+test('any other activation-lock failure still propagates without a task event', async () => {
+  const f = fixture(), failure = new Error('fixture lock store unavailable');
+  f.dependencies.withWorkspaceSkillActivationLock = async () => {
+    f.calls.push('activation-lock-failure'); throw failure;
+  };
+  await assert.rejects((await taskCaller(f.dependencies))(f.fabric, 30), error => error === failure);
+  assert.equal(f.intervalIds.size, 0);
+  assert.deepEqual(f.events, []);
+  assert.deepEqual(f.calls, ['poll', 'registry', 'policy-refresh', 'config-read',
+    'interval-create:1', 'activation-lock-failure', 'interval-clear:1']);
 });
 
 test('in-memory removal of the device guard is detected by the rejection assertion', async () => {
