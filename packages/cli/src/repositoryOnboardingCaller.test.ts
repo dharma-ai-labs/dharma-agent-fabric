@@ -13,6 +13,7 @@ import { assertBootstrapHostSource, currentBootstrapHostScope, runCodexBootstrap
 import {parseNamedCodexSkillObservation} from './namedCodexSkillDiscovery.js';
 import { parseSelectedProviderIds, repositoryAfterReadiness, setupProviderSharedReady } from './index.js';
 import { onboardingResumeCommand } from './onboardingWorkspace.js';
+import { REGISTERED_COMMANDS_REFUSED, taskNamesRegisteredCommands } from '@dharma-ai-labs/agent-fabric-task-runner';
 
 type Onboarding = Record<string, unknown>;
 type Caller = (...args: unknown[]) => Promise<Record<string, unknown>>;
@@ -386,6 +387,53 @@ test('knowledge-only task preflight rejects writable authority before policy or 
   assert.deepEqual(JSON.parse(JSON.stringify(events)), [['task_fixture', 'failed', {
     phase: 'preflight', code: 'knowledge_only_task_denied',
   }]]);
+});
+
+// The task runner refuses tasks that name registered commands until command isolation exists.
+// The relay must refuse them right after the poll, with one terminal `failed` event, before
+// policy sync, locks, `started` or skill hashing. Uses the real task-runner predicate.
+function registeredCommandTask(names: 'acceptance' | 'authority' | 'none') {
+  return { taskId: 'task_fixture', workspaceId: 'workspace_fixture', taskType: 'external_request',
+    target: { deviceId: 'fixture_device', provider: 'codex' },
+    authority: { readPaths: ['.'], writePaths: [], network: 'deny',
+      commands: names === 'authority' ? [{ commandId: 'npm.test' }] : [] },
+    acceptance: { commands: names === 'acceptance' ? [{ commandId: 'npm.test' }] : [], requiredArtifacts: [] } };
+}
+
+for (const names of ['acceptance', 'authority'] as const) {
+  test(`relay preflight refuses a task with ${names} commands before policy or provider access`, async () => {
+    const events: unknown[] = [];
+    const task = registeredCommandTask(names);
+    const fabric = {
+      pollTask: async () => ({ task: { envelope: task } }),
+      postTaskEvent: async (...args: unknown[]) => { events.push(args); },
+    };
+    const run = await caller('executeOneTask', {
+      registry: async () => [{ workspaceId: 'workspace_fixture', path: '/fixture-workspace' }],
+      REGISTERED_COMMANDS_REFUSED, taskNamesRegisteredCommands, resolve,
+      refreshVerifiedWorkspacePolicyForTransmission: async () => { throw new Error('must not read policy'); },
+    });
+    const result = await run(fabric, 30);
+    assert.deepEqual({ ...result }, { ok: false, taskId: 'task_fixture', code: 'registered_commands_refused' });
+    assert.deepEqual(JSON.parse(JSON.stringify(events)), [['task_fixture', 'failed', {
+      phase: 'preflight', code: 'registered_commands_refused',
+    }]]);
+  });
+}
+
+test('relay preflight lets a task without registered commands continue to policy sync', async () => {
+  const events: unknown[] = [];
+  const fabric = {
+    pollTask: async () => ({ task: { envelope: registeredCommandTask('none') } }),
+    postTaskEvent: async (...args: unknown[]) => { events.push(args); },
+  };
+  const run = await caller('executeOneTask', {
+    registry: async () => [{ workspaceId: 'workspace_fixture', path: '/fixture-workspace' }],
+    REGISTERED_COMMANDS_REFUSED, taskNamesRegisteredCommands, resolve,
+    refreshVerifiedWorkspacePolicyForTransmission: async () => { throw new Error('policy sync reached'); },
+  });
+  await assert.rejects(() => run(fabric, 30), /policy sync reached/);
+  assert.deepEqual(events, []);
 });
 
 test('repository checkout failure returns a typed receipt without redeeming the grant', async () => {
