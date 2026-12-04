@@ -37,11 +37,11 @@
         "privacyPolicyURL": "https://www.dharma-ai.io/privacy",
         "termsOfServiceURL": "https://www.dharma-ai.io/terms",
         "defaultPrompt": [
-          "Connect this repository to Dharma Agent Fabric.",
+          "List my logical agents and their endpoint bindings.",
           "Show the local agent and Skill status for this workspace.",
           "Evaluate recent coding-agent trajectories and propose a bounded remediation.",
           "Dispatch a task to an authorized organization agent.",
-          "Review and roll out the latest signed Skill bundle."
+          "List my Dharma control-agent conversations."
         ],
         "brandColor": "#2057E8",
         "composerIcon": "./assets/composer-icon.png",
