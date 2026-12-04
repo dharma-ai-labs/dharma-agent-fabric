@@ -150,6 +150,24 @@ test('the committed template carries the fixes observed in the ChatGPT runs', ()
   }
 });
 
+test('expected outputs name only fields the answer showed on both surfaces before "The tool result also carries"', () => {
+  // ChatGPT's answer left out these fields on one surface in every run, so an
+  // expected output that names them as shown fails review on that surface.
+  const toolOnly = { 'TC-1': ['scopes'], 'TC-2': ['agent_key'], 'TC-4': ['capsule_hash', 'validation_results'] };
+  const guideCase = id => guide.slice(guide.indexOf(`### ${id} `), guide.indexOf('\n### ', guide.indexOf(`### ${id} `) + 1)).replace(/\s+/g, ' ');
+  for (const [id, fields] of Object.entries(toolOnly)) {
+    const expected = testCaseById(id).expected_output;
+    const marker = expected.indexOf('The tool result also carries');
+    assert.ok(marker > 0, `${id} expected output separates what the answer shows from what the tool result carries`);
+    const shown = expected.slice(0, marker);
+    for (const field of fields) {
+      assert.ok(!shown.includes(field), `${id} must not claim the answer shows ${field}`);
+      assert.ok(expected.slice(marker).includes(field), `${id} still records ${field} in the tool result`);
+    }
+    assert.match(guideCase(id), /The tool result also carries|The tool\s+result also carries/, `REVIEWER_GUIDE.md ${id} says the same`);
+  }
+});
+
 test('the agent listing case tolerates the seeded organization control agent', () => {
   const listing = testCaseById('TC-2');
   assert.ok(listing, 'TC-2 must exist');
@@ -364,17 +382,19 @@ test('the submitted cases hold whatever order they run in, including after a dec
 });
 
 test('the reviewer guide says how an expected output is read against ChatGPT\'s reply', () => {
-  // The expected outputs name fields of the tool's return. In our ChatGPT runs
-  // the reply left some of them out, so the guide records the pass rule.
+  // The reviewer compares ChatGPT's answer with the expected output, and this
+  // guide is not in the upload ZIP. So the expected outputs themselves say what
+  // the answer shows (fields seen on web and mobile) and what only the tool
+  // result carries; the guide records the observations behind that split.
   const beforeStart = guide.slice(guide.indexOf('## Before you start'), guide.indexOf('## Run order'));
-  const bullet = (beforeStart.split(/\n(?=- )/).find(item => item.startsWith('- Each expected output names')) ?? '').replace(/\s+/g, ' ');
+  const bullet = (beforeStart.split(/\n(?=- )/).find(item => item.startsWith('- Each expected output first says')) ?? '').replace(/\s+/g, ' ');
   assert.ok(bullet, 'REVIEWER_GUIDE.md "Before you start" has a bullet on reading expected outputs');
-  assert.match(bullet, /names fields of the tool's return/, 'an expected output names the tool return');
-  assert.match(bullet, /ChatGPT's reply can leave out some named fields/, 'the reply may leave out named fields');
-  assert.match(bullet, /OAuth scopes in TC-1/, 'records the TC-1 observation');
+  assert.match(bullet, /appeared in ChatGPT's answer on both web and mobile/, 'shown fields were seen on both surfaces');
+  assert.match(bullet, /after "The tool result also carries"/, 'tool-only fields are marked');
+  assert.match(bullet, /OAuth scopes in TC-1 on web/, 'records the TC-1 observation');
   assert.match(bullet, /agent keys in TC-2 on mobile/, 'records the TC-2 mobile observation');
-  assert.match(bullet, /`validation_results` and `capsule_hash` in TC-4/, 'records the TC-4 observation');
-  assert.match(bullet, /passes when ChatGPT calls the named tool once and nothing it shows contradicts a named field/, 'states the pass rule');
+  assert.match(bullet, /`validation_results` and sometimes `capsule_hash` in TC-4 on web/, 'records the TC-4 observation');
+  assert.match(bullet, /passes when ChatGPT calls the named tool once, the answer shows what the expected output says it shows/, 'states the pass rule');
 });
 
 test('the pre-round check sees every conversation, including one the reviewer created', () => {

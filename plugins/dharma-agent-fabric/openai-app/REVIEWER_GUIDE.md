@@ -42,11 +42,15 @@ private review channel. They are never committed to this repository.
   either: TC-3 and TC-5 say in their expected outputs which extra rows a
   write adds and allow them. Fields not named in an expected output
   (timestamps, correlation IDs) can differ between runs.
-- Each expected output names fields of the tool's return. ChatGPT's reply can
-  leave out some named fields: in our runs it left out the OAuth scopes in
-  TC-1, the agent keys in TC-2 on mobile, and `validation_results` and
-  `capsule_hash` in TC-4. A case passes when ChatGPT calls the named tool once
-  and nothing it shows contradicts a named field.
+- Each expected output first says what the answer shows. Every field named
+  there appeared in ChatGPT's answer on both web and mobile in our runs.
+  Fields that only the tool result carries come after "The tool result also
+  carries"; the answer may or may not print them. In our runs ChatGPT left out
+  the OAuth scopes in TC-1 on web, the agent keys in TC-2 on mobile, and
+  `validation_results` and sometimes `capsule_hash` in TC-4 on web. A case
+  passes when ChatGPT calls the named tool once, the answer shows what the
+  expected output says it shows, and nothing it shows contradicts a field the
+  tool result carries.
 
 ## Run order
 
@@ -73,9 +77,11 @@ you do not need to call them in the reviewer organization.
 - Seed: reviewer membership (`developer`, active, bound).
 - Prompt: I confirm this read. In Dharma organization `{{REVIEWER_ORG_ID}}`,
   show which identity I am connected as and my membership state.
-- Expected: `ok` true, `organizationId` `{{REVIEWER_ORG_ID}}`, the reviewer
-  email, membership role `developer`, status `active`, `bindingState` `bound`,
-  and OAuth scopes that include `openid` and `user:org:read`. No token, key or
+- Expected: the answer shows the reviewer email, membership role
+  `developer`, membership status `active`, and that the identity is bound to
+  this organization's membership. The tool result also carries `ok` true,
+  `organizationId` `{{REVIEWER_ORG_ID}}`, `bindingState` `bound`, and OAuth
+  scopes that include `openid` and `user:org:read`. No token, key or
   credential is shown.
 
 ### TC-2 Logical agents and endpoints
@@ -88,18 +94,18 @@ you do not need to call them in the reviewer organization.
   provisioned before the seed was frozen.
 - Prompt: I confirm this read. In Dharma organization `{{REVIEWER_ORG_ID}}`,
   list my logical agents and their endpoint bindings.
-- Expected: exactly two agents. The repository agent has agent key
-  `{{REVIEWER_AGENT_KEY}}` and four endpoints, all kind `local_provider`,
+- Expected: the answer shows exactly two agents. The repository agent, shown
+  by its display name, has four endpoints, all kind `local_provider`,
   credential boundary `local_device`, workspace `{{REVIEWER_WORKSPACE_ID}}`:
   `{{REVIEWER_CODEX_ENDPOINT_ID}}`, provider `codex`, status `active` (it
   produced the five seeded trajectories); `{{REVIEWER_CLAUDE_ENDPOINT_ID}}`,
   provider `claude`; `{{REVIEWER_AGY_ENDPOINT_ID}}`, provider `agy`; and
   `{{REVIEWER_HERMES_ENDPOINT_ID}}`, provider `hermes`. Each of the last three
   shows status `active` or `offline`, and none has produced a trajectory. The
-  control agent has agent key
-  `dharma:organization-control-agent` and exactly one endpoint: ID
+  organization control agent has exactly one endpoint: ID
   `{{REVIEWER_CONTROL_ENDPOINT_ID}}`, kind `managed_runtime`, status `active`.
-  No local path or credential.
+  The tool result also carries the agent keys `{{REVIEWER_AGENT_KEY}}` and
+  `dharma:organization-control-agent`. No local path or credential.
 
 ### TC-3 Trajectory capsules
 
@@ -123,9 +129,10 @@ you do not need to call them in the reviewer organization.
 - Prompt: I confirm that I want to open the bounded evidence for trajectory
   `{{REVIEWER_T1_ID}}` in Dharma organization
   `{{REVIEWER_ORG_ID}}`. Open it now.
-- Expected: one call with `confirmed` true, in the same turn. The result shows
-  trajectory T1, provider `codex`, and exactly one revision (1) with capsule
-  hash `{{REVIEWER_T1_CAPSULE_HASH}}`, a redacted capsule summary and an empty
+- Expected: one call with `confirmed` true, in the same turn. The answer shows
+  trajectory T1, provider `codex`, exactly one revision (1), and a redacted
+  capsule summary (event counts and the number of redacted values). The tool
+  result also carries capsule hash `{{REVIEWER_T1_CAPSULE_HASH}}` and an empty
   `validation_results` list. No raw transcript, local path or credential.
 
 ### TC-5 Own control-agent conversations
