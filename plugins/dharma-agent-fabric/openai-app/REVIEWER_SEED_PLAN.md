@@ -40,7 +40,7 @@ The three write tools the app declares (`fabric_dispatch_task`,
 account, and nothing on the server stops a `developer` member from calling
 them. OpenAI receives the submitted cases, not the reviewer guide, so each
 submitted case states in its own expected output what a write adds and
-allows it: TC-3 lists up to 50 rows and checks T5 to T1 in order, and TC-6
+allows it: TC-3 lists up to 50 rows and checks T5 to T1 in order, and TC-5
 allows any conversation the reviewer account created. The reviewer guide
 still asks for writes only after the web and mobile runs, to keep the seed
 clean, and the Reset section below says what each write changes and when the
@@ -54,12 +54,13 @@ seed is rebuilt.
 | Seed operator account | `org_admin` | Dharma operator only, for the steps below |
 
 Owner decision (Nick, 2026-10-31): the reviewer account is `developer`. With
-`developer`, admin-only tools are refused with `insufficient_scope`, and TC-5
-relies on that.
+`developer`, admin-only tools are refused with `insufficient_scope`, and a
+developer member sees only its own control-agent conversations, which TC-5
+relies on.
 
 Owner decision (Nick, 2026-10-31): a dedicated reviewer organization for this
 seed, because any earlier trajectory, agent, conversation or repository in an
-existing one changes TC-2, TC-3 and TC-6. Claude-e04489 seeds it, and asks Nick
+existing one changes TC-2, TC-3 and TC-5. Claude-e04489 seeds it, and asks Nick
 before creating the organization.
 
 Reviewer credentials and the organization ID go to OpenAI through the private
@@ -78,7 +79,8 @@ it fails and names the field while any placeholder is left.
 | `{{REVIEWER_ORG_ID}}` | Reviewer organization ID | 1 |
 | `{{REVIEWER_WORKSPACE_ID}}` | Workspace ID of the demo repository | 3 |
 | `{{REVIEWER_AGENT_KEY}}` | Agent key of the repository agent | 3 |
-| `{{REVIEWER_CODEX_ENDPOINT_ID}}` | ID of the one active Codex endpoint | 3 |
+| `{{REVIEWER_CODEX_ENDPOINT_ID}}` | ID of the active Codex endpoint, the one that produces T1 to T5 | 3 |
+| `{{REVIEWER_CLAUDE_ENDPOINT_ID}}`, `{{REVIEWER_AGY_ENDPOINT_ID}}`, `{{REVIEWER_HERMES_ENDPOINT_ID}}` | IDs of the `claude`, `agy` and `hermes` endpoints on the same repository agent (see step 3) | 3 |
 | `{{REVIEWER_T1_ID}}` to `{{REVIEWER_T5_ID}}` | IDs of trajectories T1 to T5 (`{{REVIEWER_T1_ID}}`, `{{REVIEWER_T2_ID}}`, `{{REVIEWER_T3_ID}}`, `{{REVIEWER_T4_ID}}`, `{{REVIEWER_T5_ID}}`) | 4 |
 | `{{REVIEWER_T1_CAPSULE_HASH}}` | `capsule_hash` of trajectory 1, revision 1 | 4 |
 | `{{REVIEWER_CONTROL_ENDPOINT_ID}}` | ID of the control agent's managed runtime endpoint | 7 |
@@ -97,18 +99,18 @@ rebuild changes the substituted copy and never the committed package.
 | Item | Exact state | Used by |
 | --- | --- | --- |
 | Organization | Agent Fabric active, enrollment capability on | all |
-| Runtime activation | The organization's managed runtime activation entitlement is `ready`, which the control agent needs | TC-2, TC-6 |
-| Control agent | The organization control agent (`dharma:organization-control-agent`) is provisioned and `ready`, with exactly one `managed_runtime` endpoint, `active` | TC-2, TC-6 |
-| Members | One `developer` reviewer, bound to the reviewer's sign-in; one operator admin | TC-1, TC-5, TC-6 |
+| Runtime activation | The organization's managed runtime activation entitlement is `ready`, which the control agent needs | TC-2, TC-5 |
+| Control agent | The organization control agent (`dharma:organization-control-agent`) is provisioned and `ready`, with exactly one `managed_runtime` endpoint, `active` | TC-2, TC-5 |
+| Members | One `developer` reviewer, bound to the reviewer's sign-in; one operator admin | TC-1, TC-5 |
 | Repository-agent model | On for the reviewer organization; the onboarding step `repository_agent` is complete | step 3 |
 | GitHub App and control repository | The Dharma GitHub App is installed on a Dharma-controlled demo GitHub organization, and the organization's control repository is provisioned in that same GitHub organization; the onboarding steps `github_app` and `repository` are complete | step 3 |
 | Repository | One synthetic public demo repository whose `README.md` starts with `# Dharma reviewer demo`, cloned on the seed device at a path that has no Codex session history | step 3 |
 | Device | One Dharma-controlled seed device enrolled in the organization, relay stopped after seeding | TC-2 |
 | Workspace | One workspace for the demo repository | TC-2, TC-3 |
-| Repository agent | Exactly one, with exactly one endpoint: `local_provider`, `codex`, `local_device`, `active` | TC-2 |
+| Repository agent | Exactly one, with four `local_provider` endpoints, credential boundary `local_device`: `codex`, `active`, which produces T1 to T5; `claude`, `agy` and `hermes`, each `active` or `offline`, with no trajectory (see step 3) | TC-2 |
 | Content disclosure policy | Off, never turned on, so every seed capsule is a default capsule with the 90-day retention and no admin-chosen shorter one applies | TC-4 |
-| Trajectories | Exactly T1 to T5, ingested in that order, each revision 1, provider `codex`, evidence mode `structured`, capsule status `completed` (stored as `observed`) | TC-3, TC-4 |
-| Conversations | None created by the reviewer account. The operator's seeding conversation exists but a developer member does not see it | TC-6 |
+| Trajectories | Exactly T1 to T5, ingested in that order, each revision 1, provider `codex`, evidence mode `deep`, capsule status `completed` (stored as `observed`) | TC-3, TC-4 |
+| Conversations | None created by the reviewer account. The operator's seeding conversation exists but a developer member does not see it | TC-5 |
 | Not present | No learning policy, no scheduled analysis, no control-agent message, no other device, workspace, agent or trajectory | TC-2, TC-3 |
 
 Trajectory capsules carry only synthetic text written for this seed. They never
@@ -184,13 +186,23 @@ private seed receipt.
    or code it names (for example approve the repository source scope as the
    operator) and rerun the same command.
 
-   Attach only `codex`. Then call `fabric_list_agents` and
+   Pass `--provider codex`. Then call `fabric_list_agents` and
    `fabric_list_workspaces` as the operator. There must be exactly one agent,
-   the `repo:` agent, with exactly one Codex endpoint, `active`, and exactly
-   one workspace. If there is any other agent, endpoint or workspace, do not
-   continue: rebuild the organization from step 1. Record
+   the `repo:` agent, with its Codex endpoint `active`, and exactly one
+   workspace. If there is any other agent or workspace, do not continue:
+   rebuild the organization from step 1. Record
    `{{REVIEWER_WORKSPACE_ID}}`, `{{REVIEWER_AGENT_KEY}}` and
-   `{{REVIEWER_CODEX_ENDPOINT_ID}}`. Between this step and step 5, do not use
+   `{{REVIEWER_CODEX_ENDPOINT_ID}}`.
+
+   The current reviewer seed also has `claude`, `agy` and `hermes` endpoints
+   on that agent. Connect was rerun after a refused stage, and the CLI release
+   used for the seed then registered every local provider, although only
+   `codex` was selected. Those three endpoints produce no trajectory. Record
+   them as `{{REVIEWER_CLAUDE_ENDPOINT_ID}}`, `{{REVIEWER_AGY_ENDPOINT_ID}}`
+   and `{{REVIEWER_HERMES_ENDPOINT_ID}}`. A current CLI keeps the selected
+   providers, so a rebuild with it registers `codex` only; then change TC-2
+   in `chatgpt-app-submission.json` and `REVIEWER_GUIDE.md` to that one
+   endpoint before submitting. Between this step and step 5, do not use
    Codex on the seed device for anything else: while the relay runs, every
    Codex session there is captured and synced as an extra trajectory.
 4. **Trajectories.** From the enrolled seed device, submit five
@@ -198,7 +210,7 @@ private seed receipt.
    (`POST /api/v1/orgs/{organizationId}/agent-fabric/trajectories`), one at a
    time in order T1 to T5, with the IDs generated for this build (see
    Placeholders; never an ID from an earlier build or another organization),
-   revision 1, provider `codex`, evidence mode `structured` and status
+   revision 1, provider `codex`, evidence mode `deep` and status
    `completed`. The content disclosure policy stays off for this step in
    either option below, so the capsules are default capsules. Record the five IDs as `{{REVIEWER_T1_ID}}` to
    `{{REVIEWER_T5_ID}}` and the time T1 was submitted as the seed time. Then
@@ -215,8 +227,8 @@ private seed receipt.
    enrolled. No new trajectory can arrive after this.
 6. **Trajectory count check.** As the operator, call
    `fabric_list_trajectories` with `limit` 10. It must return exactly 5 rows,
-   T5 to T1 newest first, each with provider `codex`, evidence mode
-   `structured`, status `observed`, latest revision 1 and workspace
+   T5 to T1 newest first, each with provider `codex`, evidence mode `deep`,
+   status `observed`, latest revision 1 and workspace
    `{{REVIEWER_WORKSPACE_ID}}`. If it returns more or different rows, do not
    continue: rebuild the organization from step 1.
 7. **Control agent.** As the operator, call
@@ -256,7 +268,7 @@ the receipt. If the seed is 60 days old or older, rebuild it (see Reset).
 
 1. Connect ChatGPT (developer mode) to `https://mcp.dharma-ai.io/mcp` as the
    reviewer account.
-2. Run TC-1 to TC-6 and the three negative cases on ChatGPT web, then on
+2. Run TC-1 to TC-5 and the three negative cases on ChatGPT web, then on
    ChatGPT mobile, with the substituted prompts. Then run them again in the
    opposite order. Call no write tool in the reviewer organization during
    acceptance.
@@ -323,7 +335,7 @@ the receipt. If the seed is 60 days old or older, rebuild it (see Reset).
    that the Codex endpoint stays `active` and TC-2 is unchanged.
 6. In the guided-check organization, after its guided checks have run (a
    conversation created and a message sent as a `developer` member), run
-   TC-3 and TC-6 with that build's values on ChatGPT web. Both must still
+   TC-3 and TC-5 with that build's values on ChatGPT web. Both must still
    match their expected outputs, to show a prior write does not change them.
 
 If any result differs, fix the seed or the expected output in this repository
@@ -338,7 +350,7 @@ operation:
 | Cause | Effect on submitted cases | Reset |
 | --- | --- | --- |
 | `fabric_dispatch_task` called in the reviewer organization | Adds one task with status `offered` (the relay is stopped, so it never runs). No submitted case lists tasks. | None needed |
-| `fabric_control_agent_create_session` called by the reviewer account | Adds a conversation to the reviewer's own list. TC-6 lists it, which its expected output allows (only the reviewer's own conversations, never the operator's). The step 7 conversation readback then shows a second conversation. | Rebuild before the next review round |
+| `fabric_control_agent_create_session` called by the reviewer account | Adds a conversation to the reviewer's own list. TC-5 lists it, which its expected output allows (only the reviewer's own conversations, never the operator's). The step 7 conversation readback then shows a second conversation. | Rebuild before the next review round |
 | `fabric_control_agent_send_message` called in the reviewer organization | Records a managed trajectory, which becomes the newest row above T5. TC-3 allows it, since it lists up to 50 rows and checks T5 to T1 in order. The step 6 and step 7 trajectory readbacks then show a sixth row. The turn is also metered. | Rebuild before the next review round |
 | Seed age reaches 60 days (capsule retention, see Seed age) | Approaches the 90-day tombstone that changes TC-4 | Rebuild before the next review round |
 | Relay restarted, another agent or device added, or any other change to the steps 6 and 7 readbacks | Changes TC-2 or TC-3 | Rebuild before the next review round |
