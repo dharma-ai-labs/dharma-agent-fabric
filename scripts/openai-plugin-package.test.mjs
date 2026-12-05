@@ -144,7 +144,13 @@ test('the built ZIP has a root plugin.json and mcp.json, the assets and the skil
   assert.equal(server.url, codexMcp.mcpServers[serverName].url, 'same endpoint as the Codex .mcp.json');
   assert.match(server.url, /^https:\/\//);
   assert.equal(server.type, 'streamable-http', 'the portable format declares a transport type');
-  assert.deepEqual(server.extensions?.['com.openai']?.auth, { type: 'oauth', client: { mode: 'dcr' } }, 'the portal reads auth from mcp.json: Clerk OAuth with dynamic client registration, no client id or secret');
+  assert.deepEqual(server.extensions?.['com.openai']?.auth, {
+    type: 'oauth',
+    client: { mode: 'dcr' },
+    authorizationUrl: 'https://clerk.dharma-ai.io/oauth/authorize',
+    tokenUrl: 'https://clerk.dharma-ai.io/oauth/token',
+    registrationUrl: 'https://clerk.dharma-ai.io/oauth/register',
+  }, 'the portal reads auth from mcp.json: Clerk OAuth with dynamic client registration and declared endpoints, no client id or secret');
 });
 
 test('the build is byte-for-byte reproducible', () => {
