@@ -51,7 +51,7 @@ test('catalog matches the checked-in live tool snapshot exactly', () => {
 });
 
 test('every test case names only live catalog tools in the proposed ChatGPT profile', () => {
-  assert.ok(submission.test_cases.length >= 5);
+  assert.equal(submission.test_cases.length, 5, 'initial MCP app review requires exactly five positive cases');
   submission.test_cases.forEach((testCase, index) => {
     assert.ok(testCase.description.startsWith(`TC-${index + 1}. `), `test case ${index + 1} must be numbered TC-${index + 1}`);
     const tools = toolsOf(testCase);
@@ -111,11 +111,60 @@ test('test cases are single turn: they name the organization and give any confir
         assert.match(testCase.user_prompt, /^I confirm /, `${id} must give the explicit confirmation in the prompt`);
         assert.match(testCase.expected_output, /confirmed true/, `${id} must expect confirmed true`);
       } else {
-        assert.doesNotMatch(testCase.user_prompt, /^I confirm/, `${id} is a plain read`);
+        // ChatGPT asked for confirmation before plain reads in the ChatGPT runs,
+        // because the server instructions say sensitive reads need it, so the
+        // prompt confirms the read up front and the case stays one turn.
+        assert.match(testCase.user_prompt, /^I confirm this read\. In Dharma organization /, `${id} confirms the read in the prompt`);
       }
       assert.ok(testCase.expected_output.includes(`Calls ${name}`) || testCase.expected_output.includes(`calls ${name}`),
         `${id} expected output must name the call to ${name}`);
     }
+  }
+});
+
+test('the committed template carries the fixes observed in the ChatGPT runs', () => {
+  // The substituted copy was amended after the ChatGPT runs; the template must
+  // say the same, or a rebuild from the repository brings the mismatches back.
+  const guideCase = id => guide.slice(guide.indexOf(`### ${id} `), guide.indexOf('\n### ', guide.indexOf(`### ${id} `) + 1)).replace(/\s+/g, ' ');
+  const listing = testCaseById('TC-3');
+  assert.match(listing.expected_output, /evidence_mode "deep"/, 'seeded trajectories are stored with evidence mode deep');
+  assert.doesNotMatch(listing.expected_output, /structured/);
+  assert.match(guideCase('TC-3'), /evidence mode `deep`/);
+  assert.doesNotMatch(seedPlan, /evidence mode `structured`/, 'the seed plan expects evidence mode deep');
+  assert.match(seedPlan, /evidence mode `deep`/);
+
+  const agents = testCaseById('TC-2');
+  assert.match(agents.expected_output, /four local endpoints on the same seeded workspace/);
+  assert.doesNotMatch(agents.expected_output, /exactly one endpoint: id \{\{REVIEWER_CODEX_ENDPOINT_ID\}\}/);
+  for (const [provider, placeholder] of [['codex', 'CODEX'], ['claude', 'CLAUDE'], ['agy', 'AGY'], ['hermes', 'HERMES']]) {
+    assert.ok(agents.expected_output.includes(`id {{REVIEWER_${placeholder}_ENDPOINT_ID}}, provider "${provider}"`), `TC-2 names the ${provider} endpoint`);
+    assert.ok(guideCase('TC-2').includes(`{{REVIEWER_${placeholder}_ENDPOINT_ID}}`), `REVIEWER_GUIDE.md TC-2 names the ${provider} endpoint`);
+  }
+  assert.match(agents.expected_output, /none has produced a trajectory/);
+  assert.match(agents.expected_output, /exactly one endpoint: id \{\{REVIEWER_CONTROL_ENDPOINT_ID\}\}, endpoint_kind "managed_runtime"/);
+  assert.doesNotMatch(seedPlan, /Attach only `codex`/);
+
+  for (const testCase of submission.test_cases) {
+    const id = testCase.description.split('.')[0];
+    assert.ok(guideCase(id).includes('Prompt: I confirm '), `REVIEWER_GUIDE.md ${id} gives the same confirming prompt`);
+  }
+});
+
+test('expected outputs name only fields the answer showed on both surfaces before "The tool result also carries"', () => {
+  // ChatGPT's answer left out these fields on one surface in every run, so an
+  // expected output that names them as shown fails review on that surface.
+  const toolOnly = { 'TC-1': ['scopes'], 'TC-2': ['agent_key'], 'TC-4': ['capsule_hash', 'validation_results'] };
+  const guideCase = id => guide.slice(guide.indexOf(`### ${id} `), guide.indexOf('\n### ', guide.indexOf(`### ${id} `) + 1)).replace(/\s+/g, ' ');
+  for (const [id, fields] of Object.entries(toolOnly)) {
+    const expected = testCaseById(id).expected_output;
+    const marker = expected.indexOf('The tool result also carries');
+    assert.ok(marker > 0, `${id} expected output separates what the answer shows from what the tool result carries`);
+    const shown = expected.slice(0, marker);
+    for (const field of fields) {
+      assert.ok(!shown.includes(field), `${id} must not claim the answer shows ${field}`);
+      assert.ok(expected.slice(marker).includes(field), `${id} still records ${field} in the tool result`);
+    }
+    assert.match(guideCase(id), /The tool result also carries|The tool\s+result also carries/, `REVIEWER_GUIDE.md ${id} says the same`);
   }
 });
 
@@ -277,7 +326,7 @@ test('trajectory IDs are recorded per seed build, so a rebuild or a second organ
   assert.match(seedPlan, /own\s+(organi[sz]ation|seed\s+build)[^.]*own\s+placeholder\s+values/i, 'a guided-check copy is a separate seed build with its own values');
 });
 
-test('every declared write tool has a run-order rule and a reset, and TC-6 does not depend on the reviewer never writing', () => {
+test('every declared write tool has a run-order rule and a reset, and TC-5 does not depend on the reviewer never writing', () => {
   const writeTools = Object.keys(submission.tools).filter(name => snapshotByName.get(name).annotations.readOnlyHint === false);
   assert.ok(writeTools.length > 0);
   const reset = seedPlan.slice(seedPlan.indexOf('## Reset'));
@@ -290,8 +339,8 @@ test('every declared write tool has a run-order rule and a reset, and TC-6 does 
   assert.ok(guide.includes('## Run order') && guide.indexOf('## Run order') < guide.indexOf('## Submitted test cases'), 'REVIEWER_GUIDE.md states the run order before the cases');
   assert.match(runOrder, /after[^.]*web and[^.]*mobile/i, 'write tools run only after the web and mobile runs');
   assert.doesNotMatch(guide, /you can run them in any order/, 'order does not hold once a write tool has run');
-  const sessions = testCaseById('TC-6');
-  assert.match(sessions.expected_output, /Seed provisioning/, 'TC-6 shows the operator conversation is never listed');
+  const sessions = testCaseById('TC-5');
+  assert.match(sessions.expected_output, /Seed provisioning/, 'TC-5 shows the operator conversation is never listed');
   assert.match(sessions.expected_output, /only conversations the reviewer account created/);
 });
 
@@ -308,7 +357,7 @@ test('the seed is rebuilt before capsule retention can change TC-4', () => {
 test('the submitted cases hold whatever order they run in, including after a declared write tool', () => {
   // OpenAI receives the submitted cases, not REVIEWER_GUIDE.md, so a run-order
   // rule in the guide does not protect a case. A control-agent message records
-  // a managed trajectory and a reviewer conversation appears in TC-6, so those
+  // a managed trajectory and a reviewer conversation appears in TC-5, so those
   // two cases must tolerate both on their own.
   for (const testCase of submission.test_cases) {
     const id = testCase.description.split('.')[0];
@@ -320,16 +369,32 @@ test('the submitted cases hold whatever order they run in, including after a dec
   assert.doesNotMatch(listing.expected_output, /limit 5\b|exactly 5 trajectories/, 'a newer managed trajectory must not push T1 out of TC-3');
   assert.match(listing.expected_output, /limit 50/, 'TC-3 lists up to 50 rows, so T1 to T5 stay in the list');
   assert.match(listing.expected_output, /whether or not a write tool ran/i, 'TC-3 says in the submitted text that a prior write does not change it');
-  const sessions = testCaseById('TC-6');
-  assert.match(sessions.expected_output, /whether or not a write tool ran/i, 'TC-6 says in the submitted text that a prior write does not change it');
+  const sessions = testCaseById('TC-5');
+  assert.match(sessions.expected_output, /whether or not a write tool ran/i, 'TC-5 says in the submitted text that a prior write does not change it');
   const tc3Guide = guide.slice(guide.indexOf('### TC-3 '), guide.indexOf('### TC-4 '));
   assert.doesNotMatch(tc3Guide, /limit` 5\b|exactly 5 trajectories/, 'REVIEWER_GUIDE.md TC-3 matches the submitted case');
-  const tc6Guide = guide.slice(guide.indexOf('### TC-6 '), guide.indexOf('### Negative cases'));
-  assert.doesNotMatch(tc6Guide, /list is empty/, 'REVIEWER_GUIDE.md TC-6 matches the submitted case');
+  const tc5Guide = guide.slice(guide.indexOf('### TC-5 '), guide.indexOf('### Negative cases'));
+  assert.doesNotMatch(tc5Guide, /list is empty/, 'REVIEWER_GUIDE.md TC-5 matches the submitted case');
   const reset = seedPlan.slice(seedPlan.indexOf('## Reset'));
   assert.doesNotMatch(reset, /Rebuild before the next run of TC-3/, 'a control-agent message no longer breaks TC-3 within a round');
   const acceptance = seedPlan.slice(seedPlan.indexOf('## Acceptance before submission'), seedPlan.indexOf('## Reset'));
-  assert.match(acceptance, /guided-check organization[^.]*TC-3 and TC-6/, 'acceptance observes TC-3 and TC-6 after writes, in the guided-check organization');
+  assert.match(acceptance, /guided-check organization[^.]*TC-3 and TC-5/, 'acceptance observes TC-3 and TC-5 after writes, in the guided-check organization');
+});
+
+test('the reviewer guide says how an expected output is read against ChatGPT\'s reply', () => {
+  // The reviewer compares ChatGPT's answer with the expected output, and this
+  // guide is not in the upload ZIP. So the expected outputs themselves say what
+  // the answer shows (fields seen on web and mobile) and what only the tool
+  // result carries; the guide records the observations behind that split.
+  const beforeStart = guide.slice(guide.indexOf('## Before you start'), guide.indexOf('## Run order'));
+  const bullet = (beforeStart.split(/\n(?=- )/).find(item => item.startsWith('- Each expected output first says')) ?? '').replace(/\s+/g, ' ');
+  assert.ok(bullet, 'REVIEWER_GUIDE.md "Before you start" has a bullet on reading expected outputs');
+  assert.match(bullet, /appeared in ChatGPT's answer on both web and mobile/, 'shown fields were seen on both surfaces');
+  assert.match(bullet, /after "The tool result also carries"/, 'tool-only fields are marked');
+  assert.match(bullet, /OAuth scopes in TC-1 on web/, 'records the TC-1 observation');
+  assert.match(bullet, /agent keys in TC-2 on mobile/, 'records the TC-2 mobile observation');
+  assert.match(bullet, /`validation_results` and sometimes `capsule_hash` in TC-4 on web/, 'records the TC-4 observation');
+  assert.match(bullet, /passes when ChatGPT calls the named tool once, the answer shows what the expected output says it shows/, 'states the pass rule');
 });
 
 test('the pre-round check sees every conversation, including one the reviewer created', () => {

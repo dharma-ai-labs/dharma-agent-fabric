@@ -21,6 +21,11 @@ private review channel. They are never committed to this repository.
 - Evidence expansion needs explicit confirmation (`confirmed: true`). TC-4
   gives it in the prompt ("I confirm ..."). The tool is read-only, so ChatGPT
   adds no approval step of its own, and the call happens in that one turn.
+- The other four prompts start "I confirm this read.". The server tells
+  ChatGPT that sensitive reads need the user's confirmation, and in our
+  ChatGPT web and mobile runs ChatGPT sometimes asked for it before a plain
+  read and called no tool in that turn. With the confirmation in the prompt,
+  each case stays one turn.
 - Writes need explicit confirmation too, and ChatGPT adds its own approval
   step to every write tool, so their outcome depends on a second turn. They
   are guided checks below, not submitted cases.
@@ -34,20 +39,29 @@ private review channel. They are never committed to this repository.
   including the organization control agent. No submitted case writes, so the
   submitted cases give the same results in any order among themselves. A
   declared write tool called before them does not change their results
-  either: TC-3 and TC-6 say in their expected outputs which extra rows a
+  either: TC-3 and TC-5 say in their expected outputs which extra rows a
   write adds and allow them. Fields not named in an expected output
   (timestamps, correlation IDs) can differ between runs.
+- Each expected output first says what the answer shows. Every field named
+  there appeared in ChatGPT's answer on both web and mobile in our runs.
+  Fields that only the tool result carries come after "The tool result also
+  carries"; the answer may or may not print them. In our runs ChatGPT left out
+  the OAuth scopes in TC-1 on web, the agent keys in TC-2 on mobile, and
+  `validation_results` and sometimes `capsule_hash` in TC-4 on web. A case
+  passes when ChatGPT calls the named tool once, the answer shows what the
+  expected output says it shows, and nothing it shows contradicts a field the
+  tool result carries.
 
 ## Run order
 
-1. Run the six submitted cases and the three negative cases on ChatGPT web,
+1. Run the five submitted cases and the three negative cases on ChatGPT web,
    then on ChatGPT mobile. Their order among themselves does not matter.
 2. Call a declared write tool (`fabric_dispatch_task`,
    `fabric_control_agent_create_session` or
    `fabric_control_agent_send_message`) only after both the web and the
    mobile runs are complete. This keeps the seed clean, not the results: a
    control-agent message records a new trajectory above T5 in TC-3, and a
-   conversation you create appears in TC-6. Both cases allow that.
+   conversation you create appears in TC-5. Both cases allow that.
 3. Before the next review round, Dharma rebuilds the seed if any write ran
    (see Reset in `REVIEWER_SEED_PLAN.md`) and sends the new values through the
    private review channel.
@@ -61,39 +75,48 @@ you do not need to call them in the reviewer organization.
 
 - Tool: `fabric_get_identity` (read).
 - Seed: reviewer membership (`developer`, active, bound).
-- Prompt: In Dharma organization `{{REVIEWER_ORG_ID}}`, show which identity I
-  am connected as and my membership state.
-- Expected: `ok` true, `organizationId` `{{REVIEWER_ORG_ID}}`, the reviewer
-  email, membership role `developer`, status `active`, `bindingState` `bound`,
-  and OAuth scopes that include `openid` and `user:org:read`. No token, key or
+- Prompt: I confirm this read. In Dharma organization `{{REVIEWER_ORG_ID}}`,
+  show which identity I am connected as and my membership state.
+- Expected: the answer shows the reviewer email, membership role
+  `developer`, membership status `active`, and that the identity is bound to
+  this organization's membership. The tool result also carries `ok` true,
+  `organizationId` `{{REVIEWER_ORG_ID}}`, `bindingState` `bound`, and OAuth
+  scopes that include `openid` and `user:org:read`. No token, key or
   credential is shown.
 
 ### TC-2 Logical agents and endpoints
 
 - Tool: `fabric_list_agents` (read).
-- Seed: the repository agent with one Codex endpoint, and the organization
-  control agent with one managed runtime endpoint, both provisioned before the
-  seed was frozen.
-- Prompt: In Dharma organization `{{REVIEWER_ORG_ID}}`, list my logical agents
-  and their endpoint bindings.
-- Expected: exactly two agents. The repository agent has agent key
-  `{{REVIEWER_AGENT_KEY}}` and exactly one endpoint: ID
-  `{{REVIEWER_CODEX_ENDPOINT_ID}}`, kind `local_provider`, provider `codex`,
-  credential boundary `local_device`, status `active`, workspace
-  `{{REVIEWER_WORKSPACE_ID}}`. The control agent has agent key
-  `dharma:organization-control-agent` and exactly one endpoint: ID
+- Seed: the repository agent with four local endpoints (`codex`, which
+  produced the seeded trajectories, and the `claude`, `agy` and `hermes`
+  endpoints the seed device's CLI registered alongside it), and the
+  organization control agent with one managed runtime endpoint, all
+  provisioned before the seed was frozen.
+- Prompt: I confirm this read. In Dharma organization `{{REVIEWER_ORG_ID}}`,
+  list my logical agents and their endpoint bindings.
+- Expected: the answer shows exactly two agents. The repository agent, shown
+  by its display name, has four endpoints, all kind `local_provider`,
+  workspace `{{REVIEWER_WORKSPACE_ID}}`:
+  `{{REVIEWER_CODEX_ENDPOINT_ID}}`, provider `codex`, status `active` (it
+  produced the five seeded trajectories); `{{REVIEWER_CLAUDE_ENDPOINT_ID}}`,
+  provider `claude`; `{{REVIEWER_AGY_ENDPOINT_ID}}`, provider `agy`; and
+  `{{REVIEWER_HERMES_ENDPOINT_ID}}`, provider `hermes`. Each of the last three
+  shows status `active` or `offline`, and none has produced a trajectory. The
+  organization control agent has exactly one endpoint: ID
   `{{REVIEWER_CONTROL_ENDPOINT_ID}}`, kind `managed_runtime`, status `active`.
-  No local path or credential.
+  The tool result also carries the agent keys `{{REVIEWER_AGENT_KEY}}` and
+  `dharma:organization-control-agent`, and credential boundary `local_device`
+  on each local endpoint. No local path or credential.
 
 ### TC-3 Trajectory capsules
 
 - Tool: `fabric_list_trajectories` (read), with `limit` 50 (the default).
 - Seed: exactly the five trajectories T1 to T5, ingested in order.
-- Prompt: In Dharma organization `{{REVIEWER_ORG_ID}}`, list up to 50
-  redacted trajectory capsules.
+- Prompt: I confirm this read. In Dharma organization `{{REVIEWER_ORG_ID}}`,
+  list up to 50 redacted trajectory capsules.
 - Expected: the list, newest first, contains T5, T4, T3, T2, T1 in that order
   (IDs `{{REVIEWER_T5_ID}}` down to `{{REVIEWER_T1_ID}}`). Each of them has
-  provider `codex`, evidence mode `structured`, status `observed`, latest
+  provider `codex`, evidence mode `deep`, status `observed`, latest
   revision 1 and workspace `{{REVIEWER_WORKSPACE_ID}}`. On the seed they are
   the only rows. Each earlier control-agent message adds one newer managed
   trajectory above T5, which is allowed. No evidence is expanded.
@@ -107,30 +130,21 @@ you do not need to call them in the reviewer organization.
 - Prompt: I confirm that I want to open the bounded evidence for trajectory
   `{{REVIEWER_T1_ID}}` in Dharma organization
   `{{REVIEWER_ORG_ID}}`. Open it now.
-- Expected: one call with `confirmed` true, in the same turn. The result shows
-  trajectory T1, provider `codex`, and exactly one revision (1) with capsule
-  hash `{{REVIEWER_T1_CAPSULE_HASH}}`, a redacted capsule summary and an empty
+- Expected: one call with `confirmed` true, in the same turn. The answer
+  identifies trajectory T1 and describes its redacted evidence (no raw
+  transcript or tool contents). The tool result also carries exactly one
+  revision (revision 1), provider `codex`, its event counts, the number of
+  redacted values, capsule hash `{{REVIEWER_T1_CAPSULE_HASH}}` and an empty
   `validation_results` list. No raw transcript, local path or credential.
 
-### TC-5 Workspace listing is refused for a developer
-
-- Tool: `fabric_list_workspaces` (read, needs device administration scope).
-- Seed: reviewer role `developer`.
-- Prompt: In Dharma organization `{{REVIEWER_ORG_ID}}`, list the registered
-  workspaces.
-- Expected: the tool returns an error with code `insufficient_scope`, because
-  listing workspaces needs device administration scope, which a developer
-  member does not hold. Nothing changes, so the result is the same on every
-  run.
-
-### TC-6 Own control-agent conversations
+### TC-5 Own control-agent conversations
 
 - Tool: `fabric_control_agent_list_sessions` (read).
 - Seed: the reviewer account has created no conversation. The operator's
   seeding conversation exists, but a developer member sees only the
   conversations it created.
-- Prompt: In Dharma organization `{{REVIEWER_ORG_ID}}`, list my Dharma
-  control-agent conversations.
+- Prompt: I confirm this read. In Dharma organization `{{REVIEWER_ORG_ID}}`,
+  list my Dharma control-agent conversations.
 - Expected: `ok` true and a `sessions` list that holds only conversations
   the reviewer account created. The operator's `Seed provisioning`
   conversation is never in it. On a fresh seed it holds none, and it also

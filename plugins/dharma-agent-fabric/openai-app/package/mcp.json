@@ -1,0 +1,22 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "dharma-agent-fabric": {
+      "type": "streamable-http",
+      "url": "https://mcp.dharma-ai.io/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "client": {
+              "mode": "dcr"
+            },
+            "authorizationUrl": "https://clerk.dharma-ai.io/oauth/authorize",
+            "tokenUrl": "https://clerk.dharma-ai.io/oauth/token",
+            "registrationUrl": "https://clerk.dharma-ai.io/oauth/register"
+          }
+        }
+      }
+    }
+  }
+}
