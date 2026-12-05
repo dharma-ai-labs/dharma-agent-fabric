@@ -96,7 +96,7 @@ you do not need to call them in the reviewer organization.
   list my logical agents and their endpoint bindings.
 - Expected: the answer shows exactly two agents. The repository agent, shown
   by its display name, has four endpoints, all kind `local_provider`,
-  credential boundary `local_device`, workspace `{{REVIEWER_WORKSPACE_ID}}`:
+  workspace `{{REVIEWER_WORKSPACE_ID}}`:
   `{{REVIEWER_CODEX_ENDPOINT_ID}}`, provider `codex`, status `active` (it
   produced the five seeded trajectories); `{{REVIEWER_CLAUDE_ENDPOINT_ID}}`,
   provider `claude`; `{{REVIEWER_AGY_ENDPOINT_ID}}`, provider `agy`; and
@@ -105,7 +105,8 @@ you do not need to call them in the reviewer organization.
   organization control agent has exactly one endpoint: ID
   `{{REVIEWER_CONTROL_ENDPOINT_ID}}`, kind `managed_runtime`, status `active`.
   The tool result also carries the agent keys `{{REVIEWER_AGENT_KEY}}` and
-  `dharma:organization-control-agent`. No local path or credential.
+  `dharma:organization-control-agent`, and credential boundary `local_device`
+  on each local endpoint. No local path or credential.
 
 ### TC-3 Trajectory capsules
 
@@ -131,8 +132,8 @@ you do not need to call them in the reviewer organization.
   `{{REVIEWER_ORG_ID}}`. Open it now.
 - Expected: one call with `confirmed` true, in the same turn. The answer shows
   trajectory T1, provider `codex`, exactly one revision (1), and a redacted
-  capsule summary (event counts and the number of redacted values). The tool
-  result also carries capsule hash `{{REVIEWER_T1_CAPSULE_HASH}}` and an empty
+  capsule summary with its event count. The tool result also carries the
+  number of redacted values, capsule hash `{{REVIEWER_T1_CAPSULE_HASH}}` and an empty
   `validation_results` list. No raw transcript, local path or credential.
 
 ### TC-5 Own control-agent conversations
