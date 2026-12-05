@@ -23,7 +23,7 @@
     "com.openai": {
       "interface": {
         "displayName": "Dharma Agent Fabric",
-        "shortDescription": "Connect and improve coding agents across a company.",
+        "shortDescription": "Your agents, learning together",
         "longDescription": "Connect local coding agents to Dharma for real-trajectory evaluation, bounded remote tasks, organization-wide failure intelligence, agent-to-agent communication, and signed automatic Skill updates.",
         "developerName": "Dharma AI Labs",
         "category": "Developer Tools",
@@ -37,10 +37,8 @@
         "privacyPolicyURL": "https://www.dharma-ai.io/privacy",
         "termsOfServiceURL": "https://www.dharma-ai.io/terms",
         "defaultPrompt": [
+          "Show which Dharma identity and organization I am connected as.",
           "List my logical agents and their endpoint bindings.",
-          "Show the local agent and Skill status for this workspace.",
-          "Evaluate recent coding-agent trajectories and propose a bounded remediation.",
-          "Dispatch a task to an authorized organization agent.",
           "List my Dharma control-agent conversations."
         ],
         "brandColor": "#2057E8",
