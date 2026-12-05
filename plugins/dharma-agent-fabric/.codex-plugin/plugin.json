@@ -23,7 +23,7 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Dharma Agent Fabric",
-    "shortDescription": "Connect and improve coding agents across a company.",
+    "shortDescription": "Your agents, learning together",
     "longDescription": "Connect local coding agents to Dharma for real-trajectory evaluation, bounded remote tasks, organization-wide failure intelligence, agent-to-agent communication, and signed automatic Skill updates.",
     "developerName": "Dharma AI Labs",
     "category": "Developer Tools",
