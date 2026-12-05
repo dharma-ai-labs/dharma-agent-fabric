@@ -131,9 +131,10 @@ you do not need to call them in the reviewer organization.
   `{{REVIEWER_T1_ID}}` in Dharma organization
   `{{REVIEWER_ORG_ID}}`. Open it now.
 - Expected: one call with `confirmed` true, in the same turn. The answer shows
-  trajectory T1, provider `codex`, exactly one revision (1), and a redacted
-  capsule summary with its event count. The tool result also carries the
-  number of redacted values, capsule hash `{{REVIEWER_T1_CAPSULE_HASH}}` and an empty
+  trajectory T1, provider `codex`, exactly one revision, and that the
+  capsule is redacted (no raw transcript or tool contents). The tool result
+  also carries the revision number (1), its event counts, the number of
+  redacted values, capsule hash `{{REVIEWER_T1_CAPSULE_HASH}}` and an empty
   `validation_results` list. No raw transcript, local path or credential.
 
 ### TC-5 Own control-agent conversations
