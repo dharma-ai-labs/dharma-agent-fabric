@@ -130,10 +130,10 @@ you do not need to call them in the reviewer organization.
 - Prompt: I confirm that I want to open the bounded evidence for trajectory
   `{{REVIEWER_T1_ID}}` in Dharma organization
   `{{REVIEWER_ORG_ID}}`. Open it now.
-- Expected: one call with `confirmed` true, in the same turn. The answer shows
-  trajectory T1, exactly one revision, and that the capsule is redacted (no
-  raw transcript or tool contents). The tool result also carries provider
-  `codex`, the revision number (1), its event counts, the number of
+- Expected: one call with `confirmed` true, in the same turn. The answer
+  identifies trajectory T1 and describes its redacted evidence (no raw
+  transcript or tool contents). The tool result also carries exactly one
+  revision (revision 1), provider `codex`, its event counts, the number of
   redacted values, capsule hash `{{REVIEWER_T1_CAPSULE_HASH}}` and an empty
   `validation_results` list. No raw transcript, local path or credential.
 
