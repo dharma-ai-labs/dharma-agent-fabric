@@ -31,8 +31,10 @@ const SECRET_PATTERNS: Array<{ name: string; receiptClass?: string; pattern: Reg
   // `DB_PASSWORD=x`. The name goes with the value. `=` must touch both sides, as in a shell or
   // `.env` line, so ordinary code such as `token = next()` is left alone. Counts such as
   // `max_tokens=100` do not end in `token`, and pagination and tokenizer names are kept.
+  // The name part is bounded, so a long run of `-`, `.` or `_` scans in linear time; a longer
+  // name still loses its value when it has a `_`, `-` or `.` in its last 64 characters.
   { name: 'secret_assignment', receiptClass: 'authorization', outboundOnly: true,
-    pattern: /(?<![A-Za-z0-9])[A-Za-z0-9_.-]*(?:token|secret|password|passwd)=(?!=)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'`;,&|<>()]+)/gi,
+    pattern: /(?<![A-Za-z0-9])[A-Za-z0-9_.-]{0,64}(?:token|secret|password|passwd)=(?!=)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'`;,&|<>()]+)/gi,
     keep: (match) => {
       const separator = match.indexOf('=');
       const name = match.slice(0, separator);

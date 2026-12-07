@@ -134,9 +134,14 @@ field (any name holding `password`, `passwd`, `secret`, `api_key`, `credential`,
 `access_token`, `refresh_token`, `auth_token`, `authorization`, `cookie` or a
 longer form of these) is kept under a placeholder name, `redacted_field_` and
 16 hex digits derived from the original name, with the value
-`[REDACTED:sensitive_field]`. Any value except `null` under a key named exactly
-`token`, `access_token`, `refresh_token` or `auth_token`, numbers and booleans
-included, becomes `[REDACTED:sensitive_field]`.
+`[REDACTED:sensitive_field]`. Any value except `null`, numbers and booleans
+included, becomes `[REDACTED:sensitive_field]` under a key whose name, with
+camel case, dashes and spaces turned into underscores and lowercased, is one of
+`authorization`, `authorization_header`, `proxy_authorization`,
+`proxy_authorization_header`, `cookie`, `set_cookie`, `password`, `passwd`,
+`credential`, `credentials`, `private_key`, `secret`, `token`, `api_key`,
+`x_api_key`, `client_secret`, `access_token`, `refresh_token`, `auth_token` or
+`aws_secret_access_key`.
 
 Content that leaves the device (capsules, evidence responses, task exports,
 named-peer text, task response previews, lifecycle handoffs and Codex setup
@@ -149,8 +154,8 @@ included. Usage and count names (`max_tokens`, `input_tokens`, `token_count`,
 `tokens_used`, `totalTokenCount`), `token_type`, `tokenizer`, pagination
 cursors (`page_token`, `nextPageToken`, `continuation_token`, `sync_token`) and
 tokenizer special tokens (`eos_token`, `bos_token`, `pad_token`) are kept.
-Inside strings, an assignment to a name ending in `token`, `secret` or
-`password` with `=` touching both sides (`NPM_TOKEN=x`, `export
+Inside strings, an assignment to a name ending in `token`, `secret`,
+`password` or `passwd` with `=` touching both sides (`NPM_TOKEN=x`, `export
 GITHUB_TOKEN=x`, `.npmrc` `_authToken=x`, `DB_PASSWORD=x`) and an
 `Authorization: token x` or `Authorization: Bearer x` header become
 `[REDACTED:secret_assignment]` or `[REDACTED:authorization_header]`.
