@@ -18,7 +18,7 @@ Codex share one plugin directory, so one plugin ZIP submission covers both.
 - [x] Final security review completed after GitHub App credential rotation and revocation proof.
 - [x] Linux, Windows, and macOS CI validation passed at release commit `adb5e2105e73b91151d198e928332c5786abcdf4`.
 - [x] CycloneDX SBOM generated and validated from the release lockfile in CI.
-- [x] No arbitrary shell, file or secret MCP tool exposed.
+- [x] No direct shell, local file or secret MCP tool exposed. `fabric_dispatch_task` hands a bounded task to the device's coding agent, which may run shell commands inside its own sandbox under the device's local policy.
 - [x] The submission declares only the 17-tool ChatGPT profile, which holds no merge, skill release, rollout or deployment tool (`npm run mcp:catalog:verify`).
 - [x] The ChatGPT app is not given merge or deployment tools in practice. Owner decision (Nick, 2026-10-31): ship a server-side filter keyed to the ChatGPT OAuth client so ChatGPT sees only the declared profile; `AGENTS.md` stays unchanged. The filter is live in production since platform #1909 (merge commit `724df4d7`, 2026-11-08): a ChatGPT connection sees only the profile tools (17 once platform #2211 is deployed), with no `fabric_remediation_merge_pr`, release or rollout tool, so the `AGENTS.md` security default "No direct merge or deployment authority" holds for ChatGPT. Other clients still see all 65 tools.
 - [x] `mcp-tool-catalog.json` matches `live-mcp-tools.snapshot.json`, and the submission tool declarations match the catalog's ChatGPT profile (`npm run mcp:catalog:verify`).

@@ -42,7 +42,10 @@ declares only the ChatGPT profile described below.
 
 What the server does not expose:
 
-- arbitrary shell, local file reads or unbounded evidence upload;
+- a direct shell tool, local file reads or unbounded evidence upload
+  (`fabric_dispatch_task` hands a bounded task to the device's coding agent,
+  which may run shell commands inside its own sandbox under the device's local
+  policy);
 - free-form agent chat outside a task or control-agent session;
 - a generic merge: `fabric_remediation_merge_pr` merges only the exact approved
   remediation pull request, for an organization admin, without bypassing a

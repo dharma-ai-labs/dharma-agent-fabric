@@ -70,12 +70,16 @@ these cases:
 
 The ChatGPT app declares only the 17 tools in the ChatGPT profile (see
 `README.md`). Of the tools in this table, only `fabric_dispatch_task` is in
-it. ChatGPT cannot create a control-agent conversation or send it a message;
-it can only list the user's own conversations with
-`fabric_control_agent_list_sessions`.
-There is no tool that runs arbitrary shell commands, reads local files,
-returns secrets or provider credentials, changes roles or membership, merges
-an arbitrary branch or deploys an application or environment.
+it. ChatGPT cannot create a control-agent conversation or send it a message.
+It can list conversations with `fabric_control_agent_list_sessions`: a member
+sees only the conversations they created, and organization owners and admins
+see every conversation in the organization.
+There is no direct shell tool, and no tool that reads local files, returns
+secrets or provider credentials, changes roles or membership, merges an
+arbitrary branch or deploys an application or environment.
+`fabric_dispatch_task` hands a bounded task to the device's coding agent,
+which may run shell commands inside its own sandbox under the device's local
+policy.
 
 `live-mcp-tools.snapshot.json` lists every tool the hosted server registers,
 with its annotations. `mcp-tool-catalog.json` lists its backend scope, whether
