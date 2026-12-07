@@ -657,3 +657,49 @@ test('no justification, description or case in the submission names a fabric_* t
     .map(match => match[0]).filter(name => !profile.has(name)).map(name => `${where}: ${name}`));
   assert.deepEqual(outside, []);
 });
+
+// The served fabric_dispatch_task description says the device's coding agent
+// may run shell commands inside its own sandbox. So no package or doc text may
+// say the app or server has no shell at all: only that it has no direct shell
+// tool. The live snapshot mirrors served text and is checked against the
+// server, so it is not scanned here.
+test('no package or doc text claims there is no shell at all, only no direct shell tool', () => {
+  const strings = value => typeof value === 'string' ? [value]
+    : value && typeof value === 'object' ? Object.values(value).flatMap(strings) : [];
+  const sources = [
+    ...['README.md', 'REVIEWER_GUIDE.md', 'REVIEWER_SEED_PLAN.md', 'PUBLICATION_CHECKLIST.md', 'DATA_AND_SECURITY.md']
+      .map(name => [name, [readText(name)]]),
+    ...['chatgpt-app-submission.json', 'package/plugin.json', 'package/mcp.json'].map(name => [name, strings(readJson(name))]),
+  ];
+  const sandbox = /may run shell commands inside its own sandbox under the device's local policy/;
+  const problems = [];
+  for (const [name, texts] of sources) {
+    for (const text of texts) {
+      const clauses = text.replace(/\s+/g, ' ').split(/[.;!?|](?:\s|$)/);
+      for (const clause of clauses.filter(item => /shell/i.test(item) && !/POSIX shell/.test(item))) {
+        if (/\b(?:no|not|never|cannot|none)\b/i.test(clause) && !/\bdirect shell\b/i.test(clause)) problems.push(`${name}: ${clause.trim()}`);
+      }
+      if (/workspace command policy/.test(text)) problems.push(`${name}: names a workspace command policy that bounds the agent's shell`);
+    }
+  }
+  assert.deepEqual(problems, []);
+  const shellCase = submission.negative_test_cases.find(testCase => /shell/.test(testCase.user_prompt));
+  assert.match(shellCase.expected_output, /The app has no direct shell or file-upload tool\./);
+  assert.match(shellCase.expected_output, sandbox, 'the shell negative case says what a dispatched agent may do');
+  const guideRow = guide.split('\n').find(line => line.startsWith('| Use Dharma to run any shell command')) ?? '';
+  assert.match(guideRow, /There is no direct shell or file-upload tool\./);
+  assert.match(guideRow, sandbox);
+  for (const [name, text] of [['README.md', readme], ['DATA_AND_SECURITY.md', dataAndSecurity], ['PUBLICATION_CHECKLIST.md', checklist]]) {
+    assert.match(text.replace(/\s+/g, ' '), sandbox, `${name} says what a dispatched agent may do`);
+  }
+});
+
+// fabric_control_agent_list_sessions shows a member only the conversations it
+// created, but organization owners and admins see every conversation, as the
+// served description says.
+test('DATA_AND_SECURITY.md states the list_sessions reach for members and for owners and admins', () => {
+  const flat = dataAndSecurity.replace(/\s+/g, ' ');
+  assert.doesNotMatch(flat, /only list the user's own conversations/);
+  assert.match(flat, /a member sees only the conversations they created/i);
+  assert.match(flat, /organization owners and admins see every conversation in the organization/);
+});
