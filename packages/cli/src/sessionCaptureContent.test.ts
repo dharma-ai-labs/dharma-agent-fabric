@@ -386,3 +386,36 @@ test('an evidence response replaces secret field names and drops their values, a
   assert.ok(response.includes('select 1') && response.includes('select 2'), 'fields that are not secrets are kept');
   assert.ok(stats.classes.has('sensitive_field'));
 });
+
+test('an evidence response redacts a plain string under a token-named key and keeps token counts and token_type', async () => {
+  const cli = await import('./index.js') as unknown as Record<string, unknown>;
+  const expansion = cli.evidenceExpansionContent as (records: unknown[], policy: OrganizationPolicy, stats: RedactionStats) => string;
+  const plainValues = ['plain-github-value', 'plain-npm-value', 'plain-access-value', 'plain-codex-npm-value'];
+  const records = [
+    { type: 'assistant', cwd: '/work/repo', timestamp: at(0), message: { role: 'assistant', content: [{
+      type: 'tool_use', id: 'toolu_publish', name: 'publish',
+      input: { github_token: plainValues[0], npm_token: plainValues[1], access_token: plainValues[2],
+        token_type: 'Bearer', query: 'publish package' },
+    }], usage: { input_tokens: 12, output_tokens: 7 } } },
+    { type: 'response_item', timestamp: at(1), payload: {
+      type: 'function_call', name: 'publish', call_id: 'call_publish',
+      arguments: JSON.stringify({ NPM_TOKEN: plainValues[3], max_tokens: 1024 }),
+    } },
+  ];
+  const stats = emptyStats();
+  const response = expansion(records, contentPolicy(), stats);
+  for (const value of plainValues) assert.equal(response.includes(value), false, `${value} is not sent`);
+  const lines = response.split('\n').map((line) => JSON.parse(line) as Record<string, any>);
+  assert.equal(lines.length, records.length);
+  assert.deepEqual(hqRefusedFields(lines), []);
+  const input = lines[0]!.message.content[0].input as Record<string, unknown>;
+  assert.equal(input.github_token, '[REDACTED:sensitive_field]', 'HQ accepts the name, so it is kept');
+  assert.equal(input.npm_token, '[REDACTED:sensitive_field]');
+  assert.equal(input.token_type, 'Bearer');
+  assert.equal(input.query, 'publish package');
+  assert.deepEqual(lines[0]!.message.usage, { input_tokens: 12, output_tokens: 7 });
+  const codexArguments = JSON.parse(lines[1]!.payload.arguments as string) as Record<string, unknown>;
+  assert.equal(codexArguments.NPM_TOKEN, '[REDACTED:sensitive_field]');
+  assert.equal(codexArguments.max_tokens, 1024);
+  assert.ok(stats.classes.has('sensitive_field'));
+});

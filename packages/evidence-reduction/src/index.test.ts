@@ -357,6 +357,66 @@ test('secret field name replacement is deterministic and leaves other keys alone
   assert.ok(Object.keys(redactValue(raw, stats()) as object).includes('apiKeyBackup'));
 });
 
+test('a plain string under a token-named key is redacted in a capsule; counts and token_type are kept', () => {
+  const plainValues = ['plain-github-value', 'plain-npm-value', 'plain-access-value'];
+  const native = { type: 'tool_use', name: 'publish', input: {
+    github_token: plainValues[0], npmToken: plainValues[1], access_token: plainValues[2],
+    token_type: 'Bearer', max_tokens: 1024, input_tokens: 12, tokens_used: 30, query: 'publish package',
+  } };
+  const capsule = buildTrajectoryCapsule({
+    organizationId: 'org_test', deviceId: 'device_test', workspaceId: 'workspace_test',
+    policy: customerAuthorizedPolicy(),
+    rawContentId: `sha256:${'7'.repeat(64)}`, rawBytes: 2_000,
+    session: {
+      provider: 'claude', sessionId: 'session_token_values', sourcePath: '/private/session.jsonl', workspace: '/repo',
+      coverage: 'observed', startedAt: '2026-08-15T00:00:00.000Z', endedAt: '2026-08-15T00:00:01.000Z',
+      records: [{ native, sourcePath: '/private/session.jsonl', line: 1, workspace: '/repo',
+        timestamp: '2026-08-15T00:00:00.000Z', kind: native.type }],
+    },
+  });
+  const encoded = JSON.stringify(capsule);
+  for (const value of plainValues) assert.equal(encoded.includes(value), false, `${value} is not sent`);
+  const payload = (capsule.events[0]!.payload as { nativeProviderPayload: { input: Record<string, unknown> } }).nativeProviderPayload;
+  assert.deepEqual(hqRefusedFields(payload), []);
+  // HQ accepts these names, so they are kept and only the value goes.
+  assert.equal(payload.input.github_token, '[REDACTED:sensitive_field]');
+  assert.equal(payload.input.npmToken, '[REDACTED:sensitive_field]');
+  assert.equal(payload.input.token_type, 'Bearer');
+  assert.equal(payload.input.max_tokens, 1024);
+  assert.equal(payload.input.input_tokens, 12);
+  assert.equal(payload.input.tokens_used, 30);
+  assert.equal(payload.input.query, 'publish package');
+  assert.equal(capsule.redactionReceipt.classes.includes('sensitive_field'), true);
+});
+
+test('reduction redacts a string under any token-named key and leaves token counts and labels alone', () => {
+  const stats = () => ({ classes: new Set<string>(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 });
+  const credentialKeys = ['github_token', 'npm_token', 'NPM_TOKEN', 'oauth_access_token', 'id_token', 'session_token',
+    'csrfToken', 'x-auth-token', 'bearer', 'bearer_token'];
+  const raw: Record<string, unknown> = Object.fromEntries(credentialKeys.map((key) => [key, `plain-${key}-value`]));
+  const counts = { max_tokens: 4096, input_tokens: 12, output_tokens: 7, total_tokens: 19, prompt_tokens: 3,
+    completion_tokens: 4, token_count: 2, tokens_used: 9, github_token_expires_in: 3600, cached_token: 5, rotate_token: false };
+  const labels = { token_type: 'Bearer', tokenizer: 'cl100k_base', tokens: 'many', token_count_label: 'two' };
+  Object.assign(raw, counts, labels);
+  const optionSets: Array<{ replaceSecretFieldNames?: boolean }> = [{}, { replaceSecretFieldNames: true }];
+  for (const options of optionSets) {
+    const counted = stats();
+    const reduced = redactValue(raw, counted, '', options) as Record<string, unknown>;
+    const label = JSON.stringify(options);
+    for (const key of credentialKeys) {
+      assert.equal(JSON.stringify(reduced).includes(`plain-${key}-value`), false, `${label}: the value under ${key} is not kept`);
+    }
+    for (const key of ['github_token', 'npm_token', 'id_token', 'session_token', 'csrfToken', 'bearer']) {
+      assert.equal(reduced[key], '[REDACTED:sensitive_field]', `${label}: ${key} keeps its name`);
+    }
+    for (const [key, value] of Object.entries({ ...counts, ...labels })) {
+      assert.equal(reduced[key], value, `${label}: ${key} is kept`);
+    }
+    assert.ok(counted.classes.has('sensitive_field'));
+    assert.deepEqual(redactValue(reduced, stats(), '', options), reduced, `${label}: reducing again changes nothing`);
+  }
+});
+
 test('customer-authorized content omits records that reference configured excluded paths', () => {
   const authorizedPolicy = customerAuthorizedPolicy(['private/**']);
   const capsule = buildTrajectoryCapsule({
