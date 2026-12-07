@@ -13,9 +13,11 @@ import type { ProviderSession, SourceRecord } from '@dharma-ai-labs/agent-fabric
 type SecretGroups = Record<string, string | undefined> | undefined;
 
 // The name of a likely credential in the colon and spaced forms below: a name ending in token,
-// secret, password, passwd or api key, or the `.npmrc` `_auth` key. The part before the suffix is
-// bounded, as in secret_assignment.
-const CREDENTIAL_NAME = String.raw`(?:[A-Za-z0-9_.-]{0,64}(?:token|secret|password|passwd|api[_-]?key)|_auth)`;
+// secret, password, passwd or api key, or the `.npmrc` `_auth` key. As in secret_assignment, the
+// name is the whole run of letters, digits, `_`, `.` and `-`, however long, so keepCredentialValue
+// judges the whole name. The name can start only where such a run starts, so each run is read
+// once from its start and the scan stays linear in the length of the string.
+const CREDENTIAL_NAME = String.raw`(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key)|_auth)`;
 
 const SECRET_PATTERNS: Array<{ name: string; receiptClass?: string; pattern: RegExp; outboundOnly?: boolean;
   keep?: (match: string, groups: SecretGroups) => boolean;

@@ -167,7 +167,8 @@ is redacted although `next_token=x` is kept. An `Authorization:` header with a
 
 The colon and spaced forms that config files use are redacted too, for a name
 ending in `token`, `secret`, `password`, `passwd` or `api_key`, and for the
-`.npmrc` `_auth` key:
+`.npmrc` `_auth` key. As for `=` assignments, the name is the whole run of
+letters, digits, `_`, `.` and `-`, of any length:
 
 - A line that starts with the name, after indentation, a `- ` list marker or a
   line number from file output (`12<TAB>`, `12->`), followed by `: ` or by `=`
