@@ -74,6 +74,18 @@ test('JSON formatting cannot conceal sensitive fields, nested paths or lossy nor
   ]) assert.equal(await f.authorize(content, 'answer'), false);
   assert.equal(f.loads(), 0);
 });
+test('token values in peer text are denied, but a pagination cursor is not a credential', async () => {
+  const f = fixture();
+  for (const content of [
+    '{ "NPMToken": "synthetic-private-value" }',
+    '{ "github_token": ["synthetic-private-value"] }',
+    '{ "id_token": { "raw": "synthetic-private-value" } }',
+  ]) assert.equal(await f.authorize(content, 'answer'), false, content);
+  assert.equal(await f.authorize('Run export GITHUB_TOKEN=syntheticvalue before publishing', 'question'), false);
+  assert.equal(f.loads(), 0);
+  assert.equal(await f.authorize('{ "page_token": "abc" }', 'answer'), true);
+});
+
 test('source authority is refreshed and a later denial cannot reuse approval', async () => {
   const f = fixture(); assert.equal(await f.authorize('Which catalog applies?', 'question'), true);
   f.setUnavailable(); assert.equal(await f.authorize('Which catalog applies?', 'question'), false);

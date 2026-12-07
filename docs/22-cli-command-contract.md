@@ -100,7 +100,106 @@ dharma evidence sync --file <capsule.json> --workspace-id <id> --policy <path> -
 dharma evidence run-request --policy <policy.json> --workspace-id <id> --json
 dharma evidence disclosures --workspace <id> --json
 dharma evidence export-local <trajectory-id> --output <path> --json
+dharma evidence capture-segments --workspace <path> --provider claude|codex --policy <path> [--lookback-hours <n> | --since <iso>] [--maximum-sessions <n>] [--idle-minutes <n>] [--maximum-upload-bytes <n>] [--sync] [--output <path>]
 ```
+
+`capture-segments` reads whole Claude Code or Codex session files, without the
+8 MiB window that `capture` uses, and splits each session into consecutive
+segment capsules. Each segment is a complete run of turns under the policy's
+`maximumCapsuleBytes`, with its own trajectory and the `sessionId`
+`<session pseudonym>:segment:<six-digit index>`. The pseudonym comes from the
+session file's real path (lower-cased on Windows), so two spellings of one path
+are one session. Without `--sync` it only plans: it reports the segments and
+writes nothing. The last segment of a session that is still being written, or
+whose last tool call has no result yet, waits for `--idle-minutes` and the
+result. A session that fails reports `session_capture_failed` with a failure
+code, and the run continues with the next session.
+
+HQ opens an automatic organization-wide analysis window once enough observed
+trajectories wait. Segments are sent only to an HQ that counts a segmented
+session once. Every `--sync` run first refreshes the workspace policy through
+workspace registration, and continues only when that registration returns
+`serverCapabilities.sessionSegmentUpload` with the exact value `available`. A
+missing field (an older HQ) or any other value stops the run with
+`session_segment_upload_unavailable` before anything is written or sent. The
+answer is never kept between runs. When upload is available, `--sync` writes each
+segment to the local vault and the upload queue, records it in the local segment
+ledger and sends it; a second run skips the segments in the ledger, and one run
+never sends more than `--maximum-upload-bytes` or the policy's daily limit.
+
+The policy's `evidence.captureContent` decides what a content capsule keeps of
+each record. `full` (the default) keeps the redacted native record. In the
+capsule and in an evidence response, a key whose name HQ treats as a secret
+field (any name holding `password`, `passwd`, `secret`, `api_key`, `credential`, `private_key`,
+`access_token`, `refresh_token`, `auth_token`, `authorization`, `cookie` or a
+longer form of these) is kept under a placeholder name, `redacted_field_` and
+16 hex digits derived from the original name, with the value
+`[REDACTED:sensitive_field]`. Every value, `null`, numbers and booleans
+included, becomes `[REDACTED:sensitive_field]` under a key whose name, with
+camel case, dashes and spaces turned into underscores and lowercased, is one of
+`authorization`, `authorization_header`, `proxy_authorization`,
+`proxy_authorization_header`, `cookie`, `set_cookie`, `password`, `passwd`,
+`credential`, `credentials`, `private_key`, `secret`, `token`, `api_key`,
+`x_api_key`, `client_secret`, `access_token`, `refresh_token`, `auth_token` or
+`aws_secret_access_key`.
+
+Content that leaves the device (capsules, evidence responses, task exports,
+named-peer text, task response previews, lifecycle handoffs and Codex setup
+prompts) also gets the token rule. A key whose name, with separators removed
+and lowercased, ends in `token` or `bearer` (such as `github_token`,
+`npm_token`, `id_token`, `NPMToken`, `GHToken`, `authtoken` or `npm.token`)
+keeps its name, but any value under it other than a number, a boolean, `null`
+or an empty string becomes `[REDACTED:sensitive_field]`, arrays and objects
+included. Usage and count names (`max_tokens`, `input_tokens`, `token_count`,
+`tokens_used`, `totalTokenCount`), `token_type`, `tokenizer`, pagination
+cursors (`page_token`, `nextPageToken`, `continuation_token`, `sync_token`) and
+tokenizer special tokens (`eos_token`, `bos_token`, `pad_token`) are kept.
+Inside strings, an assignment with `=` touching both sides (`NPM_TOKEN=x`,
+`export GITHUB_TOKEN=x`, `.npmrc` `_authToken=x`, `DB_PASSWORD=x`) becomes
+`[REDACTED:secret_assignment]`, name and value. The name is the whole run of
+letters, digits, `_`, `.` and `-` just before `=`, of any length, and it must
+end in `token`, `secret`, `password` or `passwd` in any case. A name ending in
+`token` is kept with its value when the key rule above would keep it (for
+example `next_page_token=abc`); the whole name is judged, so `MY_NEXT_TOKEN=x`
+is redacted although `next_token=x` is kept. An `Authorization:` header with a
+`token`, `Bearer`, `Basic` or `Digest` scheme becomes
+`[REDACTED:authorization_header]`.
+Repository package inventory and the check of stored snapshot files do not use
+the token rule, so snapshots stored by earlier versions still load.
+
+`prompts_and_responses` keeps only the typed prompts and the assistant's text:
+tool inputs and results, MCP results included, and reasoning are left out. Each
+tool-call event carries `omittedToolCalls`, the left-out calls counted by tool
+name, and the redaction receipt lists `automatic_content_omission`. The text
+Codex adds as user text (the repository's AGENTS.md and the environment) is left
+out too. Evidence responses reduce the requested records in the same way. The
+assistant's text is kept as written, so a reply that repeats a tool result
+still carries that text. HQ may sign
+the setting in the workspace policy; a workspace may set
+`prompts_and_responses` in its own policy file, but cannot loosen HQ's signed
+`prompts_and_responses`.
+
+`dharma relay start --capture-sessions` runs the same segmented capture with
+`--sync` on a timer for every registered workspace. Every tick refreshes the
+policy and asks HQ the same way; when HQ does not answer `available`, the tick
+captures nothing and logs `relay_session_capture_failed` with
+`session_segment_upload_unavailable`, and the relay keeps running. It is off unless that flag is given, and it applies
+only to a foreground `dharma relay start`: the supervised and autostart relay
+start with a fixed command line and do not pass it. `--capture-interval-minutes` (5 to 1440,
+default 15), `--capture-lookback-hours` (1 to 720, default 24),
+`--capture-idle-minutes` (5 to 1440, default 30) and
+`--capture-session-ids-file <path>` are accepted only together with
+`--capture-sessions`. When the workspace policy discloses content
+(`customer_authorized_content`), a tick captures only the sessions listed in
+`--capture-session-ids-file` (a JSON array of session ids from
+`dharma evidence preview`, read again on every tick); without it the tick
+captures nothing and logs `session_capture_requires_session_allowlist`. One tick
+holds the task lock for about 30 seconds at most, and continues after the next
+task poll. A segment HQ refuses with `secret_disclosure_forbidden` is retired
+from the upload queue (its raw evidence stays in the local vault) and reported
+with outcome `retired`; capture goes on with the next segment and the later
+sessions in the same tick. When HQ answered a failed request, the log line
+carries its code and `httpStatus`, never its message.
 
 ## Tasks
 

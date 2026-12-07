@@ -1189,6 +1189,23 @@ test('batch capture requires an explicit bound before touching the workspace', a
   await assert.rejects(() => run(['evidence', 'capture-batch']), /requires --maximum-sessions or --session-ids-file/);
 });
 
+test('segment upload and the relay capture timer are not refused before HQ is asked', async () => {
+  // HQ answers in workspace registration (serverCapabilities.sessionSegmentUpload)
+  // on every run, so nothing is refused up front: these stop at their own next step.
+  const home = await mkdtemp(join(tmpdir(), 'dharma-cli-segment-gate-'));
+  const previous = process.env.DHARMA_HOME;
+  process.env.DHARMA_HOME = home;
+  try {
+    await assert.rejects(() => run(['evidence', 'capture-segments', '--sync', '--provider', 'claude']),
+      /Missing required option --workspace\./);
+    await assert.rejects(() => run(['relay', 'start', '--policy', join(home, 'policy.json'), '--capture-sessions']),
+      /Relay requires current enrollment\./);
+  } finally {
+    if (previous === undefined) delete process.env.DHARMA_HOME;
+    else process.env.DHARMA_HOME = previous;
+  }
+});
+
 test('single capture selects an older session exactly and advances a changing session revision', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dharma-cli-capture-'));
   const home = join(root, 'home');
@@ -1771,6 +1788,55 @@ test('queued capsules from a replaced device are retained locally but never sent
   assert.equal(old.deviceId, '11111111-1111-4111-8111-111111111111');
 });
 
+test('queued session segments stay queued unless the caller holds the segment upload answer from its own refresh', async () => {
+  const base = await materializeWorkspacePolicy({
+    workspace: await mkdtemp(join(tmpdir(), 'dharma-queued-segments-')),
+    organizationId: 'org_northstar', revision: 'local',
+  });
+  const workspaceId = 'workspace-northstar';
+  const deviceId = '22222222-2222-4222-8222-222222222222';
+  const session = {
+    provider: 'codex' as const, sessionId: 'long-session', sourcePath: '/private/codex.jsonl',
+    workspace: '/repo', coverage: 'observed' as const,
+    startedAt: '2026-09-23T00:00:00.000Z', endedAt: '2026-09-23T00:00:01.000Z',
+    records: [{ native: { type: 'message' }, sourcePath: '/private/codex.jsonl', line: 1,
+      workspace: '/repo', timestamp: '2026-09-23T00:00:00.000Z', kind: 'metadata' as const }],
+  };
+  const build = (segment?: { index: number }) => buildTrajectoryCapsule({
+    organizationId: 'org_northstar', deviceId, workspaceId, session, policy: base.policy,
+    rawContentId: `sha256:${'a'.repeat(64)}`, rawBytes: 32, ...(segment ? { segment } : {}),
+  });
+  const whole = build();
+  const segment = build({ index: 0 });
+  assert.match(String(segment.sessionId), /:segment:000000$/);
+  // A segment's session id is the session pseudonym plus its index; under local
+  // analysis it must not be retired from the queue as an unauthorized capsule.
+  assert.doesNotThrow(() => assertCapsuleAuthorizedByCurrentPolicy(segment as never, base.policy));
+  assert.throws(() => assertCapsuleAuthorizedByCurrentPolicy({ ...segment, sessionId: `${segment.sessionId}/x` } as never,
+    base.policy), /unauthorized identity or policy metadata/);
+  const pending = [segment, whole];
+  const sent: string[] = [];
+  const vault = {
+    listPendingCapsuleSyncs: async () => pending.map(capsule => ({ trajectoryId: capsule.trajectoryId,
+      revision: capsule.revision, capsule })),
+    markCapsuleSynced: (trajectoryId: string) => { pending.splice(pending.findIndex(c => c.trajectoryId === trajectoryId), 1); },
+    discardPendingCapsuleSync: (trajectoryId: string) => {
+      pending.splice(pending.findIndex(c => c.trajectoryId === trajectoryId), 1);
+    },
+  };
+  const fabric = { config: { organizationId: 'org_northstar', deviceId },
+    syncTrajectory: async (capsule: { trajectoryId: string }) => { sent.push(capsule.trajectoryId); } };
+  // The ordinary queue drain (evidence sync, relay pass, evidence request) has no segment answer.
+  assert.equal(await syncPendingRetentionCapsules(vault as never, fabric as never, base.policy, workspaceId), 1);
+  assert.deepEqual(sent, [whole.trajectoryId]);
+  assert.deepEqual(pending.map(c => c.trajectoryId), [segment.trajectoryId], 'the segment is kept, not discarded');
+  // Segment capture passes HQ's 'available' answer from its own refresh.
+  const drain = syncPendingRetentionCapsules as unknown as (...args: unknown[]) => Promise<number>;
+  assert.equal(await drain(vault, fabric, base.policy, workspaceId, { sessionSegmentUpload: 'available' }), 1);
+  assert.deepEqual(sent, [whole.trajectoryId, segment.trajectoryId]);
+  assert.equal(pending.length, 0);
+});
+
 test('definitive secret rejection retires only its upload queue row and leaves later work eligible', async () => {
   const base = await materializeWorkspacePolicy({
     workspace: await mkdtemp(join(tmpdir(), 'dharma-secret-rejection-')),
@@ -1826,6 +1892,195 @@ test('definitive secret rejection retires only its upload queue row and leaves l
     base.policy, 'workspace-northstar'), /secret_disclosure_forbidden/);
   assert.equal(pending.length, 1);
   assert.deepEqual(discarded, ['secret_disclosure_forbidden']);
+});
+
+test('HQ answering 400 with the bare secret_disclosure_forbidden code retires the queued segment so capture proceeds', async () => {
+  const base = await materializeWorkspacePolicy({
+    workspace: await mkdtemp(join(tmpdir(), 'dharma-secret-code-')),
+    organizationId: 'org_northstar', revision: 'local',
+  });
+  const workspaceId = 'workspace-northstar';
+  const deviceId = '22222222-2222-4222-8222-222222222222';
+  const segmentOf = (sessionId: string) => buildTrajectoryCapsule({
+    organizationId: 'org_northstar', deviceId, workspaceId, policy: base.policy,
+    session: {
+      provider: 'claude' as const, sessionId, sourcePath: '/private/claude.jsonl',
+      workspace: '/repo', coverage: 'observed' as const,
+      startedAt: '2026-12-06T00:00:00.000Z', endedAt: '2026-12-06T00:00:01.000Z',
+      records: [{ native: { type: 'message' }, sourcePath: '/private/claude.jsonl', line: 1,
+        workspace: '/repo', timestamp: '2026-12-06T00:00:00.000Z', kind: 'metadata' as const }],
+    },
+    rawContentId: `sha256:${'a'.repeat(64)}`, rawBytes: 32, segment: { index: 0 },
+  });
+  const denied = segmentOf('denied-session');
+  const later = segmentOf('later-session');
+  const pending = [denied, later];
+  const discarded: Array<{ trajectoryId: string; reason: string }> = [];
+  const synced: string[] = [];
+  const vault = {
+    listPendingCapsuleSyncs: async () => pending.map(capsule => ({ trajectoryId: capsule.trajectoryId,
+      revision: capsule.revision, capsule })),
+    markCapsuleSynced: (trajectoryId: string) => {
+      synced.push(trajectoryId); pending.splice(pending.findIndex(c => c.trajectoryId === trajectoryId), 1);
+    },
+    discardPendingCapsuleSync: (trajectoryId: string, _revision: number, reason: string) => {
+      discarded.push({ trajectoryId, reason });
+      pending.splice(pending.findIndex(c => c.trajectoryId === trajectoryId), 1);
+    },
+  };
+  // The relay client marks a 4xx other than 408 and 429 definitive; 408, 429 and 5xx are retryable.
+  const answer = (status: number, body: unknown) =>
+    new AgentFabricRequestError(body, status, status >= 400 && status < 500 && status !== 408 && status !== 429);
+  // The current HQ answer: the code alone, and a message that names the field it found.
+  const bare = { error: { code: 'secret_disclosure_forbidden',
+    message: 'events[0].payload.apiKey is a prohibited secret field.' } };
+  let rejection = () => answer(400, bare);
+  const fabric = {
+    config: { organizationId: 'org_northstar', deviceId },
+    syncTrajectory: async (capsule: { trajectoryId: string }) => {
+      if (capsule.trajectoryId === denied.trajectoryId) throw rejection();
+    },
+  };
+  // The capture tick drains with HQ's segment upload answer before it captures anything.
+  const drain = () => (syncPendingRetentionCapsules as unknown as (...args: unknown[]) => Promise<number>)(
+    vault, fabric, base.policy, workspaceId, { sessionSegmentUpload: 'available' });
+
+  assert.equal(await drain(), 1, 'the rejected segment does not stop the drain');
+  assert.deepEqual(discarded, [{ trajectoryId: denied.trajectoryId, reason: 'secret_disclosure_forbidden' }]);
+  assert.deepEqual(synced, [later.trajectoryId]);
+  assert.equal(pending.length, 0, 'the next tick starts with an empty queue');
+
+  // The older answer, with the code after policy_boundary, is still a definitive rejection.
+  pending.push(denied);
+  rejection = () => answer(400, { error: { code: 'policy_boundary', message: 'secret_disclosure_forbidden' } });
+  assert.equal(await drain(), 0);
+  assert.equal(discarded.length, 2);
+  assert.equal(discarded[1]!.reason, 'secret_disclosure_forbidden');
+  assert.equal(pending.length, 0);
+
+  // A timeout, throttling or server failure is retried later: the segment stays queued.
+  for (const status of [408, 429, 500, 503]) {
+    pending.push(denied);
+    rejection = () => answer(status, bare);
+    await assert.rejects(drain, (error: unknown) => error instanceof AgentFabricRequestError && error.status === status,
+      `HTTP ${status} is not a definitive rejection`);
+    assert.deepEqual(pending.map(c => c.trajectoryId), [denied.trajectoryId], `HTTP ${status} keeps the segment queued`);
+    assert.equal(discarded.length, 2, `HTTP ${status} retires nothing`);
+    pending.splice(0);
+  }
+
+  // Bootstrap evidence reports the same code for the bare answer.
+  const bootstrap = await synchronizeBootstrapEvidence(async () => { throw answer(400, bare); });
+  assert.equal(bootstrap.errorCode, 'secret_disclosure_forbidden');
+  assert.ok(!JSON.stringify(bootstrap).includes('apiKey'), 'the server message is not reported');
+});
+
+test('a definitive capsule contract rejection retires that revision after checking the accepted head', async () => {
+  const base = await materializeWorkspacePolicy({
+    workspace: await mkdtemp(join(tmpdir(), 'dharma-contract-rejection-')),
+    organizationId: 'org_northstar', revision: 'local',
+  });
+  const deviceId = '22222222-2222-4222-8222-222222222222';
+  const session = (sessionId: string) => ({
+    provider: 'codex' as const, sessionId, sourcePath: '/private/codex.jsonl',
+    workspace: '/repo', coverage: 'observed' as const,
+    startedAt: '2026-11-30T00:00:00.000Z', endedAt: '2026-11-30T00:00:01.000Z',
+    records: [{ native: { type: 'message' }, sourcePath: '/private/codex.jsonl', line: 1,
+      workspace: '/repo', timestamp: '2026-11-30T00:00:00.000Z', kind: 'metadata' as const }],
+  });
+  const previousRevisionHash = `sha256:${'c'.repeat(64)}`;
+  const rejected = buildTrajectoryCapsule({
+    organizationId: 'org_northstar', deviceId, workspaceId: 'workspace-northstar',
+    session: session('long-running'), policy: base.policy,
+    rawContentId: `sha256:${'a'.repeat(64)}`, rawBytes: 32, revision: 2, previousRevisionHash,
+  });
+  const later = buildTrajectoryCapsule({
+    organizationId: 'org_northstar', deviceId, workspaceId: 'workspace-northstar',
+    session: session('later-work'), policy: base.policy,
+    rawContentId: `sha256:${'b'.repeat(64)}`, rawBytes: 32,
+  });
+  const pending = [rejected, later];
+  const discarded: Array<{ trajectoryId: string; revision: number; reason: string }> = [];
+  const synced: string[] = [];
+  const heads: string[] = [];
+  let head: { revision: number; capsuleHash: string } | null = { revision: 1, capsuleHash: previousRevisionHash };
+  const contractRejection = () => new AgentFabricRequestError({ error: { code: 'invalid_trajectory_capsule',
+    message: 'redactionReceipt.redactedValues is invalid.' } }, 400, true);
+  let rejection: () => Error = contractRejection;
+  const vault = {
+    listPendingCapsuleSyncs: async () => pending.map(capsule => ({ trajectoryId: capsule.trajectoryId,
+      revision: capsule.revision, capsule })),
+    markCapsuleSynced: (trajectoryId: string) => {
+      synced.push(trajectoryId); pending.splice(pending.findIndex(c => c.trajectoryId === trajectoryId), 1);
+    },
+    discardPendingCapsuleSync: (trajectoryId: string, revision: number, reason: string) => {
+      discarded.push({ trajectoryId, revision, reason });
+      pending.splice(pending.findIndex(c => c.trajectoryId === trajectoryId), 1);
+    },
+  };
+  const fabric = {
+    config: { organizationId: 'org_northstar', deviceId },
+    getTrajectoryHead: async ({ trajectoryId }: { trajectoryId: string }) => {
+      heads.push(trajectoryId);
+      return { trajectoryId, head };
+    },
+    syncTrajectory: async (capsule: { trajectoryId: string }) => {
+      if (capsule.trajectoryId === rejected.trajectoryId) throw rejection();
+    },
+  };
+  const drain = async () => {
+    const stderr: string[] = [];
+    const write = process.stderr.write;
+    process.stderr.write = ((chunk: string) => { stderr.push(String(chunk)); return true; }) as typeof process.stderr.write;
+    try {
+      return { count: await syncPendingRetentionCapsules(vault as never, fabric as never, base.policy, 'workspace-northstar'),
+        stderr: stderr.join('') };
+    } finally {
+      process.stderr.write = write;
+    }
+  };
+
+  // The queue is not blocked: the rejected revision is retired with its reason and the later capsule syncs.
+  const first = await drain();
+  assert.equal(first.count, 1);
+  assert.deepEqual(discarded, [{ trajectoryId: rejected.trajectoryId, revision: 2,
+    reason: 'server_contract_rejected:invalid_trajectory_capsule' }]);
+  assert.deepEqual(synced, [later.trajectoryId]);
+  assert.deepEqual(heads, [rejected.trajectoryId]);
+  assert.match(first.stderr, /rejected by HQ \(invalid_trajectory_capsule\) was retired from the upload queue/);
+  assert.ok(!first.stderr.includes('redactedValues'), 'the server message is free text and is not echoed');
+
+  // A head that already holds this exact revision means it was accepted: it is marked synced, not retired.
+  pending.push(rejected);
+  head = { revision: 2, capsuleHash: rejected.capsuleHash };
+  assert.equal((await drain()).count, 1);
+  assert.deepEqual(synced, [later.trajectoryId, rejected.trajectoryId]);
+  assert.equal(discarded.length, 1);
+
+  // A head that conflicts with the queued revision keeps the capsule and fails loudly.
+  pending.push(rejected);
+  head = { revision: 3, capsuleHash: `sha256:${'d'.repeat(64)}` };
+  await assert.rejects(drain, /conflicts with the accepted server head/);
+  assert.equal(pending.length, 1);
+
+  // A retryable failure, or any other definitive code, keeps the capsule queued.
+  head = { revision: 1, capsuleHash: previousRevisionHash };
+  rejection = () => new AgentFabricRequestError({ error: { code: 'invalid_trajectory_capsule',
+    message: 'temporarily unavailable' } }, 503, false);
+  await assert.rejects(drain, /invalid_trajectory_capsule/);
+  rejection = () => new AgentFabricRequestError({ error: { code: 'trajectory_revision_conflict',
+    message: 'conflict' } }, 409, true);
+  await assert.rejects(drain, /trajectory_revision_conflict/);
+  assert.equal(pending.length, 1);
+  assert.equal(discarded.length, 1);
+
+  // The automatic content rule is a contract rejection too.
+  rejection = () => new AgentFabricRequestError({ error: { code: 'automatic_capsule_content_forbidden',
+    message: 'content is not allowed' } }, 400, true);
+  assert.equal((await drain()).count, 0);
+  assert.deepEqual(discarded.at(-1), { trajectoryId: rejected.trajectoryId, revision: 2,
+    reason: 'server_contract_rejected:automatic_capsule_content_forbidden' });
+  assert.equal(pending.length, 0);
 });
 
 test('oversized queued current-device revision is retired only after checking the accepted head', async () => {

@@ -4,7 +4,12 @@ import { canonicalize, sha256, type EvidenceState } from '@dharma-ai-labs/agent-
 import { assertPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import type { ProviderSession, SourceRecord } from '@dharma-ai-labs/agent-fabric-provider-adapters';
 
-const SECRET_PATTERNS: Array<{ name: string; pattern: RegExp }> = [
+// `name` labels the redaction marker. `receiptClass` is the class the capsule's redaction receipt reports; HQ's
+// trajectory validator accepts only its own list of classes, so a newer pattern reports an accepted class.
+// `outboundOnly` rules run only when the caller sets `redactTokenCredentials`, so stored repository
+// snapshots keep the classification they were made with. `keep` leaves a match that is not a secret.
+const SECRET_PATTERNS: Array<{ name: string; receiptClass?: string; pattern: RegExp; outboundOnly?: boolean;
+  keep?: (match: string) => boolean }> = [
   { name: 'private_key', pattern: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g },
   { name: 'github_token', pattern: /\b(?:gh[opusr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g },
   { name: 'openai_key', pattern: /\bsk-[A-Za-z0-9_-]{20,}\b/g },
@@ -15,10 +20,34 @@ const SECRET_PATTERNS: Array<{ name: string; pattern: RegExp }> = [
   // client must redact labeled secrets before signing instead of relying on a
   // server rejection after the local capsule has been committed.
   { name: 'authorization', pattern: /\b(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|aws[_-]?secret[_-]?access[_-]?key)\s*[:=]\s*[^\s,;]{8,}/gi },
-  { name: 'google_api_key', pattern: /\bAIza[0-9A-Za-z_-]{30,}\b/g },
-  { name: 'slack_token', pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
-  { name: 'generic_secret', pattern: /\b(?:client[_-]?secret|refresh[_-]?token|aws[_-]?secret[_-]?access[_-]?key|auth[_-]?token|x[_-]?api[_-]?key)\s*[:=]\s*["']?[A-Za-z0-9_./+=-]{8,}["']?/gi },
+  { name: 'google_api_key', receiptClass: 'authorization', pattern: /\bAIza[0-9A-Za-z_-]{30,}\b/g },
+  { name: 'slack_token', receiptClass: 'authorization', pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
+  { name: 'generic_secret', receiptClass: 'authorization', pattern: /\b(?:client[_-]?secret|refresh[_-]?token|aws[_-]?secret[_-]?access[_-]?key|auth[_-]?token|x[_-]?api[_-]?key)\s*[:=]\s*["']?[A-Za-z0-9_./+=-]{8,}["']?/gi },
+  // An Authorization header with a scheme: `Authorization: token x`, `Authorization: Bearer x`.
+  { name: 'authorization_header', receiptClass: 'authorization', outboundOnly: true,
+    pattern: /(?<![A-Za-z0-9])(?:proxy[_-]?)?authorization\s*[:=]\s*["']?(?:token|bearer|basic|digest)\s+[^\s"',;]+/gi },
+  // An environment or config assignment to a name ending in token, secret or password, whatever
+  // the value looks like: `NPM_TOKEN=x`, `export GITHUB_TOKEN=x`, `.npmrc` `_authToken=x`,
+  // `DB_PASSWORD=x`. The name goes with the value. `=` must touch both sides, as in a shell or
+  // `.env` line, so ordinary code such as `token = next()` is left alone. Counts such as
+  // `max_tokens=100` do not end in `token`, and pagination and tokenizer names are kept.
+  // The name is the whole run of letters, digits, `_`, `.` and `-` before `=`, however long, and
+  // `keep` judges that whole name. A match can start only where such a run starts, so every
+  // other position fails the lookbehind at once and a long run (of `-`, of letters, or mixed)
+  // is read only from its start: the scan is linear in the length of the string.
+  { name: 'secret_assignment', receiptClass: 'authorization', outboundOnly: true,
+    pattern: /(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]*(?:token|secret|password|passwd)=(?!=)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'`;,&|<>()]+)/gi,
+    keep: (match) => {
+      const separator = match.indexOf('=');
+      const name = match.slice(0, separator);
+      return match.slice(separator + 1).startsWith('[REDACTED:') || (/token$/i.test(name) && !isTokenCredentialName(name));
+    } },
+  { name: 'npm_token', receiptClass: 'authorization', outboundOnly: true, pattern: /\bnpm_[A-Za-z0-9]{36}\b/g },
 ];
+
+/** Every redaction class a secret pattern hit can report in a capsule's redaction receipt. */
+export const SECRET_REDACTION_RECEIPT_CLASSES: readonly string[] = Object.freeze(
+  [...new Set(SECRET_PATTERNS.map(rule => rule.receiptClass ?? rule.name))]);
 
 export interface RedactionStats {
   classes: Set<string>;
@@ -113,6 +142,9 @@ export function trajectoryCapsuleHash(capsule: Omit<TrajectoryCapsule, 'capsuleH
   }));
 }
 
+export const TRAJECTORY_SEGMENT_TOO_LARGE = 'trajectory_segment_exceeds_capsule_limit';
+const MAXIMUM_SEGMENT_INDEX = 999_999;
+
 function deterministicUuid(value: string): string {
   const bytes = createHash('sha256').update(value).digest().subarray(0, 16);
   bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50;
@@ -121,7 +153,23 @@ function deterministicUuid(value: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-type RedactionOptions = { pseudonymizeIdentity?: boolean };
+type RedactionOptions = {
+  pseudonymizeIdentity?: boolean;
+  /**
+   * Replace every key HQ treats as a secret field name, as a content capsule's
+   * native payload needs. Off for callers that use reduction to detect secrets.
+   */
+  replaceSecretFieldNames?: boolean;
+  /**
+   * Set by every reduction whose output leaves the device or another session
+   * reads (capsules, evidence responses, task exports, peer and setup text).
+   * Redacts any value other than a number, boolean, null or empty string under
+   * a token-named key (see isTokenCredentialName), and token, secret and
+   * password assignments inside strings. Off for repository package
+   * classification, so snapshots stored by earlier versions still load.
+   */
+  redactTokenCredentials?: boolean;
+};
 
 function globPattern(pattern: string): RegExp {
   const normalized = pattern.replaceAll('\\', '/').replace(/^\.\//, '');
@@ -203,7 +251,7 @@ export function containsDisallowedLocalPath(value: unknown, depth = 0): boolean 
   return false;
 }
 
-function redactString(value: string, stats: RedactionStats, _options: RedactionOptions): string {
+function redactString(value: string, stats: RedactionStats, options: RedactionOptions): string {
   stats.inputBytes += Buffer.byteLength(value);
   let output = value.replaceAll('\u0000', () => {
     stats.classes.add('invalid_unicode_nul');
@@ -211,8 +259,10 @@ function redactString(value: string, stats: RedactionStats, _options: RedactionO
     return '[REMOVED:nul]';
   });
   for (const rule of SECRET_PATTERNS) {
-    output = output.replace(rule.pattern, () => {
-      stats.classes.add(rule.name);
+    if (rule.outboundOnly && !options.redactTokenCredentials) continue;
+    output = output.replace(rule.pattern, (match: string) => {
+      if (rule.keep?.(match)) return match;
+      stats.classes.add(rule.receiptClass ?? rule.name);
       stats.redactedValues += 1;
       return `[REDACTED:${rule.name}]`;
     });
@@ -228,6 +278,38 @@ function redactString(value: string, stats: RedactionStats, _options: RedactionO
   return output;
 }
 
+// HQ refuses a content capsule whose nativeProviderPayload has any key whose
+// normalized name holds one of these segments, whatever its value. Keep this
+// list equal to SECRET_FIELD in HQ's trajectory capsule input check.
+const HQ_SECRET_FIELD = /(?:^|_)(?:authorization|proxy_authorization|cookie|set_cookie|password|passwd|secret|client_secret|api_key|access_token|refresh_token|auth_token|private_key|credential|aws_secret_access_key)(?:$|_)/i;
+
+/**
+ * The name a secret field is kept under. It is derived from the original name,
+ * so it is stable and two fields of one object never share it, and it holds
+ * no secret segment (the hash is hexadecimal).
+ */
+function secretFieldPlaceholder(key: string): string {
+  return `redacted_field_${sha256(key).slice(7, 23)}`;
+}
+
+// A key whose name, with every character other than a letter or digit removed
+// and lowercased, ends in `token` or `bearer` names a likely credential:
+// github_token, npm_token, id_token, csrfToken, NPMToken, GHToken, authtoken,
+// identitytoken, registrytoken, npm.token, bearer. HQ accepts these names, so
+// they are kept and only the value goes. Names ending in `tokens` (max_tokens,
+// input_tokens) or holding `token` elsewhere (token_type, token_count,
+// tokenizer, totalTokenCount) do not match. Pagination cursors (page_token,
+// nextPageToken, continuation_token, sync_token, next_token) and tokenizer
+// special tokens (eos_token, bos_token, pad_token, ...) are not credentials and
+// are kept, so analysis can still tell one page from the next.
+const TOKEN_CREDENTIAL_NAME = /(?:token|bearer)$/;
+const NOT_A_CREDENTIAL_TOKEN = /(?:pagetoken|continuationtoken|synctoken|^(?:next|prev|previous|resume)token|^(?:eos|bos|pad|unk|sep|cls|mask)token)$/;
+
+function isTokenCredentialName(key: string): boolean {
+  const compact = key.replace(/[^A-Za-z0-9]/g, '').toLowerCase();
+  return TOKEN_CREDENTIAL_NAME.test(compact) && !NOT_A_CREDENTIAL_TOKEN.test(compact);
+}
+
 function redactValue(value: unknown, stats: RedactionStats, key = '', options: RedactionOptions = {}, depth = 0): unknown {
   if (depth > 64) {
     stats.classes.add('maximum_redaction_depth');
@@ -240,6 +322,14 @@ function redactValue(value: unknown, stats: RedactionStats, key = '', options: R
       stats.classes.add('sensitive_field');
       stats.redactedValues += 1;
     }
+    return '[REDACTED:sensitive_field]';
+  }
+  if (options.redactTokenCredentials && isTokenCredentialName(key) && value !== null && value !== undefined
+    && value !== '' && typeof value !== 'number' && typeof value !== 'boolean') {
+    stats.inputBytes += Buffer.byteLength(typeof value === 'string' ? value : JSON.stringify(value) ?? '');
+    stats.outputBytes += Buffer.byteLength('[REDACTED:sensitive_field]');
+    stats.classes.add('sensitive_field');
+    stats.redactedValues += 1;
     return '[REDACTED:sensitive_field]';
   }
   if (/^(cwd|source_path|workspace_path|local_path)$/i.test(normalizedKey) && typeof value === 'string') {
@@ -263,6 +353,15 @@ function redactValue(value: unknown, stats: RedactionStats, key = '', options: R
   if (value && typeof value === 'object') {
     const output: Record<string, unknown> = {};
     for (const [childKey, child] of Object.entries(value as Record<string, unknown>)) {
+      if (options.replaceSecretFieldNames && HQ_SECRET_FIELD.test(normalizedFieldName(childKey))) {
+        // Both the name and the value go: HQ refuses the name itself.
+        if (child !== null && child !== undefined) {
+          stats.classes.add('sensitive_field');
+          stats.redactedValues += 1;
+        }
+        output[secretFieldPlaceholder(childKey)] = '[REDACTED:sensitive_field]';
+        continue;
+      }
       const redactedKey = redactString(childKey, stats, options);
       const safeKey = redactedKey === childKey
         ? childKey
@@ -471,6 +570,116 @@ function excludedContentClasses(record: SourceRecord): string[] {
   return [...classes];
 }
 
+/**
+ * What a capsule keeps of each record when content disclosure is on. `full` (the
+ * default) keeps the redacted native record; `prompts_and_responses` keeps only
+ * the typed prompts and the assistant's text and leaves out tool and MCP content.
+ */
+export type CaptureContent = 'full' | 'prompts_and_responses';
+export const CAPTURE_CONTENT_MODES: readonly CaptureContent[] = ['full', 'prompts_and_responses'];
+
+export function isCaptureContent(value: unknown): value is CaptureContent {
+  return CAPTURE_CONTENT_MODES.includes(value as CaptureContent);
+}
+
+/**
+ * The capture content a policy applies: `evidence.captureContent`, narrowed by
+ * HQ's signed value. HQ's `prompts_and_responses` cannot be loosened in the
+ * workspace file, and a workspace may narrow capture on its own.
+ */
+export function policyCaptureContent(policy: OrganizationPolicy): CaptureContent {
+  const local = (policy.evidence as unknown as { captureContent?: unknown }).captureContent;
+  const signedEvidence = policy.serverAuthorization?.policy?.evidence as unknown as { captureContent?: unknown } | undefined;
+  const signed = signedEvidence?.captureContent;
+  for (const value of [local, signed]) {
+    if (value !== undefined && !isCaptureContent(value)) {
+      throw new Error('captureContent must be full or prompts_and_responses.');
+    }
+  }
+  return local === 'prompts_and_responses' || signed === 'prompts_and_responses' ? 'prompts_and_responses' : 'full';
+}
+
+const SAFE_TOOL_NAME = /^[A-Za-z0-9_.:-]{1,80}$/;
+// Output of a shell command run from the prompt (`!` in Claude Code) or of a local slash command.
+const LOCAL_COMMAND_OUTPUT = /^\s*<(?:bash-stdout|bash-stderr|local-command-stdout|local-command-stderr)>/;
+// Context Codex adds as user text: the repository's AGENTS.md and the local environment.
+const PROVIDER_CONTEXT_TEXT = /^\s*(?:<environment_context>|<user_instructions>|<INSTRUCTIONS>|# AGENTS\.md instructions)/;
+
+function objectValue(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function textBlocks(content: unknown): string[] {
+  if (typeof content === 'string') return [content];
+  if (!Array.isArray(content)) return [];
+  return content.map(objectValue)
+    .filter((block) => block && ['text', 'input_text', 'output_text'].includes(String(block.type)) && typeof block.text === 'string')
+    .map((block) => block!.text as string);
+}
+
+/**
+ * The part of one provider record that `prompts_and_responses` capture keeps: a
+ * typed prompt or the assistant's text, and the names of the tool calls it made.
+ * Tool inputs and results (MCP included), reasoning, compaction summaries and
+ * every other field are left out.
+ */
+function promptAndResponseContent(native: Record<string, unknown>): Record<string, unknown> {
+  let role: unknown = null;
+  let text: string[] = [];
+  const toolNames: string[] = [];
+  const message = objectValue(native.message);
+  const payload = objectValue(native.payload);
+  if (message && (native.type === 'user' || native.type === 'assistant')) {
+    // Claude Code: tool results arrive as user records; their blocks are not text blocks.
+    role = message.role ?? native.type;
+    if (native.isCompactSummary !== true && native.isMeta !== true) text = textBlocks(message.content);
+    if (Array.isArray(message.content)) {
+      for (const block of message.content.map(objectValue)) {
+        if (block && /tool_use$/.test(String(block.type))) toolNames.push(String(block.name));
+      }
+    }
+  } else if (payload && native.type === 'response_item') {
+    // Codex: messages and tool calls are response items.
+    if (payload.type === 'message') {
+      role = payload.role;
+      text = textBlocks(payload.content);
+    }
+    if (payload.type === 'function_call' || payload.type === 'custom_tool_call') toolNames.push(String(payload.name));
+    if (payload.type === 'local_shell_call') toolNames.push('local_shell');
+    if (payload.type === 'web_search_call') toolNames.push('web_search');
+  } else if (payload && native.type === 'event_msg' && typeof payload.message === 'string') {
+    role = payload.type === 'user_message' ? 'user' : payload.type === 'agent_message' ? 'assistant' : null;
+    text = [payload.message];
+  }
+  text = text.filter((item) => item.trim() && !LOCAL_COMMAND_OUTPUT.test(item) && !PROVIDER_CONTEXT_TEXT.test(item));
+  const kept: Record<string, unknown> = { captureContent: 'prompts_and_responses' };
+  if ((role === 'user' || role === 'assistant') && text.length) {
+    kept.role = role;
+    kept.text = text.join('\n');
+  } else {
+    kept.contentOmitted = true;
+    kept.omissionReason = 'automatic_content_omission';
+  }
+  if (toolNames.length) {
+    const counts: Record<string, number> = {};
+    for (const name of toolNames) {
+      const safe = SAFE_TOOL_NAME.test(name) ? name : 'unknown';
+      counts[safe] = (counts[safe] ?? 0) + 1;
+    }
+    kept.omittedToolCalls = counts;
+  }
+  return kept;
+}
+
+/**
+ * One provider record as `captureContent` lets it leave the device, before
+ * redaction: whole under `full`, reduced to its prompt or reply under
+ * `prompts_and_responses`. Capsules and evidence responses both use it.
+ */
+export function captureContentRecord(native: unknown, captureContent: CaptureContent): unknown {
+  return captureContent === 'prompts_and_responses' ? promptAndResponseContent(objectValue(native) ?? {}) : native;
+}
+
 export function buildTrajectoryCapsule(input: {
   organizationId: string;
   deviceId: string;
@@ -489,6 +698,7 @@ export function buildTrajectoryCapsule(input: {
   activeSkillBundleVerifiedAt?: string | null;
   taskId?: string | null;
   captureProvenance?: TrajectoryCapsule['captureProvenance'];
+  segment?: { index: number };
 }): TrajectoryCapsule {
   assertPolicy(input.policy);
   const captureProvenance = input.captureProvenance ?? {
@@ -523,15 +733,26 @@ export function buildTrajectoryCapsule(input: {
     || verifiedAt! < activatedAt! || (expiresAt != null && verifiedAt! >= expiresAt))) {
     throw new Error('Active skill bundle must be verified inside its authorization window before task execution.');
   }
+  const segment = input.segment;
+  if (segment && (!Number.isSafeInteger(segment.index) || segment.index < 0 || segment.index > MAXIMUM_SEGMENT_INDEX)) {
+    throw new Error(`Trajectory segment index must be an integer from 0 to ${MAXIMUM_SEGMENT_INDEX}.`);
+  }
   const stats: RedactionStats = {
     classes: new Set(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0,
   };
-  const trajectoryId = deterministicUuid(`${input.organizationId}:${input.deviceId}:${input.workspaceId}:${input.session.provider}:${input.session.sessionId}`);
-  const pseudonymousSessionId = sha256(`${input.organizationId}:${input.workspaceId}:${input.session.provider}:${input.session.sessionId}`);
+  const sessionIdentity = `${input.organizationId}:${input.deviceId}:${input.workspaceId}:${input.session.provider}:${input.session.sessionId}`;
+  const trajectoryId = deterministicUuid(segment ? `${sessionIdentity}:segment:${segment.index}` : sessionIdentity);
+  const sessionPseudonym = sha256(`${input.organizationId}:${input.workspaceId}:${input.session.provider}:${input.session.sessionId}`);
+  // HQ keeps one trajectory per pseudonymous session, so each segment carries the
+  // session pseudonym plus its index: the prefix relates the segments to one another.
+  const pseudonymousSessionId = segment
+    ? `${sessionPseudonym}:segment:${String(segment.index).padStart(6, '0')}` : sessionPseudonym;
   const seen = new Set<string>();
   const events: AgentEvent[] = [];
   const excludedClasses = new Set<string>();
   const mode = disclosureMode(input.policy);
+  const captureContent = policyCaptureContent(input.policy);
+  if (captureContent === 'prompts_and_responses') stats.classes.add('automatic_content_omission');
   let automaticInputBytes = 0;
   let automaticOutputBytes = 0;
   for (const [index, record] of input.session.records.entries()) {
@@ -543,8 +764,10 @@ export function buildTrajectoryCapsule(input: {
     }
     const redactedNative = excludedPath
       ? { contentOmitted: true, omissionReason: 'configured_excluded_path' }
-      : redactValue(record.native, stats, '', {
+      : redactValue(captureContentRecord(record.native, captureContent), stats, '', {
         pseudonymizeIdentity: input.policy.evidence.pseudonymizeIdentity,
+        replaceSecretFieldNames: true,
+        redactTokenCredentials: true,
       });
     const payload: Record<string, unknown> & { recordBytes: number } = {
       nativeKind: mode === 'customer_authorized_content' ? safeSourceKind(record) : recordKind,
@@ -669,6 +892,11 @@ export function buildTrajectoryCapsule(input: {
   const serializedBytes = () => Buffer.byteLength(canonicalize({
     ...base, capsuleHash: `sha256:${'0'.repeat(64)}`,
   }));
+  // A segment is a complete record range or nothing: the caller chooses a
+  // smaller range instead of receiving a collapsed partial capsule.
+  if (segment && serializedBytes() > input.policy.evidence.maximumCapsuleBytes) {
+    throw new Error(TRAJECTORY_SEGMENT_TOO_LARGE);
+  }
   while (serializedBytes() > input.policy.evidence.maximumCapsuleBytes && base.events.length > 1) {
     base.events.shift();
     base.events.forEach((event, index) => { event.sequence = index; });
@@ -693,6 +921,12 @@ export function buildTrajectoryCapsule(input: {
     throw new Error('Trajectory capsule metadata cannot fit the organization maximumCapsuleBytes policy.');
   }
   return { ...base, capsuleHash: trajectoryCapsuleHash(base as Omit<TrajectoryCapsule, 'capsuleHash'>) };
+}
+
+/** Reads the session pseudonym and segment index back from a segment capsule's sessionId. */
+export function trajectorySegmentSessionLink(sessionId: string): { sessionId: string; index: number } | null {
+  const match = /^(sha256:[a-f0-9]{64}):segment:(\d{6})$/.exec(sessionId);
+  return match ? { sessionId: match[1]!, index: Number(match[2]) } : null;
 }
 
 export { redactValue };

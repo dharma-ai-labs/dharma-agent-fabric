@@ -13,9 +13,10 @@ import {
   validateTrustedServerSigningKeysetContract, verifyCanonicalObject, verifyInitialServerSigningKeyset,
   type ProviderCapability, type ProviderId, type TrustedServerSigningKeyset,
 } from '@dharma-ai-labs/agent-fabric-contracts';
-import { buildTrajectoryCapsule, containsDisallowedLocalPath, redactValue, referencesExcludedPath, trajectoryCapsuleHash, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
+import { buildTrajectoryCapsule, captureContentRecord, containsDisallowedLocalPath, isCaptureContent, policyCaptureContent, redactValue, referencesExcludedPath, trajectoryCapsuleHash, trajectorySegmentSessionLink, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import { assertPolicy, loadOrganizationPolicy, verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
-import { agyAdapter, claudeAdapter, codexAdapter, hermesAdapter, providerAdapters, providerExecutionRecords, providerLaunch, providerProcessEnvironment, type ProviderSession } from '@dharma-ai-labs/agent-fabric-provider-adapters';
+import { agyAdapter, claudeAdapter, codexAdapter, hermesAdapter, listProviderSessionFiles, providerAdapters, providerExecutionRecords, providerLaunch, providerProcessEnvironment, providerSessionId, sessionWorkspaceQualified, type ProviderSession } from '@dharma-ai-labs/agent-fabric-provider-adapters';
+import { RELAY_SESSION_CAPTURE_TICK_MS, assertSessionSegmentUploadAvailable, captureSessionSegments, relaySessionCaptureBlocked, relaySessionCaptureSettings, isDefinitiveSecretDisclosureRejection, sessionFailureDetail, type SessionSegmentCaptureReport } from './sessionSegmentCapture.js';
 import {
   AgentFabricClient, beginEnrollment, loadDeviceIdentity, loadOrCreateDeviceIdentity, normalizeHqUrl, pollEnrollment,
   assertDeviceEnrollmentAnchorAbsent, deleteActiveSkillAuthorizationAnchor, loadActiveSkillAuthorizationAnchor, loadDeviceEnrollmentAnchor, saveActiveSkillAuthorizationAnchor,
@@ -50,7 +51,7 @@ import { currentRepositoryRelayFailure, repositoryRelayObservationReady, runRegi
   selectRepositoryRelayRegistrations, serializeRelayWork, waitForRelayRefresh,
   repositoryRelayFailureReceipt, repositoryRelayTimestampMs, retrySigningControlBusy, withRepositoryRelayStage,
   appendRepositoryRelayFailureHistory, currentRepositoryRelayFailureHistory, recentRepositoryRelayFailure,
-  type RepositoryRelayFailureHistory, type RepositoryRelayObservation } from './repositoryRelaySupervisor.js';
+  isolateRelayEvidenceStage, type RepositoryRelayFailureHistory, type RepositoryRelayObservation } from './repositoryRelaySupervisor.js';
 import { relayOpenFailureRemedyForHost } from './relayOpenFailure.js';
 import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, enableRelayAutostart, inspectOwnedRelayAutostart, relayAutostartStatus, relayAutostartTelemetry, startRelayAutostart, startupPreflightFailure, stopRelayAutostart } from './relayAutostart.js';
 import { runOwnedContainerEntrypoint, inspectOwnedContainerStartup, readContainerProcessIdentity } from './containerRelayLifecycle.js';
@@ -546,6 +547,8 @@ export async function syncPendingRetentionCapsules(
   fabric: AgentFabricClient,
   policy: OrganizationPolicy,
   workspaceId: string,
+  // Only segment capture passes this, with HQ's answer from its own refresh.
+  options: { sessionSegmentUpload?: 'available' } = {},
 ): Promise<number> {
   // The caller must obtain this policy from an authoritative control-plane
   // refresh. An expired policy pauses the queue instead of mutating it.
@@ -559,6 +562,10 @@ export async function syncPendingRetentionCapsules(
     let matched = 0;
     for (const item of pending) {
       if (String(item.capsule.workspaceId || '') !== workspaceId) continue;
+      // A queued session segment waits, unchanged, for a drain that holds the
+      // segment upload answer. It is not counted, so the listing still advances.
+      if (options.sessionSegmentUpload !== 'available'
+        && trajectorySegmentSessionLink(String(item.capsule.sessionId || ''))) continue;
       matched += 1;
       if (item.capsule.trajectoryId !== item.trajectoryId || item.capsule.revision !== item.revision) {
         throw new Error('Pending trajectory capsule identity does not match its vault record.');
@@ -593,20 +600,26 @@ export async function syncPendingRetentionCapsules(
       const oversized = Buffer.byteLength(canonicalize(item.capsule)) > policy.evidence.maximumCapsuleBytes;
       const containsLocalPath = containsDisallowedLocalPath(item.capsule);
       const timeRangeInverted = capsuleTimeRangeInverted(item.capsule);
-      if (oversized || containsLocalPath || timeRangeInverted) {
+      // A revision HQ will not accept is retired only when the accepted head shows it was never stored and
+      // nothing newer was: a head that holds it marks it synced, and a conflicting head keeps it and fails.
+      const acceptedOrRetirable = async (): Promise<'accepted' | 'retirable'> => {
         const serverHead = acceptedTrajectoryHead(await fabric.getTrajectoryHead({
           trajectoryId: item.trajectoryId, workspaceId,
         }), item.trajectoryId);
         if (serverHead && serverHead.revision === item.revision
-          && serverHead.capsuleHash === item.capsule.capsuleHash) {
-          await vault.markCapsuleSynced(item.trajectoryId, item.revision);
-          synced += 1;
-          continue;
-        }
+          && serverHead.capsuleHash === item.capsule.capsuleHash) return 'accepted';
         if (serverHead ? serverHead.revision !== item.revision - 1
           || serverHead.capsuleHash !== item.capsule.previousRevisionHash
           : item.revision !== 1 || item.capsule.previousRevisionHash !== null) {
           throw new Error('Rejected pending trajectory revision conflicts with the accepted server head.');
+        }
+        return 'retirable';
+      };
+      if (oversized || containsLocalPath || timeRangeInverted) {
+        if (await acceptedOrRetirable() === 'accepted') {
+          await vault.markCapsuleSynced(item.trajectoryId, item.revision);
+          synced += 1;
+          continue;
         }
         await vault.discardPendingCapsuleSync(item.trajectoryId, item.revision,
           containsLocalPath ? 'local_path_disclosure_superseded'
@@ -622,9 +635,19 @@ export async function syncPendingRetentionCapsules(
         await reserveDailyContentUpload(item.capsule, policy);
         await fabric.syncTrajectory(item.capsule);
       } catch (error) {
-        if (!isDefinitiveSecretDisclosureRejection(error)) throw error;
-        await vault.discardPendingCapsuleSync(item.trajectoryId, item.revision, 'secret_disclosure_forbidden');
-        continue;
+        if (isDefinitiveSecretDisclosureRejection(error)) {
+          await vault.discardPendingCapsuleSync(item.trajectoryId, item.revision, 'secret_disclosure_forbidden');
+          continue;
+        }
+        // HQ will refuse this exact capsule on every retry, and it is first in the queue, so re-throwing
+        // would block every later capsule. Retire it with its server code; the raw evidence stays local.
+        const contractCode = definitiveCapsuleContractRejection(error);
+        if (!contractCode) throw error;
+        if (await acceptedOrRetirable() === 'retirable') {
+          await vault.discardPendingCapsuleSync(item.trajectoryId, item.revision, `server_contract_rejected:${contractCode}`);
+          process.stderr.write(`An unsent trajectory capsule rejected by HQ (${contractCode}) was retired from the upload queue. Encrypted raw evidence remains local and eligible sessions can be recaptured.\n`);
+          continue;
+        }
       }
       await vault.markCapsuleSynced(item.trajectoryId, item.revision);
       synced += 1;
@@ -639,6 +662,26 @@ export async function syncPendingRetentionCapsules(
 }
 
 async function refreshVerifiedWorkspacePolicyForTransmission(
+  policyPath: string,
+  workspaceId: string,
+  fabric: AgentFabricClient,
+) {
+  return (await refreshVerifiedWorkspacePolicyWithServerCapabilities(policyPath, workspaceId, fabric)).policy;
+}
+
+// Segment upload is HQ's answer in the registration of this same refresh. It is
+// never remembered: a rollback of the server change turns it back to unavailable.
+async function refreshWorkspacePolicyForSessionSegmentUpload(
+  policyPath: string,
+  workspaceId: string,
+  fabric: AgentFabricClient,
+) {
+  const { policy, serverCapabilities } = await refreshVerifiedWorkspacePolicyWithServerCapabilities(policyPath, workspaceId, fabric);
+  assertSessionSegmentUploadAvailable(serverCapabilities?.sessionSegmentUpload === 'available');
+  return policy;
+}
+
+async function refreshVerifiedWorkspacePolicyWithServerCapabilities(
   policyPath: string,
   workspaceId: string,
   fabric: AgentFabricClient,
@@ -660,8 +703,11 @@ async function refreshVerifiedWorkspacePolicyForTransmission(
     if (current.organizationId !== item.organizationId) {
       throw new Error('Workspace policy organization does not match registration.');
     }
-    await syncWorkspacePolicyHoldingRefreshLock(fabric, item, current.revision, true, providers, telemetry);
-    return loadVerifiedWorkspacePolicy(policyPath, workspaceId);
+    const response: Record<string, unknown> = await syncWorkspacePolicyHoldingRefreshLock(
+      fabric, item, current.revision, true, providers, telemetry);
+    const serverCapabilities = response.serverCapabilities && typeof response.serverCapabilities === 'object'
+      ? response.serverCapabilities as { sessionSegmentUpload?: unknown } : null;
+    return { policy: await loadVerifiedWorkspacePolicy(policyPath, workspaceId), serverCapabilities };
   });
 }
 
@@ -735,8 +781,10 @@ export function assertCapsuleAuthorizedByCurrentPolicy(capsule: Record<string, u
       event && typeof event === 'object' && !Array.isArray(event)
         ? String((event as Record<string, unknown>).skillBundleId || '') : ''
     )).filter(Boolean))];
+    const sessionId = String(capsule.sessionId || '');
     if (!isLocalProviderId(provider)
-      || !digest.test(String(capsule.sessionId || ''))
+      // A session segment carries the session pseudonym plus its index.
+      || !(digest.test(sessionId) || trajectorySegmentSessionLink(sessionId))
       || (signedTaskCapture
         ? !uuid.test(String(capsule.taskId || ''))
           || !digest.test(String(captureProvenance.taskReceiptHash || ''))
@@ -1607,6 +1655,9 @@ export function applyServerEvidencePolicy(
     || excludePaths.length < 1 || excludePaths.some((item) => !item || item.length > 200)) {
     throw new Error('Server workspace policy limits or revision are invalid.');
   }
+  if (grant.captureContent !== undefined && !isCaptureContent(grant.captureContent)) {
+    throw new Error('Server workspace policy captureContent is invalid.');
+  }
   const policy: OrganizationPolicy = {
     ...structuredClone(base),
     schema: 'dharma.organization-policy/v2',
@@ -1623,6 +1674,8 @@ export function applyServerEvidencePolicy(
       maximumExpansionBytes,
       excludePaths,
       pseudonymizeIdentity: true,
+      // HQ's narrower setting replaces a local one; a narrower workspace setting is kept.
+      ...(grant.captureContent === 'prompts_and_responses' ? { captureContent: 'prompts_and_responses' as const } : {}),
     },
     serverAuthorization: envelope as OrganizationPolicy['serverAuthorization'],
   };
@@ -1756,7 +1809,7 @@ export function taskResponsePreview(receipt: TaskReceipt) {
   const selected = candidates.at(-1);
   if (!selected) return null;
   const stats: RedactionStats = { classes: new Set(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 };
-  const redacted = String(redactValue(selected, stats));
+  const redacted = String(redactValue(selected, stats, '', { redactTokenCredentials: true }));
   return {
     text: redacted.slice(0, 8_000),
     truncated: redacted.length > 8_000,
@@ -1990,11 +2043,15 @@ function bootstrapEvidenceErrorCode(error: unknown): string {
   return candidate || 'evidence_capture_failed';
 }
 
-function isDefinitiveSecretDisclosureRejection(error: unknown): boolean {
-  return isDefinitiveAgentFabricRejection(error)
-    && /^policy_boundary:\s*secret_disclosure_forbidden(?:\s|\.|$)/.test(
-      String((error as Error).message),
-    );
+// HQ's capsule validator codes. A definitive one means the server will never accept this exact capsule.
+const CAPSULE_CONTRACT_REJECTION_CODES: ReadonlySet<string> = new Set([
+  'invalid_trajectory_capsule', 'automatic_capsule_content_forbidden',
+]);
+
+function definitiveCapsuleContractRejection(error: unknown): string | null {
+  if (!isDefinitiveAgentFabricRejection(error)) return null;
+  const code = (error as { serverCode?: unknown }).serverCode;
+  return typeof code === 'string' && CAPSULE_CONTRACT_REJECTION_CODES.has(code) ? code : null;
 }
 
 export function publishedPackageCanDeferSecretEvidence(
@@ -4806,6 +4863,120 @@ async function capture(flags: Map<string, string | boolean>, batch = false): Pro
   } finally { await vault.close(); }
 }
 
+type SegmentCaptureFabric = AgentFabricClient & {
+  getTrajectoryHead(body: { trajectoryId: string; workspaceId: string }): Promise<Record<string, unknown>>;
+};
+
+// Segmented capture of whole long sessions. Without a vault and client it only
+// plans: nothing is written, uploaded or recorded in the segment ledger.
+async function captureWorkspaceSessionSegments(input: {
+  workspace: WorkspaceRecord; organizationId: string; deviceId: string; policy: OrganizationPolicy;
+  provider: 'claude' | 'codex'; roots?: string[]; sessionIds?: string[] | null; since?: Date | null;
+  maximumSessions: number; idleMinutes: number; maximumUploadBytes?: number; maximumRecordBytes?: number;
+  deadline?: number; sourceClass: 'provider_discovery' | 'explicit_import';
+  vault: Awaited<ReturnType<typeof openBootstrapVault>> | null; fabric: SegmentCaptureFabric | null;
+}): Promise<SessionSegmentCaptureReport> {
+  const allowed = input.sessionIds ? new Set(input.sessionIds) : null;
+  const sources: Array<{ path: string; modifiedAt: Date }> = [];
+  for (const file of await listProviderSessionFiles(input.provider, input.roots)) {
+    if (sources.length >= input.maximumSessions) break;
+    if (input.since && file.modifiedAt < input.since) continue;
+    if (allowed && !allowed.has(providerSessionId(input.provider, file.path))) continue;
+    if (!await sessionWorkspaceQualified(input.provider, file.path, input.workspace.path)) continue;
+    sources.push(file);
+  }
+  sources.sort((left, right) => left.modifiedAt.getTime() - right.modifiedAt.getTime());
+  const { vault, fabric, policy } = input;
+  const workspaceId = input.workspace.workspaceId;
+  return captureSessionSegments({
+    organizationId: input.organizationId, deviceId: input.deviceId, workspaceId, workspacePath: input.workspace.path,
+    provider: input.provider, sources: sources.map((source) => source.path), policy,
+    ledgerRoot: resolve(dharmaHome(), 'evidence', 'session-segments'), sourceClass: input.sourceClass,
+    idleMinutes: input.idleMinutes, maximumUploadBytes: input.maximumUploadBytes, maximumRecordBytes: input.maximumRecordBytes,
+    deadline: input.deadline,
+    validate: async (capsule) => {
+      const validation = await validateContract(resolve(import.meta.dirname, 'schemas'), trajectoryCapsuleSchemaId(capsule), capsule);
+      if (!validation.ok) throw new Error(`Trajectory capsule failed schema validation: ${JSON.stringify(validation.errors)}`);
+    },
+    store: vault && fabric ? {
+      commit: (item) => vault.commitCapture({
+        raw: { plaintext: item.raw, kind: 'raw-provider-turn', expectedContentId: item.rawContentId },
+        capsule: {
+          plaintext: Buffer.from(JSON.stringify(item.capsule)), trajectoryId: item.capsule.trajectoryId,
+          revision: item.capsule.revision, capsuleHash: item.capsule.capsuleHash,
+        },
+        session: {
+          sessionId: item.localSessionId, provider: input.provider, workspaceId,
+          sourceLocator: item.sourcePath, status: item.capsule.coverage.state, observedAt: item.observedAt,
+        },
+      }).then(() => undefined),
+      head: async (capsule) => acceptedTrajectoryHead(await fabric.getTrajectoryHead({
+        trajectoryId: capsule.trajectoryId, workspaceId,
+      }), capsule.trajectoryId),
+      sync: async (capsule) => {
+        await vault.queueCapsuleSync(capsule.trajectoryId, capsule.revision);
+        try {
+          await reserveDailyContentUpload(capsule as unknown as Record<string, unknown>, policy);
+          await fabric.syncTrajectory(capsule);
+        } catch (error) {
+          if (isDefinitiveSecretDisclosureRejection(error)) {
+            await vault.discardPendingCapsuleSync(capsule.trajectoryId, capsule.revision, 'secret_disclosure_forbidden');
+          }
+          throw error;
+        }
+        await vault.markCapsuleSynced(capsule.trajectoryId, capsule.revision);
+      },
+    } : undefined,
+  });
+}
+
+async function captureSegments(flags: Map<string, string | boolean>): Promise<Output> {
+  const provider = required(flags, 'provider');
+  if (provider !== 'claude' && provider !== 'codex') throw new Error('Segmented capture supports the claude and codex providers.');
+  const workspacePath = await realpath(required(flags, 'workspace'));
+  const policyPath = required(flags, 'policy');
+  const root = flags.get('source-root');
+  const sinceFlag = flags.get('since');
+  const since = typeof sinceFlag === 'string' ? new Date(sinceFlag) : null;
+  if (since && !Number.isFinite(since.getTime())) throw new Error('--since must be an ISO 8601 timestamp.');
+  const device = JSON.parse(await readFile(configPath(), 'utf8')) as DeviceConfig;
+  const registered = selectDeviceWorkspace(await registry(), {
+    organizationId: device.organizationId, deviceId: device.deviceId, path: workspacePath,
+  });
+  if (!registered) throw new Error('Workspace is not registered locally. Run dharma workspace add.');
+  let policy = await loadVerifiedWorkspacePolicy(policyPath, registered.workspaceId);
+  const fabric = flags.has('sync') ? await client() as SegmentCaptureFabric : null;
+  if (fabric && (fabric.config.organizationId !== device.organizationId || fabric.config.deviceId !== device.deviceId)) {
+    throw new Error('The enrolled device changed during evidence capture. Retry from the current device home.');
+  }
+  // HQ answers on every --sync run; a refusal stops before the vault or any upload.
+  if (fabric) policy = await refreshWorkspacePolicyForSessionSegmentUpload(policyPath, registered.workspaceId, fabric);
+  const vault = fabric ? await openBootstrapVault({ root: resolve(dharmaHome(), 'vault'), rawLocalDays: rawLocalRetentionDays(policy) }) : null;
+  try {
+    if (vault && fabric) {
+      await syncPendingRetentionCapsules(vault, fabric, policy, registered.workspaceId, { sessionSegmentUpload: 'available' });
+    }
+    const report = await captureWorkspaceSessionSegments({
+      workspace: registered, organizationId: device.organizationId, deviceId: device.deviceId, policy, provider,
+      roots: typeof root === 'string' ? [root] : undefined,
+      sessionIds: await readSessionAllowlist(flags),
+      since: since ?? (flags.has('lookback-hours')
+        ? new Date(Date.now() - boundedInteger(flags.get('lookback-hours'), 24, 1, 8_760, '--lookback-hours') * 3_600_000) : null),
+      maximumSessions: boundedInteger(flags.get('maximum-sessions'), 20, 1, 1_000, '--maximum-sessions'),
+      idleMinutes: boundedInteger(flags.get('idle-minutes'), 30, 0, 10_080, '--idle-minutes'),
+      maximumUploadBytes: flags.has('maximum-upload-bytes')
+        ? boundedInteger(flags.get('maximum-upload-bytes'), 1, 1, Number.MAX_SAFE_INTEGER, '--maximum-upload-bytes') : undefined,
+      maximumRecordBytes: flags.has('maximum-record-bytes')
+        ? boundedInteger(flags.get('maximum-record-bytes'), 16_777_216, 4_096, 67_108_864, '--maximum-record-bytes') : undefined,
+      sourceClass: typeof root === 'string' ? 'explicit_import' : 'provider_discovery',
+      vault, fabric,
+    });
+    const output = flags.get('output');
+    if (typeof output === 'string') await writeFile(resolve(output), `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 });
+    return report;
+  } finally { await vault?.close(); }
+}
+
 async function evidencePreview(flags: Map<string, string | boolean>): Promise<Output> {
   const workspace = await realpath(required(flags, 'workspace'));
   const provider = required(flags, 'provider');
@@ -7299,6 +7470,22 @@ type EvidenceRequest = {
   signature: string;
 };
 
+/**
+ * The redacted lines an evidence response sends for the requested records.
+ * `prompts_and_responses` reduces each record as a capsule does, so a response
+ * never carries tool or MCP content the capsule left out. Secret field names
+ * and their values are replaced as in a capsule.
+ */
+export function evidenceExpansionContent(sourceRecords: unknown[], policy: OrganizationPolicy, stats: RedactionStats): string {
+  const captureContent = policyCaptureContent(policy);
+  if (captureContent === 'prompts_and_responses') stats.classes.add('automatic_content_omission');
+  return sourceRecords.map((record) => redactValue(captureContentRecord(record, captureContent), stats, '', {
+    pseudonymizeIdentity: policy.evidence.pseudonymizeIdentity,
+    replaceSecretFieldNames: true,
+    redactTokenCredentials: true,
+  })).map((record) => JSON.stringify(record)).join('\n');
+}
+
 async function processEvidenceRequest(
   fabric: AgentFabricClient,
   policy: Awaited<ReturnType<typeof loadOrganizationPolicy>>,
@@ -7409,9 +7596,7 @@ async function processEvidenceRequest(
           excluded.push({ contentId: selector.contentId, reasonCode: 'configured_excluded_path' });
           continue;
         }
-        const redactedValue = sourceRecords.map((record) => redactValue(record, stats, '', {
-          pseudonymizeIdentity: policy.evidence.pseudonymizeIdentity,
-        })).map((record) => JSON.stringify(record)).join('\n');
+        const redactedValue = evidenceExpansionContent(sourceRecords, policy, stats);
         const redacted = Buffer.from(redactedValue, 'utf8');
         if (redacted.byteLength === 0) {
           excluded.push({ contentId: selector.contentId, reasonCode: 'redacted_empty' });
@@ -9337,6 +9522,7 @@ async function recordRepositoryRelayFailure(event: RepositoryRelayObservation, b
 async function relayStart(flags: Map<string, string | boolean>,
   startup: { workspaceId: string | null; leased: boolean } = { workspaceId: null, leased: false }): Promise<Output> {
   const anchor = resolve(required(flags, 'policy'));
+  relaySessionCaptureSettings(flags);
   const config = await readDeviceConfig();
   if (!config) throw new Error('Relay requires current enrollment.');
   const declared = await loadOrganizationPolicy(anchor);
@@ -9365,6 +9551,19 @@ async function relayStart(flags: Map<string, string | boolean>,
       .then(value => ({ relayPidMtimeMs: value.mtimeMs, relayPidCtimeMs: value.ctimeMs }))
       .catch(() => null);
     const diagnosticWriters = new Map<string, ReturnType<typeof serializeRelayWork>>();
+    // A loop failure, or an evidence failure the loop isolated, goes to that workspace's failure history.
+    const recordRelayFailure = async (event: RepositoryRelayObservation) => {
+      if (event.code !== 'repository_relay_failed' || !event.workspaceId || !UUID_PATTERN.test(event.workspaceId)) return;
+      const pidState = await relayPidState;
+      if (!pidState) return;
+      let writer = diagnosticWriters.get(event.workspaceId);
+      if (!writer) {
+        writer = serializeRelayWork();
+        diagnosticWriters.set(event.workspaceId, writer);
+      }
+      await writer(() => recordRepositoryRelayFailure(event, { organizationId: config.organizationId,
+        deviceId: config.deviceId, pid: process.pid, ...pidState }));
+    };
     await runRegisteredRepositoryRelays({ signal: controller.signal, list: async () => {
       const currentConfig = await readDeviceConfig();
       if (currentConfig?.organizationId !== config.organizationId || currentConfig.deviceId !== config.deviceId) {
@@ -9373,20 +9572,10 @@ async function relayStart(flags: Map<string, string | boolean>,
       const records = JSON.parse(await readFile(workspaceRegistryPath(), 'utf8')) as WorkspaceRecord[];
       if (!Array.isArray(records)) throw new Error('Invalid workspace registry.');
       return selectRepositoryRelayRegistrations(records, config, loadOrganizationPolicy);
-    }, run: (row, signal) => relayWorkspaceLoop(new Map([...flags, ['policy', row.policyPath]]), signal, serialized),
+    }, run: (row, signal) => relayWorkspaceLoop(new Map([...flags, ['policy', row.policyPath]]), signal, serialized, recordRelayFailure),
     observe: async event => {
       process.stderr.write(`${JSON.stringify({ event: 'repository_relay', ...event })}\n`);
-      if (event.code === 'repository_relay_failed' && event.workspaceId && UUID_PATTERN.test(event.workspaceId)) {
-        const pidState = await relayPidState;
-        if (!pidState) return;
-        let writer = diagnosticWriters.get(event.workspaceId);
-        if (!writer) {
-          writer = serializeRelayWork();
-          diagnosticWriters.set(event.workspaceId, writer);
-        }
-        await writer(() => recordRepositoryRelayFailure(event, { organizationId: config.organizationId,
-          deviceId: config.deviceId, pid: process.pid, ...pidState }));
-      }
+      await recordRelayFailure(event);
     } });
     return { ok: true, stopped: true };
   } finally {
@@ -9411,7 +9600,8 @@ async function relayStartWithFailureReceipt(flags: Map<string, string | boolean>
 }
 
 async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: AbortSignal,
-  serialized: ReturnType<typeof serializeRelayWork>): Promise<Output> {
+  serialized: ReturnType<typeof serializeRelayWork>,
+  recordStageFailure?: (event: RepositoryRelayObservation) => Promise<void>): Promise<Output> {
   signal.throwIfAborted();
   const policyPath = resolve(required(flags, 'policy'));
   const declaredPolicy = await loadOrganizationPolicy(policyPath);
@@ -9443,6 +9633,10 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
     () => refreshVerifiedWorkspacePolicyForTransmission(policyPath, canonicalWorkspace.workspaceId, fabric));
   const leaseSeconds = Number(flags.get('lease-seconds') || 120);
   const pollMs = Math.min(Math.max(Number(flags.get('poll-seconds') || 3), 1), 60) * 1_000;
+  const sessionCapture = relaySessionCaptureSettings(flags);
+  let nextSessionCaptureAt = 0;
+  let sessionSegmentsSynced = 0;
+  let sessionCaptureFailures = 0;
   let stopping = signal.aborted;
   let stopPreparation: (() => void) | undefined;
   const stop = () => { stopping = true; stopPreparation?.(); };
@@ -9454,6 +9648,7 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
   let nextPolicyRefreshAt = 0;
   let lastPollReceiptAt = 0;
   let evidencePolicyFresh = false;
+  let nextEvidenceSyncAt = 0;
   const repositorySourceWatcher = new RepositorySourceWatcher();
   const blockedRepositorySourceRetry = new BlockedRepositorySourceRetry();
   let repositorySourceBaselineAvailable = true;
@@ -9694,8 +9889,10 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
         } catch { repositorySourceFailures += 1; }
       }
       let evidenceRequestId: string | undefined;
-      if (canonicalWorkspace.accessMode !== 'knowledge_only' && evidencePolicyFresh && !stopping) {
-        const evidenceCycle = await withRepositoryRelayStage('evidence_sync', async () => {
+      if (canonicalWorkspace.accessMode !== 'knowledge_only' && evidencePolicyFresh && !stopping
+        && Date.now() >= nextEvidenceSyncAt) {
+        // A failed evidence pass is logged and retried after a back-off; the task poll below still runs.
+        const isolated = await isolateRelayEvidenceStage(() => withRepositoryRelayStage('evidence_sync', async () => {
           const synced = await withRepositoryRelayStage('pending_capsule_sync', () =>
             deferUnavailableRelayRetention(() => syncPendingRetentionCapsules(
               vault, fabric, policy, canonicalWorkspace.workspaceId)));
@@ -9707,13 +9904,66 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
             synced: synced.value,
             evidenceRequestId: typeof evidence.value.requestId === 'string' ? evidence.value.requestId : undefined,
           } };
-        });
-        if (evidenceCycle.state === 'deferred') {
+        }), { signal, report: failure => {
+          process.stderr.write(`${JSON.stringify({ event: 'relay_evidence_sync_failed',
+            workspaceId: canonicalWorkspace.workspaceId, ...failure })}\n`);
+        }, workspaceId: canonicalWorkspace.workspaceId, record: recordStageFailure });
+        const evidenceCycle = isolated.state === 'completed' ? isolated.value : null;
+        if (!evidenceCycle) {
+          // Tasks keep polling every pass; evidence is tried again after a minute.
+          nextEvidenceSyncAt = Date.now() + 60_000;
+        } else if (evidenceCycle.state === 'deferred') {
           evidencePolicyFresh = false;
         } else {
           trajectorySyncsCompleted += evidenceCycle.value.synced;
           evidenceRequestId = evidenceCycle.value.evidenceRequestId;
           if (evidenceRequestId) evidenceResponsesCompleted += 1;
+        }
+      }
+      // Opt-in (`--capture-sessions`): on its timer, new long sessions in this
+      // workspace become segmented trajectories without a manual command.
+      if (sessionCapture.enabled && canonicalWorkspace.accessMode !== 'knowledge_only' && evidencePolicyFresh
+        && !stopping && Date.now() >= nextSessionCaptureAt) {
+        nextSessionCaptureAt = Date.now() + sessionCapture.intervalMs;
+        try {
+          // HQ answers in this tick's own refresh; a refusal is logged and the relay keeps running.
+          policy = await refreshWorkspacePolicyForSessionSegmentUpload(policyPath, canonicalWorkspace.workspaceId, fabric);
+          const blocked = relaySessionCaptureBlocked(sessionCapture, policy);
+          if (blocked) throw new Error(blocked);
+          // Re-read on every tick, so sessions listed after a preview are picked up.
+          const sessionIds = sessionCapture.sessionIdsFile
+            ? await readSessionAllowlist(new Map([['session-ids-file', sessionCapture.sessionIdsFile]])) : null;
+          // Capture holds the task lock, so one tick is bounded in time. A tick that
+          // runs out continues on the next loop pass, after a task poll.
+          const deadline = Date.now() + RELAY_SESSION_CAPTURE_TICK_MS;
+          await serialized(async () => {
+            // Segments left queued by an earlier tick are sent only under this tick's answer.
+            await syncPendingRetentionCapsules(vault, fabric, policy, canonicalWorkspace.workspaceId,
+              { sessionSegmentUpload: 'available' });
+            for (const provider of sessionCapture.providers) {
+              if (stopping) return;
+              const report = await captureWorkspaceSessionSegments({
+                workspace: canonicalWorkspace, organizationId: fabric.config.organizationId, deviceId: fabric.config.deviceId,
+                policy, provider, sessionIds, since: new Date(Date.now() - sessionCapture.lookbackHours * 3_600_000),
+                maximumSessions: 50, idleMinutes: sessionCapture.idleMinutes, sourceClass: 'provider_discovery',
+                deadline, vault, fabric: fabric as SegmentCaptureFabric,
+              });
+              sessionSegmentsSynced += report.segments.filter((segment) => segment.outcome === 'synced').length;
+              const failed = report.sessions.filter((session) => session.failure)
+                .map(({ sessionId, failure, httpStatus }) => ({ sessionId, failure, ...(httpStatus ? { httpStatus } : {}) }));
+              sessionCaptureFailures += failed.length;
+              if (failed.length || (report.stoppedReason && report.stoppedReason !== 'time_budget_exhausted')) {
+                process.stderr.write(`${JSON.stringify({ event: 'relay_session_capture', workspaceId: canonicalWorkspace.workspaceId,
+                  provider, stoppedReason: report.stoppedReason, failed })}\n`);
+              }
+              if (report.stoppedReason === 'time_budget_exhausted') nextSessionCaptureAt = 0;
+              if (report.stoppedReason) return;
+            }
+          });
+        } catch (error) {
+          sessionCaptureFailures += 1;
+          process.stderr.write(`${JSON.stringify({ event: 'relay_session_capture_failed', workspaceId: canonicalWorkspace.workspaceId,
+            ...sessionFailureDetail(error) })}\n`);
         }
       }
       const result = await withRepositoryRelayStage('task_poll', () => serialized(async () => {
@@ -9847,6 +10097,7 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
     ok: true, stopped: true, tasksCompleted, taskTrajectoriesRecovered,
     lastProviderFailureCategory,
     evidenceResponsesCompleted, trajectorySyncsCompleted,
+    ...(sessionCapture.enabled ? { sessionSegmentsSynced, sessionCaptureFailures } : {}),
     repositorySourceCandidates, repositorySourceFailures, repositorySourceState,
     skillPreparationsCompleted, skillPreparationFailures, skillActivationsCompleted, skillActivationFailures,
     skillActivationFailuresByProvider,
@@ -10162,6 +10413,7 @@ export async function run(argv: string[], captureContext?: AssignedCaptureComman
   if (command === 'workspace' && subcommand === 'sync') return workspaceSync(flags, positional.slice(2));
   if (command === 'capture' || (command === 'evidence' && subcommand === 'capture')) return capture(flags);
   if (command === 'evidence' && subcommand === 'capture-batch') return capture(flags, true);
+  if (command === 'evidence' && subcommand === 'capture-segments') return captureSegments(flags);
   if (command === 'evidence' && subcommand === 'preview') return evidencePreview(flags);
   if (command === 'evidence' && subcommand === 'sync') return evidenceSync(flags);
   if (command === 'evidence' && subcommand === 'run-request') return runOneEvidenceRequest(flags);
