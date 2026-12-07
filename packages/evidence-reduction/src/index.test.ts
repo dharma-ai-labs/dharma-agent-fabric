@@ -521,6 +521,42 @@ test('outbound reduction scans long separator runs in linear time and still find
   assert.ok(kept.text.endsWith(' max_tokens=100 next_page_token=abc123'), 'counts and cursors after a long run are kept');
 });
 
+test('outbound reduction judges the whole assignment name, however long, in linear time', () => {
+  const stats = () => ({ classes: new Set<string>(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 });
+  const options = { replaceSecretFieldNames: true, redactTokenCredentials: true };
+  const reduce = (text: string) => (redactValue({ text }, stats(), '', options) as { text: string }).text;
+  // Names with no `_`, `-` or `.` before the suffix, longer than any fixed bound.
+  assert.equal(reduce(`export ${'A'.repeat(200)}TOKEN=plain-200-letter-name`).includes('plain-200-letter-name'), false,
+    'a 200-letter name ending in TOKEN loses its value');
+  assert.equal(reduce('azureStorageAccountPrimaryConnectionAccessKeyForBackupJobsNightlyRefreshToken=plain-camel-name')
+    .includes('plain-camel-name'), false, 'a long camel case name ending in Token loses its value');
+  assert.equal(reduce(`${'x'.repeat(100)}Password=plain-long-password`).includes('plain-long-password'), false,
+    'a long name ending in Password loses its value');
+  // The keep list is applied to the whole name, so a long prefix gives the same result as a short one.
+  for (const cursor of ['_next_page_token', '_page_token', '_sync_token', '_continuation_token']) {
+    const text = `export ${'A'.repeat(60)}${cursor}=abc123`;
+    assert.equal(reduce(text), text, `a cursor name ending in ${cursor} after a long prefix is kept`);
+  }
+  const shortName = reduce('export MY_NEXT_TOKEN=plain-short-next');
+  const longName = reduce(`export ${'A'.repeat(60)}_next_token=plain-long-next`);
+  assert.equal(shortName.includes('plain-short-next'), false, 'MY_NEXT_TOKEN is not the bare next_token cursor');
+  assert.equal(longName.includes('plain-long-next'), false, 'a long prefix before _next_token gives the same result');
+  const asKey = redactValue({ [`${'A'.repeat(60)}_next_token`]: 'plain-key-next' }, stats(), '', options) as Record<string, unknown>;
+  assert.equal(JSON.stringify(asKey).includes('plain-key-next'), false, 'the same name as a JSON key is redacted too');
+  // Linear time on a 256 KB name and on a 256 KB name-like run with no suffix.
+  const hugeName = `${'A'.repeat(256 * 1024)}TOKEN=plain-huge-name`;
+  let started = performance.now();
+  const hugeReduced = reduce(hugeName);
+  let elapsed = performance.now() - started;
+  assert.equal(hugeReduced.includes('plain-huge-name'), false, 'a 256 KB name ending in TOKEN loses its value');
+  assert.ok(elapsed < 1000, `a 256 KB name reduces in well under a second (took ${Math.round(elapsed)} ms)`);
+  const mixedRun = 'a-'.repeat(128 * 1024);
+  started = performance.now();
+  assert.equal(reduce(mixedRun), mixedRun, 'a long run of letters and dashes is left as it is');
+  elapsed = performance.now() - started;
+  assert.ok(elapsed < 1000, `a 256 KB run of letters and dashes reduces in well under a second (took ${Math.round(elapsed)} ms)`);
+});
+
 test('a capsule drops token values held in arrays, objects, acronym names and command strings', () => {
   const plainValues = ['plain-acronym-value', 'plain-array-value', 'plain-object-value', 'plain-command-value', 'plain-npmrc-value'];
   const native = { type: 'tool_use', name: 'Bash', input: {
