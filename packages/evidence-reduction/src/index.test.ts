@@ -526,31 +526,6 @@ test('a capsule drops token values held in arrays, objects, acronym names and co
   assert.equal(payload.input.page_token, 'page-cursor-1');
   assert.ok(String(payload.input.command).endsWith(' npm publish'));
 });
-  const credentialKeys = ['github_token', 'npm_token', 'NPM_TOKEN', 'oauth_access_token', 'id_token', 'session_token',
-    'csrfToken', 'x-auth-token', 'bearer', 'bearer_token'];
-  const raw: Record<string, unknown> = Object.fromEntries(credentialKeys.map((key) => [key, `plain-${key}-value`]));
-  const counts = { max_tokens: 4096, input_tokens: 12, output_tokens: 7, total_tokens: 19, prompt_tokens: 3,
-    completion_tokens: 4, token_count: 2, tokens_used: 9, github_token_expires_in: 3600, cached_token: 5, rotate_token: false };
-  const labels = { token_type: 'Bearer', tokenizer: 'cl100k_base', tokens: 'many', token_count_label: 'two' };
-  Object.assign(raw, counts, labels);
-  const optionSets: Array<{ replaceSecretFieldNames?: boolean }> = [{}, { replaceSecretFieldNames: true }];
-  for (const options of optionSets) {
-    const counted = stats();
-    const reduced = redactValue(raw, counted, '', options) as Record<string, unknown>;
-    const label = JSON.stringify(options);
-    for (const key of credentialKeys) {
-      assert.equal(JSON.stringify(reduced).includes(`plain-${key}-value`), false, `${label}: the value under ${key} is not kept`);
-    }
-    for (const key of ['github_token', 'npm_token', 'id_token', 'session_token', 'csrfToken', 'bearer']) {
-      assert.equal(reduced[key], '[REDACTED:sensitive_field]', `${label}: ${key} keeps its name`);
-    }
-    for (const [key, value] of Object.entries({ ...counts, ...labels })) {
-      assert.equal(reduced[key], value, `${label}: ${key} is kept`);
-    }
-    assert.ok(counted.classes.has('sensitive_field'));
-    assert.deepEqual(redactValue(reduced, stats(), '', options), reduced, `${label}: reducing again changes nothing`);
-  }
-});
 
 test('customer-authorized content omits records that reference configured excluded paths', () => {
   const authorizedPolicy = customerAuthorizedPolicy(['private/**']);

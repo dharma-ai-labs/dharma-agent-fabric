@@ -293,10 +293,7 @@ test('decoded JSON keys and nested values still exclude absolute paths and secre
 test('JSON and text that name tokens without a secret value are still packed, stored and loaded', async t => {
   const f = await fixture();
   t.after(() => rm(f.workspace, { recursive: true, force: true }));
-  await f.put('skills/review/SKILL.md', '# Review
-
-Run `export GITHUB_TOKEN=your-token` before publishing.
-');
+  await f.put('skills/review/SKILL.md', '# Review\n\nRun `export GITHUB_TOKEN=your-token` before publishing.\n');
   const companions: Record<string, string> = {
     'skills/review/references/pagination.json': JSON.stringify({ page_token: 'abc' }),
     'skills/review/references/form.json': JSON.stringify({ csrf_token: 'abc', id_token: 'sample' }),
