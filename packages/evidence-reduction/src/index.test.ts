@@ -278,6 +278,312 @@ test('customer-authorized content redacts every labeled-secret form rejected by 
   assert.equal(capsule.redactionReceipt.classes.includes('authorization'), true);
 });
 
+// Mirrors HQ's check on nativeProviderPayload in customer_authorized_content mode: any key
+// whose normalized name holds one of these segments is refused, whatever its value.
+const HQ_SECRET_FIELD = /(?:^|_)(?:authorization|proxy_authorization|cookie|set_cookie|password|passwd|secret|client_secret|api_key|access_token|refresh_token|auth_token|private_key|credential|aws_secret_access_key)(?:$|_)/i;
+
+function hqRefusedFields(value: unknown, name = 'nativeProviderPayload'): string[] {
+  if (Array.isArray(value)) return value.flatMap((item, index) => hqRefusedFields(item, `${name}[${index}]`));
+  if (!value || typeof value !== 'object') return [];
+  return Object.entries(value as Record<string, unknown>).flatMap(([key, child]) => {
+    const normalized = key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[-\s]+/g, '_').toLowerCase();
+    return HQ_SECRET_FIELD.test(normalized) ? [`${name}.${key}`] : hqRefusedFields(child, `${name}.${key}`);
+  });
+}
+
+test('customer-authorized content replaces secret field names so HQ accepts the capsule', () => {
+  const native = [
+    { type: 'tool_use', name: 'query_db', input: { db_password: 'synthetic-db-value', query: 'select 1', tokens: 5 } },
+    { type: 'tool_schema', name: 'vault_read', input_schema: { type: 'object', required: ['secret_id'], properties: {
+      secret_id: { type: 'string', description: 'Entry to read' }, secretName: { type: 'string' }, path: { type: 'string' },
+    } } },
+  ];
+  assert.deepEqual(native.flatMap((record) => hqRefusedFields(record)).length, 3, 'the raw records are what HQ refuses');
+  const capsule = buildTrajectoryCapsule({
+    organizationId: 'org_test', deviceId: 'device_test', workspaceId: 'workspace_test',
+    policy: customerAuthorizedPolicy(),
+    rawContentId: `sha256:${'6'.repeat(64)}`, rawBytes: 2_000,
+    session: {
+      provider: 'claude', sessionId: 'session_secret_field_names', sourcePath: '/private/session.jsonl', workspace: '/repo',
+      coverage: 'observed', startedAt: '2026-08-15T00:00:00.000Z', endedAt: '2026-08-15T00:00:02.000Z',
+      records: native.map((record, index) => ({
+        native: record, sourcePath: '/private/session.jsonl', line: index + 1, workspace: '/repo',
+        timestamp: `2026-08-15T00:00:0${index}.000Z`, kind: record.type,
+      })),
+    },
+  });
+  const payloads = capsule.events.map((event) => (event.payload as { nativeProviderPayload?: unknown }).nativeProviderPayload);
+  assert.equal(payloads.length, 2);
+  assert.deepEqual(payloads.flatMap((payload) => hqRefusedFields(payload)), []);
+  assert.equal(JSON.stringify(capsule).includes('synthetic-db-value'), false);
+  assert.equal(capsule.redactionReceipt.classes.includes('sensitive_field'), true);
+
+  const placeholder = /^redacted_field_[0-9a-f]{16}$/;
+  const call = payloads.find((payload) => (payload as { type?: string }).type === 'tool_use') as { input: Record<string, unknown> };
+  assert.equal(call.input.query, 'select 1');
+  assert.equal(call.input.tokens, 5);
+  const callSecrets = Object.keys(call.input).filter((key) => placeholder.test(key));
+  assert.equal(callSecrets.length, 1);
+  assert.equal(call.input[callSecrets[0]!], '[REDACTED:sensitive_field]');
+
+  const schema = payloads.find((payload) => (payload as { type?: string }).type === 'tool_schema') as {
+    name: string; input_schema: { type: string; required: string[]; properties: Record<string, unknown> } };
+  assert.equal(schema.name, 'vault_read');
+  assert.deepEqual(schema.input_schema.required, ['secret_id'], 'values that are not secrets are kept');
+  assert.deepEqual(schema.input_schema.properties.path, { type: 'string' });
+  const schemaSecrets = Object.keys(schema.input_schema.properties).filter((key) => placeholder.test(key));
+  assert.equal(schemaSecrets.length, 2, 'two secret field names in one object do not collide');
+  assert.equal(Object.keys(schema.input_schema.properties).length, 3);
+});
+
+test('secret field name replacement is deterministic and leaves other keys alone', () => {
+  const stats = () => ({ classes: new Set<string>(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 });
+  const raw = { apiKeyBackup: 'synthetic-key-value', 'client-secret': 'synthetic-secret-value', token: 'synthetic-token', name: 'build', count: 2 };
+  const options = { replaceSecretFieldNames: true };
+  const once = redactValue(raw, stats(), '', options) as Record<string, unknown>;
+  assert.deepEqual(redactValue(raw, stats(), '', options), once);
+  assert.deepEqual(redactValue(once, stats(), '', options), once, 'reducing again changes nothing');
+  assert.deepEqual(hqRefusedFields(once), []);
+  assert.equal(once.name, 'build');
+  assert.equal(once.count, 2);
+  // HQ accepts this name; only its value is redacted, as before.
+  assert.equal(once.token, '[REDACTED:sensitive_field]');
+  const replaced = Object.keys(once).filter((key) => /^redacted_field_[0-9a-f]{16}$/.test(key));
+  assert.equal(replaced.length, 2);
+  for (const key of replaced) assert.equal(once[key], '[REDACTED:sensitive_field]');
+  assert.equal(JSON.stringify(once).includes('synthetic-key-value'), false);
+  assert.equal(JSON.stringify(once).includes('synthetic-secret-value'), false);
+  // Without the option, reduction keeps key names: callers that only detect secrets see the same result as before.
+  assert.ok(Object.keys(redactValue(raw, stats()) as object).includes('apiKeyBackup'));
+});
+
+test('a plain string under a token-named key is redacted in a capsule; counts and token_type are kept', () => {
+  const plainValues = ['plain-github-value', 'plain-npm-value', 'plain-access-value'];
+  const native = { type: 'tool_use', name: 'publish', input: {
+    github_token: plainValues[0], npmToken: plainValues[1], access_token: plainValues[2],
+    token_type: 'Bearer', max_tokens: 1024, input_tokens: 12, tokens_used: 30, query: 'publish package',
+  } };
+  const capsule = buildTrajectoryCapsule({
+    organizationId: 'org_test', deviceId: 'device_test', workspaceId: 'workspace_test',
+    policy: customerAuthorizedPolicy(),
+    rawContentId: `sha256:${'7'.repeat(64)}`, rawBytes: 2_000,
+    session: {
+      provider: 'claude', sessionId: 'session_token_values', sourcePath: '/private/session.jsonl', workspace: '/repo',
+      coverage: 'observed', startedAt: '2026-08-15T00:00:00.000Z', endedAt: '2026-08-15T00:00:01.000Z',
+      records: [{ native, sourcePath: '/private/session.jsonl', line: 1, workspace: '/repo',
+        timestamp: '2026-08-15T00:00:00.000Z', kind: native.type }],
+    },
+  });
+  const encoded = JSON.stringify(capsule);
+  for (const value of plainValues) assert.equal(encoded.includes(value), false, `${value} is not sent`);
+  const payload = (capsule.events[0]!.payload as { nativeProviderPayload: { input: Record<string, unknown> } }).nativeProviderPayload;
+  assert.deepEqual(hqRefusedFields(payload), []);
+  // HQ accepts these names, so they are kept and only the value goes.
+  assert.equal(payload.input.github_token, '[REDACTED:sensitive_field]');
+  assert.equal(payload.input.npmToken, '[REDACTED:sensitive_field]');
+  assert.equal(payload.input.token_type, 'Bearer');
+  assert.equal(payload.input.max_tokens, 1024);
+  assert.equal(payload.input.input_tokens, 12);
+  assert.equal(payload.input.tokens_used, 30);
+  assert.equal(payload.input.query, 'publish package');
+  assert.equal(capsule.redactionReceipt.classes.includes('sensitive_field'), true);
+});
+
+test('outbound reduction redacts a string under any token-named key and leaves token counts and labels alone', () => {
+  const stats = () => ({ classes: new Set<string>(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 });
+  const credentialKeys = ['github_token', 'npm_token', 'NPM_TOKEN', 'oauth_access_token', 'id_token', 'session_token',
+    'csrfToken', 'x-auth-token', 'bearer', 'bearer_token'];
+  const raw: Record<string, unknown> = Object.fromEntries(credentialKeys.map((key) => [key, `plain-${key}-value`]));
+  const counts = { max_tokens: 4096, input_tokens: 12, output_tokens: 7, total_tokens: 19, prompt_tokens: 3,
+    completion_tokens: 4, token_count: 2, tokens_used: 9, github_token_expires_in: 3600, cached_token: 5, rotate_token: false };
+  const labels = { token_type: 'Bearer', tokenizer: 'cl100k_base', tokens: 'many', token_count_label: 'two' };
+  Object.assign(raw, counts, labels);
+  // The outbound reductions (capsules, evidence responses, exports, peer content) turn the token rule on.
+  const optionSets = [{ replaceSecretFieldNames: false, redactTokenCredentials: true },
+    { replaceSecretFieldNames: true, redactTokenCredentials: true }];
+  for (const options of optionSets) {
+    const counted = stats();
+    const reduced = redactValue(raw, counted, '', options) as Record<string, unknown>;
+    const label = JSON.stringify(options);
+    for (const key of credentialKeys) {
+      assert.equal(JSON.stringify(reduced).includes(`plain-${key}-value`), false, `${label}: the value under ${key} is not kept`);
+    }
+    for (const key of ['github_token', 'npm_token', 'id_token', 'session_token', 'csrfToken', 'bearer']) {
+      assert.equal(reduced[key], '[REDACTED:sensitive_field]', `${label}: ${key} keeps its name`);
+    }
+    for (const [key, value] of Object.entries({ ...counts, ...labels })) {
+      assert.equal(reduced[key], value, `${label}: ${key} is kept`);
+    }
+    assert.ok(counted.classes.has('sensitive_field'));
+    assert.deepEqual(redactValue(reduced, stats(), '', options), reduced, `${label}: reducing again changes nothing`);
+  }
+});
+
+test('without the outbound option, token-named keys keep the classification stored repository snapshots were made with', () => {
+  const stats = { classes: new Set<string>(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 };
+  const raw = { page_token: 'abc', csrf_token: 'abc', github_token: '', NPMToken: 'plain-value', id_token: { raw: 'plain-value' },
+    command: 'NPM_TOKEN=plainvalue npm publish', npmrc: '//registry.npmjs.org/:_authToken=plainvalue' };
+  assert.deepEqual(redactValue(raw, stats), raw);
+  assert.deepEqual([...stats.classes], []);
+  assert.equal(stats.redactedValues, 0);
+});
+
+test('outbound reduction catches acronym, run-together and dotted token names but not usage, pagination or tokenizer names', () => {
+  const stats = () => ({ classes: new Set<string>(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 });
+  const options = { replaceSecretFieldNames: true, redactTokenCredentials: true };
+  const credentialKeys = ['NPMToken', 'GHToken', 'authtoken', 'githubtoken', 'identitytoken', 'registrytoken', 'npm.token',
+    'GitHubToken', 'NPM-TOKEN', 'Bearer'];
+  const raw: Record<string, unknown> = Object.fromEntries(credentialKeys.map((key) => [key, `plain-${key}-value`]));
+  const kept: Record<string, unknown> = {
+    max_tokens: 4096, input_tokens: 12, output_tokens: 7, total_tokens: 19, prompt_tokens: 3, completion_tokens: 4,
+    token_count: 2, tokens_used: 9, token_type: 'Bearer', tokenizer: 'cl100k_base', totalTokenCount: 21,
+    page_token: 'page-cursor-1', pageToken: 'page-cursor-2', nextPageToken: 'page-cursor-3', next_page_token: 'page-cursor-4',
+    continuation_token: 'page-cursor-5', continuationToken: 'page-cursor-6',
+    eos_token: '</s>', pad_token: '<pad>', bos_token: '<s>',
+  };
+  Object.assign(raw, kept);
+  const reduced = redactValue(raw, stats(), '', options) as Record<string, unknown>;
+  for (const key of credentialKeys) {
+    assert.equal(reduced[key], '[REDACTED:sensitive_field]', `the value under ${key} is redacted and the name is kept`);
+  }
+  for (const [key, value] of Object.entries(kept)) assert.deepEqual(reduced[key], value, `${key} is kept`);
+});
+
+test('outbound reduction redacts arrays and objects under a token-named key and keeps numbers, booleans and null', () => {
+  const stats = () => ({ classes: new Set<string>(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 });
+  const options = { replaceSecretFieldNames: true, redactTokenCredentials: true };
+  const raw = { github_token: ['plain-array-value'], id_token: { raw: 'plain-object-value' },
+    npm_token: [{ value: 'plain-nested-value' }], NPMToken: { list: ['plain-deep-value'] },
+    cached_token: 5, rotate_token: false, spare_token: null, name: 'build' };
+  const counted = stats();
+  const reduced = redactValue(raw, counted, '', options) as Record<string, unknown>;
+  const encoded = JSON.stringify(reduced);
+  for (const value of ['plain-array-value', 'plain-object-value', 'plain-nested-value', 'plain-deep-value']) {
+    assert.equal(encoded.includes(value), false, `${value} is not kept`);
+  }
+  for (const key of ['github_token', 'id_token', 'npm_token', 'NPMToken']) assert.equal(reduced[key], '[REDACTED:sensitive_field]');
+  assert.equal(reduced.cached_token, 5);
+  assert.equal(reduced.rotate_token, false);
+  assert.equal(reduced.spare_token, null);
+  assert.equal(reduced.name, 'build');
+  assert.ok(counted.classes.has('sensitive_field'));
+  assert.deepEqual(redactValue(reduced, stats(), '', options), reduced, 'reducing again changes nothing');
+});
+
+test('outbound reduction redacts token, secret and password assignments inside strings and leaves counts alone', () => {
+  const stats = () => ({ classes: new Set<string>(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 });
+  const options = { replaceSecretFieldNames: true, redactTokenCredentials: true };
+  const commands: Record<string, string> = {
+    'NPM_TOKEN=plainvalue1 npm publish': 'plainvalue1',
+    'export GITHUB_TOKEN=plainvalue2': 'plainvalue2',
+    '//registry.npmjs.org/:_authToken=plainvalue3': 'plainvalue3',
+    'DB_PASSWORD=plainvalue4 ./migrate': 'plainvalue4',
+    'APP_SECRET="plainvalue5" node server.js': 'plainvalue5',
+    'curl -H "Authorization: token plainvalue6" https://api.example.com': 'plainvalue6',
+    'curl -H "Authorization: Bearer plainvalue7" https://api.example.com': 'plainvalue7',
+  };
+  for (const [command, secret] of Object.entries(commands)) {
+    const counted = stats();
+    const reduced = redactValue({ command }, counted, '', options) as { command: string };
+    assert.equal(reduced.command.includes(secret), false, `${command}: the value is redacted`);
+    assert.equal(counted.classes.has('authorization'), true, `${command}: reports an accepted class`);
+    assert.deepEqual(redactValue(reduced, stats(), '', options), reduced, `${command}: reducing again changes nothing`);
+  }
+  const short = redactValue({ command: 'MY_AUTH_TOKEN=x make release' }, stats(), '', options) as { command: string };
+  assert.equal(/MY_AUTH_TOKEN=x\b/.test(short.command), false, 'a short value is redacted too');
+  assert.ok(short.command.endsWith(' make release'));
+  assert.equal((redactValue({ command: 'export GITHUB_TOKEN=plainvalue2' }, stats()) as { command: string }).command,
+    'export GITHUB_TOKEN=plainvalue2', 'without the outbound option the old classification is kept');
+  const counts = 'max_tokens=100 input_tokens=12 token_count=5 tokens_used=9 next_page_token=abc123 tokenizer=cl100k_base';
+  const kept = stats();
+  assert.equal((redactValue({ command: counts }, kept, '', options) as { command: string }).command, counts);
+  assert.equal(kept.redactedValues, 0);
+});
+
+test('outbound reduction scans long separator runs in linear time and still finds assignments', () => {
+  const stats = () => ({ classes: new Set<string>(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 });
+  const options = { replaceSecretFieldNames: true, redactTokenCredentials: true };
+  for (const separator of ['-', '.', '_']) {
+    const run = separator.repeat(256 * 1024);
+    const started = performance.now();
+    const reduced = redactValue({ text: run }, stats(), '', options) as { text: string };
+    const elapsed = performance.now() - started;
+    assert.equal(reduced.text, run, `a run of ${JSON.stringify(separator)} is left as it is`);
+    assert.ok(elapsed < 1000, `a 256 KB run of ${JSON.stringify(separator)} reduces in well under a second (took ${Math.round(elapsed)} ms)`);
+  }
+  const afterRun = redactValue({ text: `${'-'.repeat(4096)} NPM_TOKEN=plain-after-run npm publish` }, stats(), '', options) as { text: string };
+  assert.equal(afterRun.text.includes('plain-after-run'), false, 'an assignment after a long run is still redacted');
+  const glued = redactValue({ text: `${'-'.repeat(4096)}NPM_TOKEN=plain-glued-value` }, stats(), '', options) as { text: string };
+  assert.equal(glued.text.includes('plain-glued-value'), false, 'an assignment glued to a long run is still redacted');
+  const longName = redactValue({ text: `export ${'A'.repeat(100)}_NPM_TOKEN=plain-long-name` }, stats(), '', options) as { text: string };
+  assert.equal(longName.text.includes('plain-long-name'), false, 'a value under a very long name is still redacted');
+  const kept = redactValue({ text: `${'-'.repeat(4096)} max_tokens=100 next_page_token=abc123` }, stats(), '', options) as { text: string };
+  assert.ok(kept.text.endsWith(' max_tokens=100 next_page_token=abc123'), 'counts and cursors after a long run are kept');
+});
+
+test('outbound reduction judges the whole assignment name, however long, in linear time', () => {
+  const stats = () => ({ classes: new Set<string>(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 });
+  const options = { replaceSecretFieldNames: true, redactTokenCredentials: true };
+  const reduce = (text: string) => (redactValue({ text }, stats(), '', options) as { text: string }).text;
+  // Names with no `_`, `-` or `.` before the suffix, longer than any fixed bound.
+  assert.equal(reduce(`export ${'A'.repeat(200)}TOKEN=plain-200-letter-name`).includes('plain-200-letter-name'), false,
+    'a 200-letter name ending in TOKEN loses its value');
+  assert.equal(reduce('azureStorageAccountPrimaryConnectionAccessKeyForBackupJobsNightlyRefreshToken=plain-camel-name')
+    .includes('plain-camel-name'), false, 'a long camel case name ending in Token loses its value');
+  assert.equal(reduce(`${'x'.repeat(100)}Password=plain-long-password`).includes('plain-long-password'), false,
+    'a long name ending in Password loses its value');
+  // The keep list is applied to the whole name, so a long prefix gives the same result as a short one.
+  for (const cursor of ['_next_page_token', '_page_token', '_sync_token', '_continuation_token']) {
+    const text = `export ${'A'.repeat(60)}${cursor}=abc123`;
+    assert.equal(reduce(text), text, `a cursor name ending in ${cursor} after a long prefix is kept`);
+  }
+  const shortName = reduce('export MY_NEXT_TOKEN=plain-short-next');
+  const longName = reduce(`export ${'A'.repeat(60)}_next_token=plain-long-next`);
+  assert.equal(shortName.includes('plain-short-next'), false, 'MY_NEXT_TOKEN is not the bare next_token cursor');
+  assert.equal(longName.includes('plain-long-next'), false, 'a long prefix before _next_token gives the same result');
+  const asKey = redactValue({ [`${'A'.repeat(60)}_next_token`]: 'plain-key-next' }, stats(), '', options) as Record<string, unknown>;
+  assert.equal(JSON.stringify(asKey).includes('plain-key-next'), false, 'the same name as a JSON key is redacted too');
+  // Linear time on a 256 KB name and on a 256 KB name-like run with no suffix.
+  const hugeName = `${'A'.repeat(256 * 1024)}TOKEN=plain-huge-name`;
+  let started = performance.now();
+  const hugeReduced = reduce(hugeName);
+  let elapsed = performance.now() - started;
+  assert.equal(hugeReduced.includes('plain-huge-name'), false, 'a 256 KB name ending in TOKEN loses its value');
+  assert.ok(elapsed < 1000, `a 256 KB name reduces in well under a second (took ${Math.round(elapsed)} ms)`);
+  const mixedRun = 'a-'.repeat(128 * 1024);
+  started = performance.now();
+  assert.equal(reduce(mixedRun), mixedRun, 'a long run of letters and dashes is left as it is');
+  elapsed = performance.now() - started;
+  assert.ok(elapsed < 1000, `a 256 KB run of letters and dashes reduces in well under a second (took ${Math.round(elapsed)} ms)`);
+});
+
+test('a capsule drops token values held in arrays, objects, acronym names and command strings', () => {
+  const plainValues = ['plain-acronym-value', 'plain-array-value', 'plain-object-value', 'plain-command-value', 'plain-npmrc-value'];
+  const native = { type: 'tool_use', name: 'Bash', input: {
+    NPMToken: plainValues[0], github_token: [plainValues[1]], id_token: { raw: plainValues[2] },
+    command: `NPM_TOKEN=${plainValues[3]} npm publish`, description: `//registry.npmjs.org/:_authToken=${plainValues[4]}`,
+    max_tokens: 1024, page_token: 'page-cursor-1',
+  } };
+  const capsule = buildTrajectoryCapsule({
+    organizationId: 'org_test', deviceId: 'device_test', workspaceId: 'workspace_test',
+    policy: customerAuthorizedPolicy(),
+    rawContentId: `sha256:${'8'.repeat(64)}`, rawBytes: 2_000,
+    session: {
+      provider: 'claude', sessionId: 'session_token_shapes', sourcePath: '/private/session.jsonl', workspace: '/repo',
+      coverage: 'observed', startedAt: '2026-08-15T00:00:00.000Z', endedAt: '2026-08-15T00:00:01.000Z',
+      records: [{ native, sourcePath: '/private/session.jsonl', line: 1, workspace: '/repo',
+        timestamp: '2026-08-15T00:00:00.000Z', kind: native.type }],
+    },
+  });
+  const encoded = JSON.stringify(capsule);
+  for (const value of plainValues) assert.equal(encoded.includes(value), false, `${value} is not sent`);
+  const payload = (capsule.events[0]!.payload as { nativeProviderPayload: { input: Record<string, unknown> } }).nativeProviderPayload;
+  assert.deepEqual(hqRefusedFields(payload), []);
+  assert.equal(payload.input.max_tokens, 1024);
+  assert.equal(payload.input.page_token, 'page-cursor-1');
+  assert.ok(String(payload.input.command).endsWith(' npm publish'));
+});
+
 test('customer-authorized content omits records that reference configured excluded paths', () => {
   const authorizedPolicy = customerAuthorizedPolicy(['private/**']);
   const capsule = buildTrajectoryCapsule({

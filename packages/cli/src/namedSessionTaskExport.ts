@@ -107,7 +107,7 @@ export async function prepareNamedSessionTaskExport(input: NamedSessionTaskExpor
   try {
     const publicData = publicOnly({ request: capture.request, events: capture.events, context }, stats);
     if (excluded(publicData, policy.evidence.excludePaths)) return fail('excluded', 'task_export_configured_excluded_path');
-    projected = redactValue(publicData, stats) as Record<string, unknown>;
+    projected = redactValue(publicData, stats, '', { redactTokenCredentials: true }) as Record<string, unknown>;
     if (containsCredential(projected) || containsDisallowedLocalPath(projected)) throw new Error();
     const portableContext = object(projected.context);
     if (!portableContext) throw new Error();

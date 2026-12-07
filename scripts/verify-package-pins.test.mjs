@@ -233,3 +233,17 @@ test('CLI pins evidence-reduction and local-vault published with HQ-accepted red
   assert.equal(lifecycle.dependencies[evidence.name], evidence.version);
   for (const runtime of [evidence, vault]) assert.equal(cli.dependencies[runtime.name], runtime.version);
 });
+
+test('CLI pins evidence-reduction and local-vault published with outbound token credential redaction', async () => {
+  const manifest = async workspace => JSON.parse(await readFile(resolve(sourceRoot, 'packages', workspace, 'package.json'), 'utf8'));
+  const [cli, evidence, vault, lifecycle] = await Promise.all(
+    ['cli', 'evidence-reduction', 'local-vault', 'lifecycle-adapter'].map(manifest));
+  const atLeast = (version, floor) => version.localeCompare(floor, undefined, {numeric: true}) >= 0;
+  // evidence-reduction 0.2.45 is on npm without the redactTokenCredentials and replaceSecretFieldNames options:
+  // a CLI that loads it sends token-named values and secret-named keys that HQ rejects as secret disclosures.
+  // 0.2.46 adds both, so local-vault pins it and the CLI pins both.
+  assert.ok(atLeast(evidence.version, '0.2.46'), `evidence-reduction ${evidence.version} lacks outbound token credential redaction`);
+  assert.equal(vault.dependencies[evidence.name], evidence.version);
+  assert.equal(lifecycle.dependencies[evidence.name], evidence.version);
+  for (const runtime of [evidence, vault]) assert.equal(cli.dependencies[runtime.name], runtime.version);
+});

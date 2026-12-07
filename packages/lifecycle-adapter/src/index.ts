@@ -120,7 +120,7 @@ async function prepare(event: LifecycleEvent, input: LifecycleSourceOptions) {
   }
   if (Date.parse(event.expiresAt) <= (input.now ?? new Date()).getTime()) return { state: 'expired' as const, eventHash };
   const stats: RedactionStats = { classes: new Set(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 };
-  const safe = redactValue({ intent, summary, missing }, stats) as { intent: string; summary: string; missing: string[] };
+  const safe = redactValue({ intent, summary, missing }, stats, '', { redactTokenCredentials: true }) as { intent: string; summary: string; missing: string[] };
   const handoff: AgentFabricHandoffInput = {
     sourceTaskId: event.sourceTaskId, targetEndpointId: event.targetEndpointId,
     // Stable conversation and idempotency IDs make a lost response replayable.
