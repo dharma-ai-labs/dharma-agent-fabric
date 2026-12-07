@@ -348,3 +348,101 @@ test('an evidence response leaves out tool and MCP content under prompts_and_res
     assert.equal(stats.classes.has('automatic_content_omission'), false);
   }
 });
+
+// Mirrors HQ's check on a content capsule's nativeProviderPayload: any key whose normalized
+// name holds one of these segments is refused, whatever its value.
+const HQ_SECRET_FIELD = /(?:^|_)(?:authorization|proxy_authorization|cookie|set_cookie|password|passwd|secret|client_secret|api_key|access_token|refresh_token|auth_token|private_key|credential|aws_secret_access_key)(?:$|_)/i;
+
+function hqRefusedFields(value: unknown, name = 'record'): string[] {
+  if (Array.isArray(value)) return value.flatMap((item, index) => hqRefusedFields(item, `${name}[${index}]`));
+  if (!value || typeof value !== 'object') return [];
+  return Object.entries(value as Record<string, unknown>).flatMap(([key, child]) => {
+    const normalized = key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[-\s]+/g, '_').toLowerCase();
+    return HQ_SECRET_FIELD.test(normalized) ? [`${name}.${key}`] : hqRefusedFields(child, `${name}.${key}`);
+  });
+}
+
+test('an evidence response replaces secret field names and drops their values, as a capsule does', async () => {
+  const cli = await import('./index.js') as unknown as Record<string, unknown>;
+  const expansion = cli.evidenceExpansionContent as (records: unknown[], policy: OrganizationPolicy, stats: RedactionStats) => string;
+  const plainValues = ['synthetic-db-value', 'synthetic-signing-value', 'synthetic-client-value', 'synthetic-codex-value'];
+  const records = [
+    { type: 'assistant', cwd: '/work/repo', timestamp: at(0), message: { role: 'assistant', content: [{
+      type: 'tool_use', id: 'toolu_db', name: 'query_db',
+      input: { db_password: plainValues[0], secret_key: plainValues[1], clientSecret: plainValues[2], query: 'select 1' },
+    }] } },
+    { type: 'response_item', timestamp: at(1), payload: {
+      type: 'function_call', name: 'query_db', call_id: 'call_db',
+      arguments: JSON.stringify({ db_password: plainValues[3], query: 'select 2' }),
+    } },
+  ];
+  assert.equal(hqRefusedFields(records).length, 3, 'the raw records hold names HQ refuses');
+  const stats = emptyStats();
+  const response = expansion(records, contentPolicy(), stats);
+  for (const value of plainValues) assert.equal(response.includes(value), false, `${value} is not sent`);
+  const lines = response.split('\n').map((line) => JSON.parse(line) as unknown);
+  assert.equal(lines.length, records.length);
+  assert.deepEqual(hqRefusedFields(lines), []);
+  assert.ok(response.includes('select 1') && response.includes('select 2'), 'fields that are not secrets are kept');
+  assert.ok(stats.classes.has('sensitive_field'));
+});
+
+test('an evidence response redacts a plain string under a token-named key and keeps token counts and token_type', async () => {
+  const cli = await import('./index.js') as unknown as Record<string, unknown>;
+  const expansion = cli.evidenceExpansionContent as (records: unknown[], policy: OrganizationPolicy, stats: RedactionStats) => string;
+  const plainValues = ['plain-github-value', 'plain-npm-value', 'plain-access-value', 'plain-codex-npm-value'];
+  const records = [
+    { type: 'assistant', cwd: '/work/repo', timestamp: at(0), message: { role: 'assistant', content: [{
+      type: 'tool_use', id: 'toolu_publish', name: 'publish',
+      input: { github_token: plainValues[0], npm_token: plainValues[1], access_token: plainValues[2],
+        token_type: 'Bearer', query: 'publish package' },
+    }], usage: { input_tokens: 12, output_tokens: 7 } } },
+    { type: 'response_item', timestamp: at(1), payload: {
+      type: 'function_call', name: 'publish', call_id: 'call_publish',
+      arguments: JSON.stringify({ NPM_TOKEN: plainValues[3], max_tokens: 1024 }),
+    } },
+  ];
+  const stats = emptyStats();
+  const response = expansion(records, contentPolicy(), stats);
+  for (const value of plainValues) assert.equal(response.includes(value), false, `${value} is not sent`);
+  const lines = response.split('\n').map((line) => JSON.parse(line) as Record<string, any>);
+  assert.equal(lines.length, records.length);
+  assert.deepEqual(hqRefusedFields(lines), []);
+  const input = lines[0]!.message.content[0].input as Record<string, unknown>;
+  assert.equal(input.github_token, '[REDACTED:sensitive_field]', 'HQ accepts the name, so it is kept');
+  assert.equal(input.npm_token, '[REDACTED:sensitive_field]');
+  assert.equal(input.token_type, 'Bearer');
+  assert.equal(input.query, 'publish package');
+  assert.deepEqual(lines[0]!.message.usage, { input_tokens: 12, output_tokens: 7 });
+  const codexArguments = JSON.parse(lines[1]!.payload.arguments as string) as Record<string, unknown>;
+  assert.equal(codexArguments.NPM_TOKEN, '[REDACTED:sensitive_field]');
+  assert.equal(codexArguments.max_tokens, 1024);
+  assert.ok(stats.classes.has('sensitive_field'));
+});
+
+test('an evidence response drops token values under acronym names, arrays, objects and command assignments', async () => {
+  const cli = await import('./index.js') as unknown as Record<string, unknown>;
+  const expansion = cli.evidenceExpansionContent as (records: unknown[], policy: OrganizationPolicy, stats: RedactionStats) => string;
+  const plainValues = ['plain-acronym-value', 'plain-array-value', 'plain-object-value', 'plain-command-value',
+    'plain-dotted-value', 'plain-header-value'];
+  const records = [
+    { type: 'assistant', cwd: '/work/repo', timestamp: at(0), message: { role: 'assistant', content: [{
+      type: 'tool_use', id: 'toolu_publish', name: 'Bash',
+      input: { NPMToken: plainValues[0], github_token: [plainValues[1]], id_token: { raw: plainValues[2] },
+        command: `export GITHUB_TOKEN=${plainValues[3]} && npm publish`, 'npm.token': plainValues[4],
+        description: `curl -H "Authorization: token ${plainValues[5]}"`, page_token: 'page-cursor-1' },
+    }], usage: { input_tokens: 12, output_tokens: 7 } } },
+  ];
+  const stats = emptyStats();
+  const response = expansion(records, contentPolicy(), stats);
+  for (const value of plainValues) assert.equal(response.includes(value), false, `${value} is not sent`);
+  const lines = response.split('\n').map((line) => JSON.parse(line) as Record<string, any>);
+  assert.deepEqual(hqRefusedFields(lines), []);
+  const input = lines[0]!.message.content[0].input as Record<string, unknown>;
+  assert.equal(input.NPMToken, '[REDACTED:sensitive_field]');
+  assert.equal(input.github_token, '[REDACTED:sensitive_field]');
+  assert.equal(input.id_token, '[REDACTED:sensitive_field]');
+  assert.equal(input.page_token, 'page-cursor-1', 'a pagination cursor is not a credential');
+  assert.ok(String(input.command).endsWith(' && npm publish'));
+  assert.deepEqual(lines[0]!.message.usage, { input_tokens: 12, output_tokens: 7 });
+});
