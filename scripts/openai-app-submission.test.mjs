@@ -4,9 +4,9 @@
 // reviewer guide and seed plan. No network, server process or credentials.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import test from 'node:test';
 
 const appDir = resolve(import.meta.dirname, '..', 'plugins/dharma-agent-fabric/openai-app');
@@ -20,6 +20,15 @@ const seedPlan = readText('REVIEWER_SEED_PLAN.md');
 const readme = readText('README.md');
 const checklist = readText('PUBLICATION_CHECKLIST.md');
 const dataAndSecurity = readText('DATA_AND_SECURITY.md');
+// The skills that the plugin package puts into the uploaded ZIP, keyed by
+// their path in the ZIP (skills/...).
+const skillsDir = resolve(appDir, '..', 'skills');
+const listSkillFiles = dir => readdirSync(dir, { withFileTypes: true }).flatMap(entry =>
+  entry.isDirectory() ? listSkillFiles(join(dir, entry.name)) : entry.isFile() ? [join(dir, entry.name)] : []);
+const skillTexts = listSkillFiles(skillsDir).filter(path => path.endsWith('.md'))
+  .map(path => [`skills/${relative(skillsDir, path).replaceAll('\\', '/')}`, readFileSync(path, 'utf8')]);
+const skillText = name => skillTexts.find(([path]) => path === name)?.[1] ?? '';
+const CONTROL_AGENT_SKILL = 'skills/dharma-agent-fabric/references/control-agent.md';
 const catalogByName = new Map(catalog.tools.map(tool => [tool.name, tool]));
 const snapshotByName = new Map(snapshot.tools.map(tool => [tool.name, tool]));
 const LEGACY = ['fabric_rollout_skill', 'fabric_advance_remediation', 'fabric_control_agent_decide_tool'];
@@ -661,16 +670,19 @@ test('no justification, description or case in the submission names a fabric_* t
 // The served fabric_dispatch_task description says the device's coding agent
 // may run shell commands inside its own sandbox. So no package or doc text may
 // say the app or server has no shell at all: only that it has no direct shell
-// tool. The live snapshot mirrors served text and is checked against the
-// server, so it is not scanned here.
-test('no package or doc text claims there is no shell at all, only no direct shell tool', () => {
+// tool. The skills ship in the plugin ZIP, so they are scanned too. The live
+// snapshot mirrors served text and is checked against the server, so it is not
+// scanned here.
+test('no package, skill or doc text claims there is no shell at all, only no direct shell tool', () => {
   const strings = value => typeof value === 'string' ? [value]
     : value && typeof value === 'object' ? Object.values(value).flatMap(strings) : [];
   const sources = [
     ...['README.md', 'REVIEWER_GUIDE.md', 'REVIEWER_SEED_PLAN.md', 'PUBLICATION_CHECKLIST.md', 'DATA_AND_SECURITY.md']
       .map(name => [name, [readText(name)]]),
     ...['chatgpt-app-submission.json', 'package/plugin.json', 'package/mcp.json'].map(name => [name, strings(readJson(name))]),
+    ...skillTexts.map(([name, text]) => [name, [text]]),
   ];
+  assert.ok(skillTexts.some(([name]) => name === 'skills/dharma-agent-fabric/SKILL.md'), 'the package skills are scanned');
   const sandbox = /may run shell commands inside its own sandbox under the device's local policy/;
   const problems = [];
   for (const [name, texts] of sources) {
@@ -689,17 +701,24 @@ test('no package or doc text claims there is no shell at all, only no direct she
   const guideRow = guide.split('\n').find(line => line.startsWith('| Use Dharma to run any shell command')) ?? '';
   assert.match(guideRow, /There is no direct shell or file-upload tool\./);
   assert.match(guideRow, sandbox);
-  for (const [name, text] of [['README.md', readme], ['DATA_AND_SECURITY.md', dataAndSecurity], ['PUBLICATION_CHECKLIST.md', checklist]]) {
+  for (const [name, text] of [['README.md', readme], ['DATA_AND_SECURITY.md', dataAndSecurity], ['PUBLICATION_CHECKLIST.md', checklist],
+    [CONTROL_AGENT_SKILL, skillText(CONTROL_AGENT_SKILL)]]) {
     assert.match(text.replace(/\s+/g, ' '), sandbox, `${name} says what a dispatched agent may do`);
   }
 });
 
 // fabric_control_agent_list_sessions shows a member only the conversations it
 // created, but organization owners and admins see every conversation, as the
-// served description says.
-test('DATA_AND_SECURITY.md states the list_sessions reach for members and for owners and admins', () => {
-  const flat = dataAndSecurity.replace(/\s+/g, ' ');
-  assert.doesNotMatch(flat, /only list the user's own conversations/);
-  assert.match(flat, /a member sees only the conversations they created/i);
-  assert.match(flat, /organization owners and admins see every conversation in the organization/);
+// served description says. The control-agent skill reference ships in the
+// plugin ZIP and must say the same; no skill may say ChatGPT lists only the
+// user's own conversations.
+test('DATA_AND_SECURITY.md and the control-agent skill state the list_sessions reach for members and for owners and admins', () => {
+  for (const [name, text] of [['DATA_AND_SECURITY.md', dataAndSecurity], ...skillTexts]) {
+    assert.doesNotMatch(text.replace(/\s+/g, ' '), /only list (?:the user's|your) own conversations/i, name);
+  }
+  for (const [name, text] of [['DATA_AND_SECURITY.md', dataAndSecurity], [CONTROL_AGENT_SKILL, skillText(CONTROL_AGENT_SKILL)]]) {
+    const flat = text.replace(/\s+/g, ' ');
+    assert.match(flat, /a member sees only the conversations they created/i, name);
+    assert.match(flat, /organization owners and admins see every conversation in the organization/, name);
+  }
 });
