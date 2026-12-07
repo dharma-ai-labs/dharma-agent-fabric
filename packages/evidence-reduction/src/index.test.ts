@@ -278,6 +278,82 @@ test('customer-authorized content redacts every labeled-secret form rejected by 
   assert.equal(capsule.redactionReceipt.classes.includes('authorization'), true);
 });
 
+// Mirrors HQ's check on nativeProviderPayload in customer_authorized_content mode: any key
+// whose normalized name holds one of these segments is refused, whatever its value.
+const HQ_SECRET_FIELD = /(?:^|_)(?:authorization|proxy_authorization|cookie|set_cookie|password|passwd|secret|client_secret|api_key|access_token|refresh_token|auth_token|private_key|credential|aws_secret_access_key)(?:$|_)/i;
+
+function hqRefusedFields(value: unknown, name = 'nativeProviderPayload'): string[] {
+  if (Array.isArray(value)) return value.flatMap((item, index) => hqRefusedFields(item, `${name}[${index}]`));
+  if (!value || typeof value !== 'object') return [];
+  return Object.entries(value as Record<string, unknown>).flatMap(([key, child]) => {
+    const normalized = key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[-\s]+/g, '_').toLowerCase();
+    return HQ_SECRET_FIELD.test(normalized) ? [`${name}.${key}`] : hqRefusedFields(child, `${name}.${key}`);
+  });
+}
+
+test('customer-authorized content replaces secret field names so HQ accepts the capsule', () => {
+  const native = [
+    { type: 'tool_use', name: 'query_db', input: { db_password: 'synthetic-db-value', query: 'select 1', tokens: 5 } },
+    { type: 'tool_schema', name: 'vault_read', input_schema: { type: 'object', required: ['secret_id'], properties: {
+      secret_id: { type: 'string', description: 'Entry to read' }, secretName: { type: 'string' }, path: { type: 'string' },
+    } } },
+  ];
+  assert.deepEqual(native.flatMap((record) => hqRefusedFields(record)).length, 3, 'the raw records are what HQ refuses');
+  const capsule = buildTrajectoryCapsule({
+    organizationId: 'org_test', deviceId: 'device_test', workspaceId: 'workspace_test',
+    policy: customerAuthorizedPolicy(),
+    rawContentId: `sha256:${'6'.repeat(64)}`, rawBytes: 2_000,
+    session: {
+      provider: 'claude', sessionId: 'session_secret_field_names', sourcePath: '/private/session.jsonl', workspace: '/repo',
+      coverage: 'observed', startedAt: '2026-08-15T00:00:00.000Z', endedAt: '2026-08-15T00:00:02.000Z',
+      records: native.map((record, index) => ({
+        native: record, sourcePath: '/private/session.jsonl', line: index + 1, workspace: '/repo',
+        timestamp: `2026-08-15T00:00:0${index}.000Z`, kind: record.type,
+      })),
+    },
+  });
+  const payloads = capsule.events.map((event) => (event.payload as { nativeProviderPayload?: unknown }).nativeProviderPayload);
+  assert.equal(payloads.length, 2);
+  assert.deepEqual(payloads.flatMap((payload) => hqRefusedFields(payload)), []);
+  assert.equal(JSON.stringify(capsule).includes('synthetic-db-value'), false);
+  assert.equal(capsule.redactionReceipt.classes.includes('sensitive_field'), true);
+
+  const placeholder = /^redacted_field_[0-9a-f]{16}$/;
+  const call = payloads.find((payload) => (payload as { type?: string }).type === 'tool_use') as { input: Record<string, unknown> };
+  assert.equal(call.input.query, 'select 1');
+  assert.equal(call.input.tokens, 5);
+  const callSecrets = Object.keys(call.input).filter((key) => placeholder.test(key));
+  assert.equal(callSecrets.length, 1);
+  assert.equal(call.input[callSecrets[0]!], '[REDACTED:sensitive_field]');
+
+  const schema = payloads.find((payload) => (payload as { type?: string }).type === 'tool_schema') as {
+    name: string; input_schema: { type: string; required: string[]; properties: Record<string, unknown> } };
+  assert.equal(schema.name, 'vault_read');
+  assert.deepEqual(schema.input_schema.required, ['secret_id'], 'values that are not secrets are kept');
+  assert.deepEqual(schema.input_schema.properties.path, { type: 'string' });
+  const schemaSecrets = Object.keys(schema.input_schema.properties).filter((key) => placeholder.test(key));
+  assert.equal(schemaSecrets.length, 2, 'two secret field names in one object do not collide');
+  assert.equal(Object.keys(schema.input_schema.properties).length, 3);
+});
+
+test('secret field name replacement is deterministic and leaves other keys alone', () => {
+  const stats = () => ({ classes: new Set<string>(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 });
+  const raw = { apiKeyBackup: 'synthetic-key-value', 'client-secret': 'synthetic-secret-value', token: 'synthetic-token', name: 'build', count: 2 };
+  const once = redactValue(raw, stats()) as Record<string, unknown>;
+  assert.deepEqual(redactValue(raw, stats()), once);
+  assert.deepEqual(redactValue(once, stats()), once, 'reducing again changes nothing');
+  assert.deepEqual(hqRefusedFields(once), []);
+  assert.equal(once.name, 'build');
+  assert.equal(once.count, 2);
+  // HQ accepts this name; only its value is redacted, as before.
+  assert.equal(once.token, '[REDACTED:sensitive_field]');
+  const replaced = Object.keys(once).filter((key) => /^redacted_field_[0-9a-f]{16}$/.test(key));
+  assert.equal(replaced.length, 2);
+  for (const key of replaced) assert.equal(once[key], '[REDACTED:sensitive_field]');
+  assert.equal(JSON.stringify(once).includes('synthetic-key-value'), false);
+  assert.equal(JSON.stringify(once).includes('synthetic-secret-value'), false);
+});
+
 test('customer-authorized content omits records that reference configured excluded paths', () => {
   const authorizedPolicy = customerAuthorizedPolicy(['private/**']);
   const capsule = buildTrajectoryCapsule({
@@ -556,7 +632,10 @@ test('nested serialized JSON arrays redact sensitive fields and escaped paths', 
     output: 'Results\n/tmp/hidden', url: 'https://dharma-ai.io/docs' }) }]) };
   const reduced = redactValue(raw, stats) as { text: string };
   const nested = JSON.parse(JSON.parse(reduced.text)[0].nested);
-  assert.equal(nested.password, '[REDACTED:sensitive_field]');
+  assert.equal(nested.password, undefined, 'a secret field name is replaced, not kept');
+  const placeholders = Object.keys(nested).filter((key) => /^redacted_field_[0-9a-f]{16}$/.test(key));
+  assert.equal(placeholders.length, 1);
+  assert.equal(nested[placeholders[0]!], '[REDACTED:sensitive_field]');
   assert.equal(nested.url, 'https://dharma-ai.io/docs');
   assert.equal(containsDisallowedLocalPath(reduced), false);
   assert.equal(JSON.stringify(reduced).includes('synthetic-secret-value'), false);

@@ -525,19 +525,77 @@ test('an HQ rejection is reported by its server code and HTTP status, never by i
     assert.ok(!/apiKey|prohibited|events\[/.test(JSON.stringify(value)), 'the server message can name data and is not reported');
   }
 
-  // A segment HQ refuses stops the run, and its session reports the code and status.
+  // A segment HQ refuses as a secret disclosure is retired by the store, so the run goes on.
+  // Its session reports the code and status.
   const base = await fixture('dharma-segments-secret-rejection-', 30, { outputBytes: 2_000 });
   const { store, committed } = fakeStore();
   const refusing = { ...store, async sync() { throw rejected; } };
   const report = await captureSessionSegments(input(base, {
     store: refusing as unknown as SessionSegmentCaptureInput['store'], now: () => new Date(Date.now() + 3_600_000),
   }));
-  assert.equal(report.stoppedReason, 'sync_failed');
-  assert.equal(committed.length, 1);
+  assert.equal(report.stoppedReason, null);
+  assert.ok(committed.length > 1);
+  assert.equal(report.segments.length, committed.length);
+  assert.deepEqual(new Set(report.segments.map((segment) => String(segment.outcome))), new Set(['retired']));
   const session = report.sessions[0] as unknown as Record<string, unknown>;
   assert.equal(session.failure, 'secret_disclosure_forbidden');
   assert.equal(session.httpStatus, 400);
   assert.ok(!JSON.stringify(report).includes('apiKey'), 'the report carries no server message');
+
+  // The same code in an answer HQ may change (here a 503) keeps the segment queued and stops the run.
+  const retryable = await fixture('dharma-segments-secret-retryable-', 30, { outputBytes: 2_000 });
+  const busy = fakeStore();
+  const unavailable = new AgentFabricRequestError({ error: { code: 'secret_disclosure_forbidden', message } }, 503, false);
+  const stopped = await captureSessionSegments(input(retryable, {
+    store: { ...busy.store, async sync() { throw unavailable; } } as unknown as SessionSegmentCaptureInput['store'],
+    now: () => new Date(Date.now() + 3_600_000),
+  }));
+  assert.equal(stopped.stoppedReason, 'sync_failed');
+  assert.equal(busy.committed.length, 1);
+  assert.deepEqual(stopped.segments.map((segment) => String(segment.outcome)), ['queued']);
+});
+
+test('segments HQ refuses as a secret disclosure do not stop the run: later segments and sessions are captured', async () => {
+  const base = await fixture('dharma-segments-secret-continue-', 60, { outputBytes: 2_000 });
+  const second = join(base.root, 'session-2.jsonl');
+  await writeFile(second, jsonl(Array.from({ length: 5 }, (_, turn) => claudeTurn(base.workspace, 100 + turn)).flat()));
+  const { store, synced } = fakeStore();
+  const refusal = new AgentFabricRequestError({ error: { code: 'secret_disclosure_forbidden',
+    message: 'nativeProviderPayload.db_password is a prohibited secret field.' } }, 400, true);
+  let syncs = 0;
+  const refusing = {
+    ...store,
+    // Like the CLI's store, it has retired the segment by the time it throws.
+    async sync(capsule: TrajectoryCapsule) {
+      if (syncs++ < 2) throw refusal;
+      return store.sync(capsule);
+    },
+  };
+  const later = () => new Date(Date.now() + 3_600_000);
+  const options = { store: refusing as unknown as SessionSegmentCaptureInput['store'], sources: [base.source, second], now: later };
+  const report = await captureSessionSegments(input(base, options));
+  assert.equal(report.stoppedReason, null);
+  assert.equal(report.sessions.length, 2);
+  const [first, next] = report.sessions;
+  assert.ok(first!.segmentsCommitted >= 2);
+  assert.equal(first!.stoppedReason, null);
+  assert.equal(first!.failure, 'secret_disclosure_forbidden');
+  assert.equal(first!.httpStatus, 400);
+  const outcomes = report.segments.map((segment) => String(segment.outcome));
+  assert.deepEqual(outcomes.slice(0, 2), ['retired', 'retired']);
+  assert.ok(outcomes.slice(2).every((outcome) => outcome === 'synced'));
+  // The later session is still captured in the same run.
+  assert.equal(next!.stoppedReason, null);
+  assert.equal(next!.failure, null);
+  assert.ok(next!.segmentsCommitted >= 1);
+  assert.equal(synced.length, report.segments.length - 2);
+  assert.equal(report.segments.length, first!.segmentsCommitted + next!.segmentsCommitted);
+
+  // The ledger is past the retired segments, so nothing is sent again.
+  const again = await captureSessionSegments(input(base, options));
+  assert.equal(again.stoppedReason, null);
+  assert.equal(again.segments.length, 0);
+  assert.equal(syncs, report.segments.length);
 });
 
 test('in content mode the relay timer captures only sessions a person listed after a preview', () => {
