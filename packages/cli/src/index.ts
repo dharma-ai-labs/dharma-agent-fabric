@@ -8288,6 +8288,49 @@ function activeBundlePointerPath(root: string, workspaceId: string) {
   return resolve(root, '.dharma-managed', 'workspaces', workspaceId, 'ACTIVE_BUNDLE');
 }
 
+async function activeBundleIsClearBaseline(root: string, workspaceId: string) {
+  try {
+    const manifest = JSON.parse(await readFile(resolve(root, '.dharma-managed', 'workspaces', workspaceId,
+      'active', 'BUNDLE.json'), 'utf8')) as { skillIds?: unknown };
+    return Array.isArray(manifest.skillIds) && manifest.skillIds.length === 0;
+  } catch (error) {
+    if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+const escapeGitExcludePattern = (value: string) => value.replace(/[*?[\\]/g, '\\$&');
+
+// A project skill root sits inside the repository's working tree. The installed skill folders and the
+// managed state, which holds signed receipts with organization, device and workspace identifiers, are
+// kept out of commits through the repository's local exclude file. Git never commits or shares that
+// file, and it leaves skills the repository already tracks in the same folder untouched.
+export async function excludeProjectSkillStateFromGit(input: {
+  workspace: string;
+  nativeSkillDirectory: string;
+  skillIds: readonly string[];
+}) {
+  const excludePath = await gitValue(input.workspace, ['rev-parse', '--git-path', 'info/exclude']);
+  if (!excludePath) return;
+  const prefix = await gitValue(input.workspace, ['rev-parse', '--show-prefix']) ?? '';
+  const root = posix.join('/', escapeGitExcludePattern(prefix),
+    escapeGitExcludePattern(relative(input.workspace, input.nativeSkillDirectory).split(/[\\/]/).join('/')));
+  const entries = [`${root}/.dharma-managed/`, `${root}/.dharma-activation-*`,
+    ...input.skillIds.map(skillId => `${root}/${escapeGitExcludePattern(skillId)}/`)];
+  const path = resolve(input.workspace, excludePath);
+  let existing = '';
+  try { existing = await readFile(path, 'utf8'); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  const present = new Set(existing.split(/\r?\n/).map(line => line.trim()));
+  const missing = [...new Set(entries)].filter(entry => !present.has(entry));
+  if (!missing.length) return;
+  const header = '# Dharma Agent Fabric managed skill state';
+  const lines = [...(present.has(header) ? [] : [header]), ...missing];
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, `${existing && !existing.endsWith('\n') ? '\n' : ''}${lines.join('\n')}\n`, { flag: 'a' });
+}
+
 // `skills sync --install-scope project` installs into the workspace's own skill root, so the skill
 // is visible only to sessions in that workspace. Later syncs and the relay find it there through the
 // protected anchor. The user root must not keep active skills for the workspace, or the server would
@@ -8304,36 +8347,45 @@ export async function projectSkillInstallDirectory(input: {
   await assertProjectSkillPathHasNoLinks(projectRoot);
   const userRoot = nativeSkillDirectory(input.provider, input.env, input.home);
   if (resolve(userRoot) !== resolve(projectRoot)
-    && await pathExistsOrThrow(activeBundlePointerPath(userRoot, input.workspaceId))) {
-    const manifest = JSON.parse(await readFile(resolve(userRoot, '.dharma-managed', 'workspaces', input.workspaceId,
-      'active', 'BUNDLE.json'), 'utf8')) as { skillIds?: unknown };
-    if (!Array.isArray(manifest.skillIds) || manifest.skillIds.length !== 0) {
-      throw new Error('The user skill root still holds active skills for this workspace. Roll the workspace back to a clear bundle before a project install.');
-    }
+    && await pathExistsOrThrow(activeBundlePointerPath(userRoot, input.workspaceId))
+    && !await activeBundleIsClearBaseline(userRoot, input.workspaceId)) {
+    throw new Error('The user skill root still holds active skills for this workspace. Roll the workspace back to a clear bundle before a project install.');
   }
   return projectRoot;
 }
 
 // The server checks a receipt's previous bundle against the bundle it last accepted for this
 // endpoint. A skill root with no active pointer has no local ancestor, so the protected anchor names
-// it, wherever that bundle was installed. With no anchor, the endpoint has no known previous bundle
-// only if no other native root is active for the workspace; otherwise this fails closed.
+// it. It is named only when a visible user or project root holds the anchored bundle and receipt and
+// that root is a clear baseline; otherwise the server would record skills as replaced while they stay
+// active somewhere, so this fails closed. With no anchor, the endpoint has no known previous bundle
+// only if no other native root is active for the workspace; otherwise this also fails closed.
 export async function endpointAncestorBundleId(input: {
   provider: ProviderId;
   workspaceId: string;
   workspace?: string;
   destination: string;
-  anchorBundleId: string | null;
+  anchor: { bundleId: string; receiptHash: string } | null;
   env?: NodeJS.ProcessEnv;
   home?: string;
 }): Promise<string | null> {
   if (await pathExistsOrThrow(activeBundlePointerPath(input.destination, input.workspaceId))) return null;
-  if (input.anchorBundleId) return input.anchorBundleId;
   const roots = [nativeSkillDirectory(input.provider, input.env, input.home),
-    input.workspace ? projectNativeSkillDirectory(input.provider, input.workspace) : null];
+    input.workspace ? projectNativeSkillDirectory(input.provider, input.workspace) : null]
+    .filter((root): root is string => root !== null && resolve(root) !== resolve(input.destination));
+  if (input.anchor) {
+    const anchored = await nativeSkillRootMatchingAuthorization({ roots, workspaceId: input.workspaceId,
+      bundleId: input.anchor.bundleId, receiptHash: input.anchor.receiptHash });
+    if (!anchored) {
+      throw new Error('The endpoint anchored previous bundle is not active in a visible skill root. Use supported skill recovery.');
+    }
+    if (!await activeBundleIsClearBaseline(anchored, input.workspaceId)) {
+      throw new Error('The endpoint anchored previous bundle still holds active skills in another skill root. Roll the workspace back to a clear bundle first.');
+    }
+    return input.anchor.bundleId;
+  }
   for (const root of roots) {
-    if (root && resolve(root) !== resolve(input.destination)
-      && await pathExistsOrThrow(activeBundlePointerPath(root, input.workspaceId))) {
+    if (await pathExistsOrThrow(activeBundlePointerPath(root, input.workspaceId))) {
       throw new Error('The skill root holds no active bundle and the endpoint previous bundle is not anchored in secure storage. Use supported skill recovery.');
     }
   }
@@ -9190,7 +9242,7 @@ export async function prepareSkillUpdate(input: {
       organizationAgentId: String(workspace.repositoryAgentId || ''), provider, store: input.store, fresh: true,
       hostScope: currentBootstrapHostScope() });
     activeBundleId = await endpointAncestorBundleId({ provider, workspaceId, workspace: workspace.path, destination,
-      anchorBundleId: anchor?.bundleId ?? null });
+      anchor });
   }
   }
   const pollRequest = {
@@ -9298,6 +9350,12 @@ export async function prepareSkillUpdate(input: {
   const current = await loadSkillSynchronizationPolicy(policyPath, workspaceId, input.store);
   assertCurrent();
   if (canonicalize(current) !== canonicalize(context)) throw new Error('Skill preparation scope or policy changed; retry with current authorization.');
+  const projectRoot = projectNativeSkillDirectory(provider, workspace.path);
+  if (projectRoot && resolve(projectRoot) === resolve(destination)) {
+    await excludeProjectSkillStateFromGit({ workspace: workspace.path, nativeSkillDirectory: destination,
+      skillIds: bundle.skills.map(skill => skill.skillId) });
+    assertCurrent();
+  }
   return { workspace, policy, config, destination, fabric, rollout, bundle, sourceRoot, repositoryDelivery, assertCurrent };
   } catch (error) {
     await rm(sourceRoot, { recursive: true, force: true });
@@ -9329,7 +9387,7 @@ async function activatePreparedSkillUpdate(input: {
       hostScope: currentBootstrapHostScope(),
     });
     const endpointPreviousBundleId = await endpointAncestorBundleId({ provider, workspaceId, workspace: workspace.path,
-      destination, anchorBundleId: previousAnchor?.bundleId ?? null });
+      destination, anchor: previousAnchor });
     const identity = await enrolledDeviceIdentity(config);
     const devicePrivateKey = createPrivateKey({ key: identity.privateJwk, format: 'jwk' });
     repositoryDelivery?.assertCurrent();

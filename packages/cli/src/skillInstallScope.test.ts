@@ -142,14 +142,13 @@ test('a redirected Claude config root with no pointer refuses an anchored bundle
 }, f => join(f.workspace, '.claude')));
 
 test('the anchored bundle is named as ancestor only when its skill root is a clear baseline', () => withFixture(async f => {
-  const ancestor = endpointAncestorBundleId as unknown as (input: Record<string, unknown>) => Promise<string | null>;
-  const input = { provider: 'claude', workspaceId: WORKSPACE, workspace: f.workspace, destination: f.projectRoot,
+  const input = { provider: 'claude' as const, workspaceId: WORKSPACE, workspace: f.workspace, destination: f.projectRoot,
     anchor: { bundleId: BASELINE, receiptHash: BASELINE_RECEIPT } };
   await f.seedUserBaseline(['still-active']);
-  await assert.rejects(ancestor(input), /anchored previous bundle still holds active skills/);
+  await assert.rejects(endpointAncestorBundleId(input), /anchored previous bundle still holds active skills/);
   await f.seedUserBaseline();
-  assert.equal(await ancestor(input), BASELINE);
-  await assert.rejects(ancestor({ ...input, anchor: { bundleId: BASELINE, receiptHash: digest('another receipt') } }),
+  assert.equal(await endpointAncestorBundleId(input), BASELINE);
+  await assert.rejects(endpointAncestorBundleId({ ...input, anchor: { bundleId: BASELINE, receiptHash: digest('another receipt') } }),
     /anchored previous bundle is not active in a visible skill root/);
 }));
 
