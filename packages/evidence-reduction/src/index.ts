@@ -258,6 +258,14 @@ function secretFieldPlaceholder(key: string): string {
   return `redacted_field_${sha256(key).slice(7, 23)}`;
 }
 
+// A key whose normalized name is `token` or `bearer`, or ends with `_token` or
+// `_bearer` (github_token, npm_token, id_token, session_token, csrf_token, ...),
+// names a likely credential. HQ accepts these names, so they are kept, but a
+// string value under them is redacted whatever its shape. Numbers and booleans
+// are kept, and so are names that only start with or hold `token`, such as
+// token_type, token_count, tokenizer, max_tokens or input_tokens.
+const TOKEN_CREDENTIAL_FIELD = /(?:^|_)(?:token|bearer)$/;
+
 function redactValue(value: unknown, stats: RedactionStats, key = '', options: RedactionOptions = {}, depth = 0): unknown {
   if (depth > 64) {
     stats.classes.add('maximum_redaction_depth');
@@ -270,6 +278,13 @@ function redactValue(value: unknown, stats: RedactionStats, key = '', options: R
       stats.classes.add('sensitive_field');
       stats.redactedValues += 1;
     }
+    return '[REDACTED:sensitive_field]';
+  }
+  if (TOKEN_CREDENTIAL_FIELD.test(normalizedKey) && typeof value === 'string') {
+    stats.inputBytes += Buffer.byteLength(value);
+    stats.outputBytes += Buffer.byteLength('[REDACTED:sensitive_field]');
+    stats.classes.add('sensitive_field');
+    stats.redactedValues += 1;
     return '[REDACTED:sensitive_field]';
   }
   if (/^(cwd|source_path|workspace_path|local_path)$/i.test(normalizedKey) && typeof value === 'string') {

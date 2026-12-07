@@ -134,7 +134,12 @@ field (any name holding `password`, `passwd`, `secret`, `api_key`, `credential`,
 `access_token`, `refresh_token`, `auth_token`, `authorization`, `cookie` or a
 longer form of these) is kept under a placeholder name, `redacted_field_` and
 16 hex digits derived from the original name, with the value
-`[REDACTED:sensitive_field]`.
+`[REDACTED:sensitive_field]`. A key whose name is `token` or `bearer`, or ends
+with `_token` or `_bearer` (such as `github_token`, `npm_token` or `id_token`),
+keeps its name, but a string value under it becomes
+`[REDACTED:sensitive_field]` in every reduction, whatever the value looks like.
+Numbers and booleans are kept, and so are names such as `token_type`,
+`token_count`, `max_tokens` or `input_tokens`.
 `prompts_and_responses` keeps only the typed prompts and the assistant's text:
 tool inputs and results, MCP results included, and reasoning are left out. Each
 tool-call event carries `omittedToolCalls`, the left-out calls counted by tool
