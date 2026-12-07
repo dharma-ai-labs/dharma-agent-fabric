@@ -500,6 +500,27 @@ test('outbound reduction redacts token, secret and password assignments inside s
   assert.equal(kept.redactedValues, 0);
 });
 
+test('outbound reduction scans long separator runs in linear time and still finds assignments', () => {
+  const stats = () => ({ classes: new Set<string>(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 });
+  const options = { replaceSecretFieldNames: true, redactTokenCredentials: true };
+  for (const separator of ['-', '.', '_']) {
+    const run = separator.repeat(256 * 1024);
+    const started = performance.now();
+    const reduced = redactValue({ text: run }, stats(), '', options) as { text: string };
+    const elapsed = performance.now() - started;
+    assert.equal(reduced.text, run, `a run of ${JSON.stringify(separator)} is left as it is`);
+    assert.ok(elapsed < 1000, `a 256 KB run of ${JSON.stringify(separator)} reduces in well under a second (took ${Math.round(elapsed)} ms)`);
+  }
+  const afterRun = redactValue({ text: `${'-'.repeat(4096)} NPM_TOKEN=plain-after-run npm publish` }, stats(), '', options) as { text: string };
+  assert.equal(afterRun.text.includes('plain-after-run'), false, 'an assignment after a long run is still redacted');
+  const glued = redactValue({ text: `${'-'.repeat(4096)}NPM_TOKEN=plain-glued-value` }, stats(), '', options) as { text: string };
+  assert.equal(glued.text.includes('plain-glued-value'), false, 'an assignment glued to a long run is still redacted');
+  const longName = redactValue({ text: `export ${'A'.repeat(100)}_NPM_TOKEN=plain-long-name` }, stats(), '', options) as { text: string };
+  assert.equal(longName.text.includes('plain-long-name'), false, 'a value under a very long name is still redacted');
+  const kept = redactValue({ text: `${'-'.repeat(4096)} max_tokens=100 next_page_token=abc123` }, stats(), '', options) as { text: string };
+  assert.ok(kept.text.endsWith(' max_tokens=100 next_page_token=abc123'), 'counts and cursors after a long run are kept');
+});
+
 test('a capsule drops token values held in arrays, objects, acronym names and command strings', () => {
   const plainValues = ['plain-acronym-value', 'plain-array-value', 'plain-object-value', 'plain-command-value', 'plain-npmrc-value'];
   const native = { type: 'tool_use', name: 'Bash', input: {
