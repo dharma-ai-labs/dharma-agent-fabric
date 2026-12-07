@@ -237,6 +237,20 @@ function redactString(value: string, stats: RedactionStats, _options: RedactionO
   return output;
 }
 
+// HQ refuses a content capsule whose nativeProviderPayload has any key whose
+// normalized name holds one of these segments, whatever its value. Keep this
+// list equal to SECRET_FIELD in HQ's trajectory capsule input check.
+const HQ_SECRET_FIELD = /(?:^|_)(?:authorization|proxy_authorization|cookie|set_cookie|password|passwd|secret|client_secret|api_key|access_token|refresh_token|auth_token|private_key|credential|aws_secret_access_key)(?:$|_)/i;
+
+/**
+ * The name a secret field is kept under. It is derived from the original name,
+ * so it is stable and two fields of one object never share it, and it holds
+ * no secret segment (the hash is hexadecimal).
+ */
+function secretFieldPlaceholder(key: string): string {
+  return `redacted_field_${sha256(key).slice(7, 23)}`;
+}
+
 function redactValue(value: unknown, stats: RedactionStats, key = '', options: RedactionOptions = {}, depth = 0): unknown {
   if (depth > 64) {
     stats.classes.add('maximum_redaction_depth');
@@ -272,6 +286,15 @@ function redactValue(value: unknown, stats: RedactionStats, key = '', options: R
   if (value && typeof value === 'object') {
     const output: Record<string, unknown> = {};
     for (const [childKey, child] of Object.entries(value as Record<string, unknown>)) {
+      if (HQ_SECRET_FIELD.test(normalizedFieldName(childKey))) {
+        // Both the name and the value go: HQ refuses the name itself.
+        if (child !== null && child !== undefined) {
+          stats.classes.add('sensitive_field');
+          stats.redactedValues += 1;
+        }
+        output[secretFieldPlaceholder(childKey)] = '[REDACTED:sensitive_field]';
+        continue;
+      }
       const redactedKey = redactString(childKey, stats, options);
       const safeKey = redactedKey === childKey
         ? childKey
