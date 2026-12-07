@@ -18,10 +18,12 @@ the command or prompt.
 
 ## Proposals and approvals
 
-Reads may complete automatically through the server-side organization tool
-broker. Paid or mutating tools are stored as proposals. Inspect the proposal's
-exact action, target, authority class, estimated cost, and source links before
-deciding.
+Use the control agent from the Dharma portal or the Agent Fabric CLI. The
+ChatGPT app does not offer the tools that create a conversation, send a
+message or read its events; in ChatGPT you can only list your own
+conversations. Paid or mutating actions the agent suggests are stored as
+proposals. Inspect the proposal's exact action, target, authority class,
+estimated cost, and source links before deciding.
 
 ```text
 dharma assistant approve --session-id <session-id> --tool-call-id <tool-call-id>

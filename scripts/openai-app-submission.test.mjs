@@ -75,8 +75,8 @@ test('the submission declares exactly the ChatGPT profile, with no merge or depl
   // The filter is live in production since platform #1909: the docs must say so.
   assert.match(checklist, /^- \[x\] The ChatGPT app is not given merge or deployment tools in practice\..*server-side filter.*#1909/m,
     'the checklist marks the filter item done, citing platform #1909');
-  assert.match(paragraphStarting(readme, 'The hosted server registers 65 tools'), /a ChatGPT connection sees only the 20-tool/,
-    'README.md must say ChatGPT is served the 20-tool profile');
+  assert.match(paragraphStarting(readme, 'The hosted server registers 65 tools'), /a ChatGPT connection sees only the 17-tool/,
+    'README.md must say ChatGPT is served the 17-tool profile');
   for (const [name, text] of [['README.md', readme], ['PUBLICATION_CHECKLIST.md', checklist]]) {
     assert.doesNotMatch(text, /must not be submitted|filter ships|not yet what ChatGPT sees|lists all 65 tools to every client/,
       `${name} still says the ChatGPT filter has not shipped`);
@@ -369,8 +369,13 @@ test('the submitted cases hold whatever order they run in, including after a dec
   assert.doesNotMatch(listing.expected_output, /limit 5\b|exactly 5 trajectories/, 'a newer managed trajectory must not push T1 out of TC-3');
   assert.match(listing.expected_output, /limit 50/, 'TC-3 lists up to 50 rows, so T1 to T5 stay in the list');
   assert.match(listing.expected_output, /whether or not a write tool ran/i, 'TC-3 says in the submitted text that a prior write does not change it');
+  // The ChatGPT app cannot create a conversation, so TC-5 says where they are
+  // created instead of allowing one the reviewer created from ChatGPT.
   const sessions = testCaseById('TC-5');
-  assert.match(sessions.expected_output, /whether or not a write tool ran/i, 'TC-5 says in the submitted text that a prior write does not change it');
+  assert.match(sessions.expected_output, /created in the Dharma portal or the Agent Fabric CLI, not in ChatGPT/, 'TC-5 says conversations are not created in ChatGPT');
+  assert.doesNotMatch(sessions.expected_output, /fabric_control_agent_create_session/, 'TC-5 names no tool outside the ChatGPT profile');
+  assert.match(listing.expected_output, /Rows newer than \{\{REVIEWER_T5_ID\}\}[^.]*are allowed/, 'TC-3 allows rows newer than T5');
+  assert.doesNotMatch(listing.expected_output, /control agent/, 'TC-3 does not point at a control-agent message ChatGPT cannot send');
   const tc3Guide = guide.slice(guide.indexOf('### TC-3 '), guide.indexOf('### TC-4 '));
   assert.doesNotMatch(tc3Guide, /limit` 5\b|exactly 5 trajectories/, 'REVIEWER_GUIDE.md TC-3 matches the submitted case');
   const tc5Guide = guide.slice(guide.indexOf('### TC-5 '), guide.indexOf('### Negative cases'));
@@ -415,8 +420,8 @@ test('the seed capsules are default capsules, so the 90-day retention is the sho
   assert.match(step4, /content disclosure policy[^.]*off/i, 'both step-4 options run with content synchronization off');
 });
 
-// 393-F3: since platform #1909 a ChatGPT OAuth client sees only the 20-tool
-// profile, so each capture instruction must name the client it uses.
+// 393-F3: since platform #1909 a ChatGPT OAuth client sees only the
+// profile (17 tools since platform #2211), so each capture instruction must name the client it uses.
 // 393-R5-1: the platform treats a client as ChatGPT only when it registered
 // dynamically with every redirect URI on https://chatgpt.com, and ChatGPT
 // developer mode never shows the raw tools/list. So an operator's capture

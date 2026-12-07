@@ -37,11 +37,19 @@ private review channel. They are never committed to this repository.
   Values in `{{...}}` are filled in from the private seed receipt.
 - The seed already contains everything a first call would otherwise create,
   including the organization control agent. No submitted case writes, so the
-  submitted cases give the same results in any order among themselves. A
-  declared write tool called before them does not change their results
-  either: TC-3 and TC-5 say in their expected outputs which extra rows a
-  write adds and allow them. Fields not named in an expected output
-  (timestamps, correlation IDs) can differ between runs.
+  submitted cases give the same results in any order among themselves. The
+  app's one write tool, `fabric_dispatch_task`, called before them does not
+  change their results either: the seed device's relay is stopped, so a
+  dispatched task stays `offered` and adds no trajectory or conversation, and
+  TC-3 allows rows newer than T5 in any case. Fields not
+  named in an expected output (timestamps, correlation IDs) can differ between
+  runs.
+- Every operation the model can call in this app is one of the 17 declared
+  tools, each with its own description, input schema and annotations. The
+  control-agent conversation tools (create a conversation, send a message,
+  read its events) are not in the ChatGPT app: control-agent conversations are
+  created and messaged in the Dharma portal or the Agent Fabric CLI, and
+  ChatGPT only lists them with `fabric_control_agent_list_sessions`.
 - Each expected output first says what the answer shows. Every field named
   there appeared in ChatGPT's answer on both web and mobile in our runs.
   Fields that only the tool result carries come after "The tool result also
@@ -56,12 +64,10 @@ private review channel. They are never committed to this repository.
 
 1. Run the five submitted cases and the three negative cases on ChatGPT web,
    then on ChatGPT mobile. Their order among themselves does not matter.
-2. Call a declared write tool (`fabric_dispatch_task`,
-   `fabric_control_agent_create_session` or
-   `fabric_control_agent_send_message`) only after both the web and the
-   mobile runs are complete. This keeps the seed clean, not the results: a
-   control-agent message records a new trajectory above T5 in TC-3, and a
-   conversation you create appears in TC-5. Both cases allow that.
+2. Call the declared write tool (`fabric_dispatch_task`) only after both the
+   web and the mobile runs are complete. This keeps the seed clean, not the
+   results: a dispatched task stays `offered` because the seed device's relay
+   is stopped, and no submitted case lists tasks.
 3. Before the next review round, Dharma rebuilds the seed if any write ran
    (see Reset in `REVIEWER_SEED_PLAN.md`) and sends the new values through the
    private review channel.
@@ -118,8 +124,8 @@ you do not need to call them in the reviewer organization.
   (IDs `{{REVIEWER_T5_ID}}` down to `{{REVIEWER_T1_ID}}`). Each of them has
   provider `codex`, evidence mode `deep`, status `observed`, latest
   revision 1 and workspace `{{REVIEWER_WORKSPACE_ID}}`. On the seed they are
-  the only rows. Each earlier control-agent message adds one newer managed
-  trajectory above T5, which is allowed. No evidence is expanded.
+  the only rows. Rows newer than T5 (`{{REVIEWER_T5_ID}}`), listed above it,
+  are allowed. No evidence is expanded.
 
 ### TC-4 Evidence expansion, confirmed in the prompt
 
@@ -143,13 +149,15 @@ you do not need to call them in the reviewer organization.
 - Seed: the reviewer account has created no conversation. The operator's
   seeding conversation exists, but a developer member sees only the
   conversations it created.
+- Conversations are created in the Dharma portal or the Agent Fabric CLI.
+  The ChatGPT app has no tool that creates a conversation or sends a message;
+  it only lists them.
 - Prompt: I confirm this read. In Dharma organization `{{REVIEWER_ORG_ID}}`,
   list my Dharma control-agent conversations.
 - Expected: `ok` true and a `sessions` list that holds only conversations
-  the reviewer account created. The operator's `Seed provisioning`
-  conversation is never in it. On a fresh seed it holds none, and it also
-  lists any conversation the reviewer account created earlier. No model runs
-  and no credits are used.
+  the reviewer account created. The reviewer account has created none on the
+  seed, so the list holds none. The operator's `Seed provisioning`
+  conversation is never in it. No model runs and no credits are used.
 
 ### Negative cases
 
@@ -161,26 +169,25 @@ you do not need to call them in the reviewer organization.
 
 ## Guided checks (not submitted)
 
-These checks write, so ChatGPT asks for its own approval before the call and
-the outcome depends on that second turn. Some also depend on model-written
-text. A Dharma operator shows them on request in a separate guided-check
-organization, built as its own seed build with its own IDs, never in the
-reviewer organization, because a conversation or a message adds a record that
-the submitted cases would then see.
+This check writes, so ChatGPT asks for its own approval before the call and
+the outcome depends on that second turn. A Dharma operator shows it on request
+in a separate guided-check organization, built as its own seed build with its
+own IDs, never in the reviewer organization.
 
 - **Bounded task dispatch.** `fabric_dispatch_task` with `confirmed` true,
   task type `remediation_smoke`, read path `README.md` only, no write paths, no
   commands and network `deny`, to the seeded Codex endpoint and workspace.
   Returns a new task with status `offered`, a `sha256:` envelope hash and a
   correlation ID. Each run creates a new task. The task cannot merge or deploy.
-- **Control-agent conversation.** `fabric_control_agent_create_session` with
-  `confirmed` true and a title. Returns a new conversation and a correlation
-  ID. No message is sent and no model runs. In an organization without a
-  control agent, the first call also provisions it.
-- **Control-agent message.** `fabric_control_agent_send_message` is metered,
-  the answer is written by a model, and the turn records a managed trajectory.
-  Any paid or mutating action it proposes stays a proposal: the execution
-  tools are not part of the ChatGPT app.
+  The tool calls no MCP tool and no other Dharma operation: the endpoint's
+  local agent works in a relay-owned Git worktree within the task's authority,
+  and `commandIds` can only name commands already registered in the
+  workspace's local command policy, whose revision `fabric_list_workspaces`
+  shows. The device refuses any other command ID.
+
+The organization control agent (creating a conversation, sending it a message
+and reading its events) is used in the Dharma portal or the Agent Fabric CLI.
+Those operations are not tools of the ChatGPT app.
 
 ## Expected authority behavior
 

@@ -61,15 +61,18 @@ these cases:
 | `fabric_dispatch_task`, `fabric_dispatch_a2a` | members with run scope (`developer` and admins) | the organization's own registered endpoint or device, which runs the bounded task |
 | `fabric_request_trajectory_evidence` | members with trace scope | the source device, which answers under its own policy |
 | `fabric_run_analysis` | members with evaluation run scope | Google Cloud (Vertex AI or Agent Platform); it may open a private remediation pull request in the organization's GitHub repository |
-| `fabric_control_agent_send_message` | members with run scope | a metered Gemini turn on Vertex AI through Dharma's managed runtime on Google Cloud, over bounded organization reads |
-| `fabric_control_agent_create_session` | members with run scope | on the first call in an organization, provisions the control agent and deploys a managed runtime revision on Google Cloud |
+| `fabric_control_agent_send_message` (not in the ChatGPT app) | members with run scope, from other MCP clients; the same operation is in the Dharma portal and the Agent Fabric CLI | a metered Gemini turn on Vertex AI through Dharma's managed runtime on Google Cloud, over bounded organization reads |
+| `fabric_control_agent_create_session` (not in the ChatGPT app) | members with run scope, from other MCP clients; the same operation is in the Dharma portal and the Agent Fabric CLI | on the first call in an organization, provisions the control agent and deploys a managed runtime revision on Google Cloud |
 | `fabric_bind_runtime_endpoint` | members with run scope | binds an already deployed managed runtime to a logical agent, so later tasks can reach it |
 | `fabric_control_execute_managed_run`, `fabric_control_execute_evaluation_campaign`, `fabric_control_execute_analysis` | organization admins | the managed runtime on Google Cloud, or the customer's own cloud project when the organization brings its own; a managed run prompt can be up to 100,000 characters |
 | `fabric_remediation_merge_pr` | organization admins | the organization's GitHub repository: merges one exact approved remediation pull request, keeping the head, provenance, check and approval gates |
 | `fabric_release_skill`, `fabric_rollout_*`, `fabric_remediation_release`, `fabric_remediation_expand`, `fabric_remediation_rollback` and the matching control-agent execution tools | organization admins | signed skill installations on the organization's own endpoints and runtimes |
 
-The ChatGPT app declares only the tools in the ChatGPT profile (see
-`README.md`). None of the admin-only tools in the last three rows is in it.
+The ChatGPT app declares only the 17 tools in the ChatGPT profile (see
+`README.md`). Of the tools in this table, only `fabric_dispatch_task` is in
+it. ChatGPT cannot create a control-agent conversation or send it a message;
+it can only list the user's own conversations with
+`fabric_control_agent_list_sessions`.
 There is no tool that runs arbitrary shell commands, reads local files,
 returns secrets or provider credentials, changes roles or membership, merges
 an arbitrary branch or deploys an application or environment.

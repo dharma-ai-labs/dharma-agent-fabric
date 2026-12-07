@@ -21,7 +21,7 @@ The app authenticates the user to Dharma and exposes organization-level intent t
 ## Tool surface
 
 The hosted server registers 65 tools. Every authenticated client other than
-ChatGPT sees all 65; a ChatGPT connection sees only the 20-tool ChatGPT profile
+ChatGPT sees all 65; a ChatGPT connection sees only the 17-tool ChatGPT profile
 described below. `live-mcp-tools.snapshot.json` records them exactly as the server
 registers them: names, titles, descriptions, annotations, confirmation and
 required inputs. `mcp-tool-catalog.json` adds the backend scope, admin-only flag,
@@ -61,15 +61,31 @@ hash, or rejects it with `fabric_control_reject_proposal`.
 ## ChatGPT tool profile
 
 `AGENTS.md` sets the security default "No direct merge or deployment
-authority". The ChatGPT app therefore declares a 20-tool profile, marked with
-`chatgptProfile: true` in the catalog: 17 reads, `fabric_dispatch_task`,
-`fabric_control_agent_create_session` and `fabric_control_agent_send_message`.
+authority". The ChatGPT app therefore declares a 17-tool profile, marked with
+`chatgptProfile: true` in the catalog: 16 reads and `fabric_dispatch_task`.
 It leaves out the remediation lifecycle (including `fabric_remediation_merge_pr`),
 skill release and every rollout tool (including `fabric_rollout_rollback`),
-learning-policy administration, control-agent execution, endpoint binding and
-evidence-request writes. `npm run mcp:catalog:verify` fails if the submission
-declares any other tool, or if the profile gains a merge, release or rollout
-tool. All submitted test cases use only read-only profile tools.
+learning-policy administration, endpoint binding, evidence-request writes and
+every control-agent tool except `fabric_control_agent_list_sessions`.
+`npm run mcp:catalog:verify` fails if the submission declares any other tool,
+or if the profile gains a merge, release or rollout tool. All submitted test
+cases use only read-only profile tools.
+
+Every model-callable operation in the ChatGPT app is a declared tool with its
+own description, input schema and annotations. The control-agent conversation
+tools (`fabric_control_agent_create_session`,
+`fabric_control_agent_send_message` and `fabric_control_agent_list_events`)
+are not in the profile: a control-agent message runs organization reads and
+records proposals that are not tools of the ChatGPT app. Conversations are
+created and messaged in the Dharma portal or the Agent Fabric CLI; ChatGPT
+only lists them with `fabric_control_agent_list_sessions`.
+`fabric_dispatch_task` calls no MCP tool and no other Dharma operation: it
+sends one signed task to a registered local endpoint, and its `commandIds` can
+only name commands already registered in the workspace's local command policy.
+
+Release 1.0.5 of the plugin package: send_message, create_session and
+list_events are no longer in the ChatGPT app; every model-callable operation in
+this app is a declared tool with its own description, schema and annotations.
 
 Owner decision (Nick, 2026-10-31): ship a server-side filter keyed to the ChatGPT OAuth
 client in the HQ control plane, so ChatGPT is served only the declared profile.
@@ -77,11 +93,14 @@ AGENTS.md stays unchanged.
 
 The filter is live in production since platform #1909 (merge commit
 `724df4d7`, 2026-11-08). For a ChatGPT OAuth client, `tools/list` returns only
-the 20 profile tools and a call to any other tool is refused; if the server
+the profile tools and a call to any other tool is refused; if the server
 cannot tell which client it is serving, it returns an error rather than the
 full list. Other clients still see all 65 tools. The filter is a platform
-change and is not part of this package. With it live, the platform condition
-for submission is met; the submission itself is still the owner's action.
+change and is not part of this package. The 17-tool profile needs platform
+#2211, which removes the three control-agent conversation tools from the
+server's ChatGPT profile; until it is deployed, ChatGPT is still served 20
+tools, so 1.0.5 is not submitted before then. The submission itself is still
+the owner's action.
 
 ## Plugin package (ZIP for the OpenAI plugin portal)
 
@@ -126,7 +145,7 @@ copy of `chatgpt-app-submission.json` that stays outside the repository:
 
 ```sh
 node scripts/openai-app-submission-filled.mjs <substituted-copy.json>
-node scripts/openai-plugin-package.mjs --submission <substituted-copy.json> --demo-recording-url <https URL of the walkthrough> --out <outside-the-repo>/dharma-agent-fabric-1.0.4.zip
+node scripts/openai-plugin-package.mjs --submission <substituted-copy.json> --demo-recording-url <https URL of the walkthrough> --out <outside-the-repo>/dharma-agent-fabric-1.0.5.zip
 ```
 
 A draft from the committed file (`--allow-placeholders`) is for checking the
@@ -179,7 +198,7 @@ former TC-6 is now TC-5.
   `unknown` with the single reason `not_supplied`. Do not add confirmation
   values, or source, host, submitted or released snapshots, that nobody
   observed. ChatGPT developer mode never shows the raw `tools/list`, so the
-  ChatGPT side is checked there: the connector lists exactly the 20 tools
+  ChatGPT side is checked there: the connector lists exactly the 17 tools
   marked `chatgptProfile: true` in `mcp-tool-catalog.json`, and when asked to
   call a tool outside the profile, ChatGPT does not offer the tool and the
   conversation shows no `tools/call` to it (`REVIEWER_SEED_PLAN.md`,
@@ -191,7 +210,7 @@ former TC-6 is now TC-5.
   `--profile chatgpt` is only for a capture that really came through a
   ChatGPT-registered OAuth client (one registered dynamically with every
   redirect URI on `https://chatgpt.com`); the usual operator cannot make one.
-  Such a capture is checked against the 20-tool profile by replacing the last
+  Such a capture is checked against the 17-tool profile by replacing the last
   command with
   `node scripts/verify-mcp-catalog.mjs --snapshot-manifest manifest.json --profile chatgpt`,
   against the same criterion. Refresh `live-mcp-tools.snapshot.json` only when
