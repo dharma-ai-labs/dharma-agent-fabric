@@ -134,7 +134,7 @@ field (any name holding `password`, `passwd`, `secret`, `api_key`, `credential`,
 `access_token`, `refresh_token`, `auth_token`, `authorization`, `cookie` or a
 longer form of these) is kept under a placeholder name, `redacted_field_` and
 16 hex digits derived from the original name, with the value
-`[REDACTED:sensitive_field]`. Any value except `null`, numbers and booleans
+`[REDACTED:sensitive_field]`. Every value, `null`, numbers and booleans
 included, becomes `[REDACTED:sensitive_field]` under a key whose name, with
 camel case, dashes and spaces turned into underscores and lowercased, is one of
 `authorization`, `authorization_header`, `proxy_authorization`,
@@ -154,11 +154,16 @@ included. Usage and count names (`max_tokens`, `input_tokens`, `token_count`,
 `tokens_used`, `totalTokenCount`), `token_type`, `tokenizer`, pagination
 cursors (`page_token`, `nextPageToken`, `continuation_token`, `sync_token`) and
 tokenizer special tokens (`eos_token`, `bos_token`, `pad_token`) are kept.
-Inside strings, an assignment to a name ending in `token`, `secret`,
-`password` or `passwd` with `=` touching both sides (`NPM_TOKEN=x`, `export
-GITHUB_TOKEN=x`, `.npmrc` `_authToken=x`, `DB_PASSWORD=x`) and an
-`Authorization: token x` or `Authorization: Bearer x` header become
-`[REDACTED:secret_assignment]` or `[REDACTED:authorization_header]`.
+Inside strings, an assignment with `=` touching both sides (`NPM_TOKEN=x`,
+`export GITHUB_TOKEN=x`, `.npmrc` `_authToken=x`, `DB_PASSWORD=x`) becomes
+`[REDACTED:secret_assignment]`, name and value. The name is the whole run of
+letters, digits, `_`, `.` and `-` just before `=`, of any length, and it must
+end in `token`, `secret`, `password` or `passwd` in any case. A name ending in
+`token` is kept with its value when the key rule above would keep it (for
+example `next_page_token=abc`); the whole name is judged, so `MY_NEXT_TOKEN=x`
+is redacted although `next_token=x` is kept. An `Authorization:` header with a
+`token`, `Bearer`, `Basic` or `Digest` scheme becomes
+`[REDACTED:authorization_header]`.
 
 The colon and spaced forms that config files use are redacted too, for a name
 ending in `token`, `secret`, `password`, `passwd` or `api_key`, and for the
