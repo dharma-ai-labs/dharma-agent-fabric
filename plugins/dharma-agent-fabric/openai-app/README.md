@@ -79,9 +79,17 @@ are not in the profile: a control-agent message runs organization reads and
 records proposals that are not tools of the ChatGPT app. Conversations are
 created and messaged in the Dharma portal or the Agent Fabric CLI; ChatGPT
 only lists them with `fabric_control_agent_list_sessions`.
-`fabric_dispatch_task` calls no MCP tool and no other Dharma operation: it
-sends one signed task to a registered local endpoint, and its `commandIds` can
-only name commands already registered in the workspace's local command policy.
+`fabric_dispatch_task` itself calls no other MCP tool and no other Dharma
+operation: the server records and signs one task, and the selected device picks
+it up. The endpoint's local coding agent (for example Codex or Claude Code)
+works on it in a relay-owned Git worktree of that workspace, under the agent's
+own sandbox and tool limits and the device's local policy; depending on the
+agent, it may run shell commands inside its sandbox. Its `commandIds` can only
+name commands already registered in the workspace's local command policy; the
+device refuses any other ID before the agent starts. The submission's
+justifications for `fabric_dispatch_task` and
+`fabric_control_agent_list_sessions` are the server's descriptions of those
+tools, word for word.
 
 Release 1.0.5 of the plugin package: send_message, create_session and
 list_events are no longer in the ChatGPT app; every model-callable operation in

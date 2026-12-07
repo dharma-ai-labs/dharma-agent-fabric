@@ -179,11 +179,15 @@ own IDs, never in the reviewer organization.
   commands and network `deny`, to the seeded Codex endpoint and workspace.
   Returns a new task with status `offered`, a `sha256:` envelope hash and a
   correlation ID. Each run creates a new task. The task cannot merge or deploy.
-  The tool calls no MCP tool and no other Dharma operation: the endpoint's
-  local agent works in a relay-owned Git worktree within the task's authority,
-  and `commandIds` can only name commands already registered in the
-  workspace's local command policy, whose revision `fabric_list_workspaces`
-  shows. The device refuses any other command ID.
+  The tool itself calls no other MCP tool and no other Dharma operation: the
+  server records and signs the task, and the device picks it up. The
+  endpoint's local coding agent then works in a relay-owned Git worktree of
+  that workspace, under the agent's own sandbox and tool limits and the
+  device's local policy; depending on the agent, it may run shell commands
+  inside its sandbox. `commandIds` can only name commands already registered
+  in the workspace's local command policy, whose revision
+  `fabric_list_workspaces` shows; the device refuses any other ID before the
+  agent starts.
 
 The organization control agent (creating a conversation, sending it a message
 and reading its events) is used in the Dharma portal or the Agent Fabric CLI.
