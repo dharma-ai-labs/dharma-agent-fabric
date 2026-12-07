@@ -14,7 +14,7 @@ import {
   type SessionTurn,
   type SourceRecord,
 } from '@dharma-ai-labs/agent-fabric-provider-adapters';
-import { AgentFabricRequestError } from '@dharma-ai-labs/agent-fabric-relay-client';
+import { AgentFabricRequestError, isDefinitiveAgentFabricRejection } from '@dharma-ai-labs/agent-fabric-relay-client';
 
 export interface SessionSegmentStore {
   /** Keeps the raw segment and its capsule in the local encrypted vault. */
@@ -24,7 +24,11 @@ export interface SessionSegmentStore {
   }): Promise<void>;
   /** The head HQ has accepted for this trajectory, if any. */
   head(capsule: TrajectoryCapsule): Promise<{ revision: number; capsuleHash: string } | null>;
-  /** Queues, reserves and uploads one committed capsule. A failure leaves it queued. */
+  /**
+   * Queues, reserves and uploads one committed capsule. A failure leaves it
+   * queued, except a definitive secret-disclosure refusal: the store retires
+   * that capsule before it throws, and capture goes on.
+   */
   sync(capsule: TrajectoryCapsule): Promise<void>;
 }
 
@@ -65,7 +69,7 @@ export interface SessionSegmentCaptureReport {
   segments: Array<{
     sessionId: string; trajectoryId: string; index: number; capsuleHash: string; status: string;
     coverage: string; bytes: number; recordCount: number; timeRange: { start: string; end: string };
-    outcome: 'planned' | 'synced' | 'already_on_server' | 'queued';
+    outcome: 'planned' | 'synced' | 'already_on_server' | 'queued' | 'retired';
   }>;
 }
 
@@ -342,13 +346,16 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
           segment.outcome = 'queued';
           try {
             await input.store.sync(capsule);
+            segment.outcome = 'synced';
           } catch (error) {
             if ((error as Error).message === DAILY_LIMIT_MESSAGE) throw new StopSession('daily_upload_limit', true);
             // HQ's answer says why it refused the segment; a failure with no answer has nothing more to report.
             if (error instanceof AgentFabricRequestError) recordFailure(error);
-            throw new StopSession('sync_failed', true);
+            // HQ would refuse a secret-disclosure segment on every retry. The store has
+            // retired it and the ledger is past it, so the next segment and later sessions go on.
+            if (!isDefinitiveSecretDisclosureRejection(error)) throw new StopSession('sync_failed', true);
+            segment.outcome = 'retired';
           }
-          segment.outcome = 'synced';
         }
       }
       if (input.deadline !== undefined && now().getTime() >= input.deadline) throw new StopSession('time_budget_exhausted', true);
@@ -432,6 +439,13 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
     }
   }
   return report;
+}
+
+// HQ answers with the code itself; older servers put it after a policy_boundary code.
+export function isDefinitiveSecretDisclosureRejection(error: unknown): boolean {
+  if (!isDefinitiveAgentFabricRejection(error)) return false;
+  return (error as { serverCode?: unknown }).serverCode === 'secret_disclosure_forbidden'
+    || /^policy_boundary:\s*secret_disclosure_forbidden(?:\s|\.|$)/.test(String((error as Error).message));
 }
 
 /** A stable code for a session failure. Messages are not reported: they can carry paths or content. */

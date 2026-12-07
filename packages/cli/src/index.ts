@@ -16,7 +16,7 @@ import {
 import { buildTrajectoryCapsule, captureContentRecord, containsDisallowedLocalPath, isCaptureContent, policyCaptureContent, redactValue, referencesExcludedPath, trajectoryCapsuleHash, trajectorySegmentSessionLink, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import { assertPolicy, loadOrganizationPolicy, verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import { agyAdapter, claudeAdapter, codexAdapter, hermesAdapter, listProviderSessionFiles, providerAdapters, providerExecutionRecords, providerLaunch, providerProcessEnvironment, providerSessionId, sessionWorkspaceQualified, type ProviderSession } from '@dharma-ai-labs/agent-fabric-provider-adapters';
-import { RELAY_SESSION_CAPTURE_TICK_MS, assertSessionSegmentUploadAvailable, captureSessionSegments, relaySessionCaptureBlocked, relaySessionCaptureSettings, sessionFailureDetail, type SessionSegmentCaptureReport } from './sessionSegmentCapture.js';
+import { RELAY_SESSION_CAPTURE_TICK_MS, assertSessionSegmentUploadAvailable, captureSessionSegments, relaySessionCaptureBlocked, relaySessionCaptureSettings, isDefinitiveSecretDisclosureRejection, sessionFailureDetail, type SessionSegmentCaptureReport } from './sessionSegmentCapture.js';
 import {
   AgentFabricClient, beginEnrollment, loadDeviceIdentity, loadOrCreateDeviceIdentity, normalizeHqUrl, pollEnrollment,
   assertDeviceEnrollmentAnchorAbsent, deleteActiveSkillAuthorizationAnchor, loadActiveSkillAuthorizationAnchor, loadDeviceEnrollmentAnchor, saveActiveSkillAuthorizationAnchor,
@@ -2052,13 +2052,6 @@ function definitiveCapsuleContractRejection(error: unknown): string | null {
   if (!isDefinitiveAgentFabricRejection(error)) return null;
   const code = (error as { serverCode?: unknown }).serverCode;
   return typeof code === 'string' && CAPSULE_CONTRACT_REJECTION_CODES.has(code) ? code : null;
-}
-
-// HQ answers with the code itself; older servers put it after a policy_boundary code.
-function isDefinitiveSecretDisclosureRejection(error: unknown): boolean {
-  if (!isDefinitiveAgentFabricRejection(error)) return false;
-  return (error as { serverCode?: unknown }).serverCode === 'secret_disclosure_forbidden'
-    || /^policy_boundary:\s*secret_disclosure_forbidden(?:\s|\.|$)/.test(String((error as Error).message));
 }
 
 export function publishedPackageCanDeferSecretEvidence(

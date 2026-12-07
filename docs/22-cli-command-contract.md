@@ -158,9 +158,10 @@ default 15), `--capture-lookback-hours` (1 to 720, default 24),
 captures nothing and logs `session_capture_requires_session_allowlist`. One tick
 holds the task lock for about 30 seconds at most, and continues after the next
 task poll. A segment HQ refuses with `secret_disclosure_forbidden` is retired
-from the upload queue (its raw evidence stays in the local vault), so the next
-tick captures again. When HQ answered a failed request, the log line carries its
-code and `httpStatus`, never its message.
+from the upload queue (its raw evidence stays in the local vault) and reported
+with outcome `retired`; capture goes on with the next segment and the later
+sessions in the same tick. When HQ answered a failed request, the log line
+carries its code and `httpStatus`, never its message.
 
 ## Tasks
 
