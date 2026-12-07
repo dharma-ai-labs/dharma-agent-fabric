@@ -130,7 +130,14 @@ function deterministicUuid(value: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-type RedactionOptions = { pseudonymizeIdentity?: boolean };
+type RedactionOptions = {
+  pseudonymizeIdentity?: boolean;
+  /**
+   * Replace every key HQ treats as a secret field name, as a content capsule's
+   * native payload needs. Off for callers that use reduction to detect secrets.
+   */
+  replaceSecretFieldNames?: boolean;
+};
 
 function globPattern(pattern: string): RegExp {
   const normalized = pattern.replaceAll('\\', '/').replace(/^\.\//, '');
@@ -286,7 +293,7 @@ function redactValue(value: unknown, stats: RedactionStats, key = '', options: R
   if (value && typeof value === 'object') {
     const output: Record<string, unknown> = {};
     for (const [childKey, child] of Object.entries(value as Record<string, unknown>)) {
-      if (HQ_SECRET_FIELD.test(normalizedFieldName(childKey))) {
+      if (options.replaceSecretFieldNames && HQ_SECRET_FIELD.test(normalizedFieldName(childKey))) {
         // Both the name and the value go: HQ refuses the name itself.
         if (child !== null && child !== undefined) {
           stats.classes.add('sensitive_field');
@@ -699,6 +706,7 @@ export function buildTrajectoryCapsule(input: {
       ? { contentOmitted: true, omissionReason: 'configured_excluded_path' }
       : redactValue(captureContentRecord(record.native, captureContent), stats, '', {
         pseudonymizeIdentity: input.policy.evidence.pseudonymizeIdentity,
+        replaceSecretFieldNames: true,
       });
     const payload: Record<string, unknown> & { recordBytes: number } = {
       nativeKind: mode === 'customer_authorized_content' ? safeSourceKind(record) : recordKind,

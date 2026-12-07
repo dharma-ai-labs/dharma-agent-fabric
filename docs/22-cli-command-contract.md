@@ -128,12 +128,13 @@ ledger and sends it; a second run skips the segments in the ledger, and one run
 never sends more than `--maximum-upload-bytes` or the policy's daily limit.
 
 The policy's `evidence.captureContent` decides what a content capsule keeps of
-each record. `full` (the default) keeps the redacted native record. A key
-whose name HQ treats as a secret field (any name holding `password`, `passwd`,
-`secret`, `api_key`, `credential`, `private_key`, `access_token`,
-`refresh_token`, `auth_token`, `authorization`, `cookie` or a longer form of
-these) is kept under a placeholder name, `redacted_field_` and 16 hex digits
-derived from the original name, with the value `[REDACTED:sensitive_field]`.
+each record. `full` (the default) keeps the redacted native record. In the
+capsule, a key whose name HQ treats as a secret field (any name holding
+`password`, `passwd`, `secret`, `api_key`, `credential`, `private_key`,
+`access_token`, `refresh_token`, `auth_token`, `authorization`, `cookie` or a
+longer form of these) is kept under a placeholder name, `redacted_field_` and
+16 hex digits derived from the original name, with the value
+`[REDACTED:sensitive_field]`.
 `prompts_and_responses` keeps only the typed prompts and the assistant's text:
 tool inputs and results, MCP results included, and reasoning are left out. Each
 tool-call event carries `omittedToolCalls`, the left-out calls counted by tool

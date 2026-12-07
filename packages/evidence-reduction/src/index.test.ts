@@ -339,9 +339,10 @@ test('customer-authorized content replaces secret field names so HQ accepts the 
 test('secret field name replacement is deterministic and leaves other keys alone', () => {
   const stats = () => ({ classes: new Set<string>(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 });
   const raw = { apiKeyBackup: 'synthetic-key-value', 'client-secret': 'synthetic-secret-value', token: 'synthetic-token', name: 'build', count: 2 };
-  const once = redactValue(raw, stats()) as Record<string, unknown>;
-  assert.deepEqual(redactValue(raw, stats()), once);
-  assert.deepEqual(redactValue(once, stats()), once, 'reducing again changes nothing');
+  const options = { replaceSecretFieldNames: true };
+  const once = redactValue(raw, stats(), '', options) as Record<string, unknown>;
+  assert.deepEqual(redactValue(raw, stats(), '', options), once);
+  assert.deepEqual(redactValue(once, stats(), '', options), once, 'reducing again changes nothing');
   assert.deepEqual(hqRefusedFields(once), []);
   assert.equal(once.name, 'build');
   assert.equal(once.count, 2);
@@ -352,6 +353,8 @@ test('secret field name replacement is deterministic and leaves other keys alone
   for (const key of replaced) assert.equal(once[key], '[REDACTED:sensitive_field]');
   assert.equal(JSON.stringify(once).includes('synthetic-key-value'), false);
   assert.equal(JSON.stringify(once).includes('synthetic-secret-value'), false);
+  // Without the option, reduction keeps key names: callers that only detect secrets see the same result as before.
+  assert.ok(Object.keys(redactValue(raw, stats()) as object).includes('apiKeyBackup'));
 });
 
 test('customer-authorized content omits records that reference configured excluded paths', () => {
@@ -632,10 +635,7 @@ test('nested serialized JSON arrays redact sensitive fields and escaped paths', 
     output: 'Results\n/tmp/hidden', url: 'https://dharma-ai.io/docs' }) }]) };
   const reduced = redactValue(raw, stats) as { text: string };
   const nested = JSON.parse(JSON.parse(reduced.text)[0].nested);
-  assert.equal(nested.password, undefined, 'a secret field name is replaced, not kept');
-  const placeholders = Object.keys(nested).filter((key) => /^redacted_field_[0-9a-f]{16}$/.test(key));
-  assert.equal(placeholders.length, 1);
-  assert.equal(nested[placeholders[0]!], '[REDACTED:sensitive_field]');
+  assert.equal(nested.password, '[REDACTED:sensitive_field]');
   assert.equal(nested.url, 'https://dharma-ai.io/docs');
   assert.equal(containsDisallowedLocalPath(reduced), false);
   assert.equal(JSON.stringify(reduced).includes('synthetic-secret-value'), false);
