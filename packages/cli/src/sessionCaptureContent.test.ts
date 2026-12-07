@@ -348,3 +348,41 @@ test('an evidence response leaves out tool and MCP content under prompts_and_res
     assert.equal(stats.classes.has('automatic_content_omission'), false);
   }
 });
+
+// Mirrors HQ's check on a content capsule's nativeProviderPayload: any key whose normalized
+// name holds one of these segments is refused, whatever its value.
+const HQ_SECRET_FIELD = /(?:^|_)(?:authorization|proxy_authorization|cookie|set_cookie|password|passwd|secret|client_secret|api_key|access_token|refresh_token|auth_token|private_key|credential|aws_secret_access_key)(?:$|_)/i;
+
+function hqRefusedFields(value: unknown, name = 'record'): string[] {
+  if (Array.isArray(value)) return value.flatMap((item, index) => hqRefusedFields(item, `${name}[${index}]`));
+  if (!value || typeof value !== 'object') return [];
+  return Object.entries(value as Record<string, unknown>).flatMap(([key, child]) => {
+    const normalized = key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[-\s]+/g, '_').toLowerCase();
+    return HQ_SECRET_FIELD.test(normalized) ? [`${name}.${key}`] : hqRefusedFields(child, `${name}.${key}`);
+  });
+}
+
+test('an evidence response replaces secret field names and drops their values, as a capsule does', async () => {
+  const cli = await import('./index.js') as unknown as Record<string, unknown>;
+  const expansion = cli.evidenceExpansionContent as (records: unknown[], policy: OrganizationPolicy, stats: RedactionStats) => string;
+  const plainValues = ['synthetic-db-value', 'synthetic-signing-value', 'synthetic-client-value', 'synthetic-codex-value'];
+  const records = [
+    { type: 'assistant', cwd: '/work/repo', timestamp: at(0), message: { role: 'assistant', content: [{
+      type: 'tool_use', id: 'toolu_db', name: 'query_db',
+      input: { db_password: plainValues[0], secret_key: plainValues[1], clientSecret: plainValues[2], query: 'select 1' },
+    }] } },
+    { type: 'response_item', timestamp: at(1), payload: {
+      type: 'function_call', name: 'query_db', call_id: 'call_db',
+      arguments: JSON.stringify({ db_password: plainValues[3], query: 'select 2' }),
+    } },
+  ];
+  assert.equal(hqRefusedFields(records).length, 3, 'the raw records hold names HQ refuses');
+  const stats = emptyStats();
+  const response = expansion(records, contentPolicy(), stats);
+  for (const value of plainValues) assert.equal(response.includes(value), false, `${value} is not sent`);
+  const lines = response.split('\n').map((line) => JSON.parse(line) as unknown);
+  assert.equal(lines.length, records.length);
+  assert.deepEqual(hqRefusedFields(lines), []);
+  assert.ok(response.includes('select 1') && response.includes('select 2'), 'fields that are not secrets are kept');
+  assert.ok(stats.classes.has('sensitive_field'));
+});
