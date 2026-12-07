@@ -1809,7 +1809,7 @@ export function taskResponsePreview(receipt: TaskReceipt) {
   const selected = candidates.at(-1);
   if (!selected) return null;
   const stats: RedactionStats = { classes: new Set(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 };
-  const redacted = String(redactValue(selected, stats));
+  const redacted = String(redactValue(selected, stats, '', { redactTokenCredentials: true }));
   return {
     text: redacted.slice(0, 8_000),
     truncated: redacted.length > 8_000,
@@ -7482,6 +7482,7 @@ export function evidenceExpansionContent(sourceRecords: unknown[], policy: Organ
   return sourceRecords.map((record) => redactValue(captureContentRecord(record, captureContent), stats, '', {
     pseudonymizeIdentity: policy.evidence.pseudonymizeIdentity,
     replaceSecretFieldNames: true,
+    redactTokenCredentials: true,
   })).map((record) => JSON.stringify(record)).join('\n');
 }
 

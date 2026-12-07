@@ -6,7 +6,10 @@ import type { ProviderSession, SourceRecord } from '@dharma-ai-labs/agent-fabric
 
 // `name` labels the redaction marker. `receiptClass` is the class the capsule's redaction receipt reports; HQ's
 // trajectory validator accepts only its own list of classes, so a newer pattern reports an accepted class.
-const SECRET_PATTERNS: Array<{ name: string; receiptClass?: string; pattern: RegExp }> = [
+// `outboundOnly` rules run only when the caller sets `redactTokenCredentials`, so stored repository
+// snapshots keep the classification they were made with. `keep` leaves a match that is not a secret.
+const SECRET_PATTERNS: Array<{ name: string; receiptClass?: string; pattern: RegExp; outboundOnly?: boolean;
+  keep?: (match: string) => boolean }> = [
   { name: 'private_key', pattern: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g },
   { name: 'github_token', pattern: /\b(?:gh[opusr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g },
   { name: 'openai_key', pattern: /\bsk-[A-Za-z0-9_-]{20,}\b/g },
@@ -20,6 +23,22 @@ const SECRET_PATTERNS: Array<{ name: string; receiptClass?: string; pattern: Reg
   { name: 'google_api_key', receiptClass: 'authorization', pattern: /\bAIza[0-9A-Za-z_-]{30,}\b/g },
   { name: 'slack_token', receiptClass: 'authorization', pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
   { name: 'generic_secret', receiptClass: 'authorization', pattern: /\b(?:client[_-]?secret|refresh[_-]?token|aws[_-]?secret[_-]?access[_-]?key|auth[_-]?token|x[_-]?api[_-]?key)\s*[:=]\s*["']?[A-Za-z0-9_./+=-]{8,}["']?/gi },
+  // An Authorization header with a scheme: `Authorization: token x`, `Authorization: Bearer x`.
+  { name: 'authorization_header', receiptClass: 'authorization', outboundOnly: true,
+    pattern: /(?<![A-Za-z0-9])(?:proxy[_-]?)?authorization\s*[:=]\s*["']?(?:token|bearer|basic|digest)\s+[^\s"',;]+/gi },
+  // An environment or config assignment to a name ending in token, secret or password, whatever
+  // the value looks like: `NPM_TOKEN=x`, `export GITHUB_TOKEN=x`, `.npmrc` `_authToken=x`,
+  // `DB_PASSWORD=x`. The name goes with the value. `=` must touch both sides, as in a shell or
+  // `.env` line, so ordinary code such as `token = next()` is left alone. Counts such as
+  // `max_tokens=100` do not end in `token`, and pagination and tokenizer names are kept.
+  { name: 'secret_assignment', receiptClass: 'authorization', outboundOnly: true,
+    pattern: /(?<![A-Za-z0-9])[A-Za-z0-9_.-]*(?:token|secret|password|passwd)=(?!=)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'`;,&|<>()]+)/gi,
+    keep: (match) => {
+      const separator = match.indexOf('=');
+      const name = match.slice(0, separator);
+      return match.slice(separator + 1).startsWith('[REDACTED:') || (/token$/i.test(name) && !isTokenCredentialName(name));
+    } },
+  { name: 'npm_token', receiptClass: 'authorization', outboundOnly: true, pattern: /\bnpm_[A-Za-z0-9]{36}\b/g },
 ];
 
 /** Every redaction class a secret pattern hit can report in a capsule's redaction receipt. */
@@ -137,6 +156,15 @@ type RedactionOptions = {
    * native payload needs. Off for callers that use reduction to detect secrets.
    */
   replaceSecretFieldNames?: boolean;
+  /**
+   * Set by every reduction whose output leaves the device or another session
+   * reads (capsules, evidence responses, task exports, peer and setup text).
+   * Redacts any value other than a number, boolean, null or empty string under
+   * a token-named key (see isTokenCredentialName), and token, secret and
+   * password assignments inside strings. Off for repository package
+   * classification, so snapshots stored by earlier versions still load.
+   */
+  redactTokenCredentials?: boolean;
 };
 
 function globPattern(pattern: string): RegExp {
@@ -219,7 +247,7 @@ export function containsDisallowedLocalPath(value: unknown, depth = 0): boolean 
   return false;
 }
 
-function redactString(value: string, stats: RedactionStats, _options: RedactionOptions): string {
+function redactString(value: string, stats: RedactionStats, options: RedactionOptions): string {
   stats.inputBytes += Buffer.byteLength(value);
   let output = value.replaceAll('\u0000', () => {
     stats.classes.add('invalid_unicode_nul');
@@ -227,7 +255,9 @@ function redactString(value: string, stats: RedactionStats, _options: RedactionO
     return '[REMOVED:nul]';
   });
   for (const rule of SECRET_PATTERNS) {
-    output = output.replace(rule.pattern, () => {
+    if (rule.outboundOnly && !options.redactTokenCredentials) continue;
+    output = output.replace(rule.pattern, (match: string) => {
+      if (rule.keep?.(match)) return match;
       stats.classes.add(rule.receiptClass ?? rule.name);
       stats.redactedValues += 1;
       return `[REDACTED:${rule.name}]`;
@@ -258,13 +288,23 @@ function secretFieldPlaceholder(key: string): string {
   return `redacted_field_${sha256(key).slice(7, 23)}`;
 }
 
-// A key whose normalized name is `token` or `bearer`, or ends with `_token` or
-// `_bearer` (github_token, npm_token, id_token, session_token, csrf_token, ...),
-// names a likely credential. HQ accepts these names, so they are kept, but a
-// string value under them is redacted whatever its shape. Numbers and booleans
-// are kept, and so are names that only start with or hold `token`, such as
-// token_type, token_count, tokenizer, max_tokens or input_tokens.
-const TOKEN_CREDENTIAL_FIELD = /(?:^|_)(?:token|bearer)$/;
+// A key whose name, with every character other than a letter or digit removed
+// and lowercased, ends in `token` or `bearer` names a likely credential:
+// github_token, npm_token, id_token, csrfToken, NPMToken, GHToken, authtoken,
+// identitytoken, registrytoken, npm.token, bearer. HQ accepts these names, so
+// they are kept and only the value goes. Names ending in `tokens` (max_tokens,
+// input_tokens) or holding `token` elsewhere (token_type, token_count,
+// tokenizer, totalTokenCount) do not match. Pagination cursors (page_token,
+// nextPageToken, continuation_token, sync_token, next_token) and tokenizer
+// special tokens (eos_token, bos_token, pad_token, ...) are not credentials and
+// are kept, so analysis can still tell one page from the next.
+const TOKEN_CREDENTIAL_NAME = /(?:token|bearer)$/;
+const NOT_A_CREDENTIAL_TOKEN = /(?:pagetoken|continuationtoken|synctoken|^(?:next|prev|previous|resume)token|^(?:eos|bos|pad|unk|sep|cls|mask)token)$/;
+
+function isTokenCredentialName(key: string): boolean {
+  const compact = key.replace(/[^A-Za-z0-9]/g, '').toLowerCase();
+  return TOKEN_CREDENTIAL_NAME.test(compact) && !NOT_A_CREDENTIAL_TOKEN.test(compact);
+}
 
 function redactValue(value: unknown, stats: RedactionStats, key = '', options: RedactionOptions = {}, depth = 0): unknown {
   if (depth > 64) {
@@ -280,8 +320,9 @@ function redactValue(value: unknown, stats: RedactionStats, key = '', options: R
     }
     return '[REDACTED:sensitive_field]';
   }
-  if (TOKEN_CREDENTIAL_FIELD.test(normalizedKey) && typeof value === 'string') {
-    stats.inputBytes += Buffer.byteLength(value);
+  if (options.redactTokenCredentials && isTokenCredentialName(key) && value !== null && value !== undefined
+    && value !== '' && typeof value !== 'number' && typeof value !== 'boolean') {
+    stats.inputBytes += Buffer.byteLength(typeof value === 'string' ? value : JSON.stringify(value) ?? '');
     stats.outputBytes += Buffer.byteLength('[REDACTED:sensitive_field]');
     stats.classes.add('sensitive_field');
     stats.redactedValues += 1;
@@ -722,6 +763,7 @@ export function buildTrajectoryCapsule(input: {
       : redactValue(captureContentRecord(record.native, captureContent), stats, '', {
         pseudonymizeIdentity: input.policy.evidence.pseudonymizeIdentity,
         replaceSecretFieldNames: true,
+        redactTokenCredentials: true,
       });
     const payload: Record<string, unknown> & { recordBytes: number } = {
       nativeKind: mode === 'customer_authorized_content' ? safeSourceKind(record) : recordKind,

@@ -43,7 +43,7 @@ export function createNamedPeerContentAuthorization(input: {
       if (referencesExcludedPath(content, policy.evidence.excludePaths, 'content')) return deny('excluded_path');
       const stats = { classes: new Set<string>(), redactedValues: 0,
         excludedPaths: 0, inputBytes: 0, outputBytes: 0 };
-      const redacted = redactValue(content, stats);
+      const redacted = redactValue(content, stats, '', { redactTokenCredentials: true });
       if (canonicalize(redacted) !== canonicalize(content)
         && !(typeof redacted === 'string' && stats.classes.size === 0 && stats.redactedValues === 0
           && stats.excludedPaths === 0 && /^[\[{]/.test(content.trim())

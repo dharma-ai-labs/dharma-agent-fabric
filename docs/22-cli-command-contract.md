@@ -134,12 +134,29 @@ field (any name holding `password`, `passwd`, `secret`, `api_key`, `credential`,
 `access_token`, `refresh_token`, `auth_token`, `authorization`, `cookie` or a
 longer form of these) is kept under a placeholder name, `redacted_field_` and
 16 hex digits derived from the original name, with the value
-`[REDACTED:sensitive_field]`. A key whose name is `token` or `bearer`, or ends
-with `_token` or `_bearer` (such as `github_token`, `npm_token` or `id_token`),
-keeps its name, but a string value under it becomes
-`[REDACTED:sensitive_field]` in every reduction, whatever the value looks like.
-Numbers and booleans are kept, and so are names such as `token_type`,
-`token_count`, `max_tokens` or `input_tokens`.
+`[REDACTED:sensitive_field]`. Any value except `null` under a key named exactly
+`token`, `access_token`, `refresh_token` or `auth_token`, numbers and booleans
+included, becomes `[REDACTED:sensitive_field]`.
+
+Content that leaves the device (capsules, evidence responses, task exports,
+named-peer text, task response previews, lifecycle handoffs and Codex setup
+prompts) also gets the token rule. A key whose name, with separators removed
+and lowercased, ends in `token` or `bearer` (such as `github_token`,
+`npm_token`, `id_token`, `NPMToken`, `GHToken`, `authtoken` or `npm.token`)
+keeps its name, but any value under it other than a number, a boolean, `null`
+or an empty string becomes `[REDACTED:sensitive_field]`, arrays and objects
+included. Usage and count names (`max_tokens`, `input_tokens`, `token_count`,
+`tokens_used`, `totalTokenCount`), `token_type`, `tokenizer`, pagination
+cursors (`page_token`, `nextPageToken`, `continuation_token`, `sync_token`) and
+tokenizer special tokens (`eos_token`, `bos_token`, `pad_token`) are kept.
+Inside strings, an assignment to a name ending in `token`, `secret` or
+`password` with `=` touching both sides (`NPM_TOKEN=x`, `export
+GITHUB_TOKEN=x`, `.npmrc` `_authToken=x`, `DB_PASSWORD=x`) and an
+`Authorization: token x` or `Authorization: Bearer x` header become
+`[REDACTED:secret_assignment]` or `[REDACTED:authorization_header]`.
+Repository package inventory and the check of stored snapshot files do not use
+the token rule, so snapshots stored by earlier versions still load.
+
 `prompts_and_responses` keeps only the typed prompts and the assistant's text:
 tool inputs and results, MCP results included, and reasoning are left out. Each
 tool-call event carries `omittedToolCalls`, the left-out calls counted by tool
