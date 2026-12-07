@@ -16,7 +16,7 @@ import {
 import { buildTrajectoryCapsule, captureContentRecord, containsDisallowedLocalPath, isCaptureContent, policyCaptureContent, redactValue, referencesExcludedPath, trajectoryCapsuleHash, trajectorySegmentSessionLink, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import { assertPolicy, loadOrganizationPolicy, verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import { agyAdapter, claudeAdapter, codexAdapter, hermesAdapter, listProviderSessionFiles, providerAdapters, providerExecutionRecords, providerLaunch, providerProcessEnvironment, providerSessionId, sessionWorkspaceQualified, type ProviderSession } from '@dharma-ai-labs/agent-fabric-provider-adapters';
-import { RELAY_SESSION_CAPTURE_TICK_MS, assertSessionSegmentUploadAvailable, captureSessionSegments, relaySessionCaptureBlocked, relaySessionCaptureSettings, sessionFailureCode, type SessionSegmentCaptureReport } from './sessionSegmentCapture.js';
+import { RELAY_SESSION_CAPTURE_TICK_MS, assertSessionSegmentUploadAvailable, captureSessionSegments, relaySessionCaptureBlocked, relaySessionCaptureSettings, isDefinitiveSecretDisclosureRejection, sessionFailureDetail, type SessionSegmentCaptureReport } from './sessionSegmentCapture.js';
 import {
   AgentFabricClient, beginEnrollment, loadDeviceIdentity, loadOrCreateDeviceIdentity, normalizeHqUrl, pollEnrollment,
   assertDeviceEnrollmentAnchorAbsent, deleteActiveSkillAuthorizationAnchor, loadActiveSkillAuthorizationAnchor, loadDeviceEnrollmentAnchor, saveActiveSkillAuthorizationAnchor,
@@ -1805,7 +1805,7 @@ export function taskResponsePreview(receipt: TaskReceipt) {
   const selected = candidates.at(-1);
   if (!selected) return null;
   const stats: RedactionStats = { classes: new Set(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 };
-  const redacted = String(redactValue(selected, stats));
+  const redacted = String(redactValue(selected, stats, '', { redactTokenCredentials: true }));
   return {
     text: redacted.slice(0, 8_000),
     truncated: redacted.length > 8_000,
@@ -2048,13 +2048,6 @@ function definitiveCapsuleContractRejection(error: unknown): string | null {
   if (!isDefinitiveAgentFabricRejection(error)) return null;
   const code = (error as { serverCode?: unknown }).serverCode;
   return typeof code === 'string' && CAPSULE_CONTRACT_REJECTION_CODES.has(code) ? code : null;
-}
-
-function isDefinitiveSecretDisclosureRejection(error: unknown): boolean {
-  return isDefinitiveAgentFabricRejection(error)
-    && /^policy_boundary:\s*secret_disclosure_forbidden(?:\s|\.|$)/.test(
-      String((error as Error).message),
-    );
 }
 
 export function publishedPackageCanDeferSecretEvidence(
@@ -7405,13 +7398,16 @@ type EvidenceRequest = {
 /**
  * The redacted lines an evidence response sends for the requested records.
  * `prompts_and_responses` reduces each record as a capsule does, so a response
- * never carries tool or MCP content the capsule left out.
+ * never carries tool or MCP content the capsule left out. Secret field names
+ * and their values are replaced as in a capsule.
  */
 export function evidenceExpansionContent(sourceRecords: unknown[], policy: OrganizationPolicy, stats: RedactionStats): string {
   const captureContent = policyCaptureContent(policy);
   if (captureContent === 'prompts_and_responses') stats.classes.add('automatic_content_omission');
   return sourceRecords.map((record) => redactValue(captureContentRecord(record, captureContent), stats, '', {
     pseudonymizeIdentity: policy.evidence.pseudonymizeIdentity,
+    replaceSecretFieldNames: true,
+    redactTokenCredentials: true,
   })).map((record) => JSON.stringify(record)).join('\n');
 }
 
@@ -9876,7 +9872,7 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
               });
               sessionSegmentsSynced += report.segments.filter((segment) => segment.outcome === 'synced').length;
               const failed = report.sessions.filter((session) => session.failure)
-                .map(({ sessionId, failure }) => ({ sessionId, failure }));
+                .map(({ sessionId, failure, httpStatus }) => ({ sessionId, failure, ...(httpStatus ? { httpStatus } : {}) }));
               sessionCaptureFailures += failed.length;
               if (failed.length || (report.stoppedReason && report.stoppedReason !== 'time_budget_exhausted')) {
                 process.stderr.write(`${JSON.stringify({ event: 'relay_session_capture', workspaceId: canonicalWorkspace.workspaceId,
@@ -9889,7 +9885,7 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
         } catch (error) {
           sessionCaptureFailures += 1;
           process.stderr.write(`${JSON.stringify({ event: 'relay_session_capture_failed', workspaceId: canonicalWorkspace.workspaceId,
-            failure: sessionFailureCode(error) })}\n`);
+            ...sessionFailureDetail(error) })}\n`);
         }
       }
       const result = await withRepositoryRelayStage('task_poll', () => serialized(async () => {

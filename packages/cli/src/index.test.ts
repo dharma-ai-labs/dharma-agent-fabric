@@ -1894,6 +1894,87 @@ test('definitive secret rejection retires only its upload queue row and leaves l
   assert.deepEqual(discarded, ['secret_disclosure_forbidden']);
 });
 
+test('HQ answering 400 with the bare secret_disclosure_forbidden code retires the queued segment so capture proceeds', async () => {
+  const base = await materializeWorkspacePolicy({
+    workspace: await mkdtemp(join(tmpdir(), 'dharma-secret-code-')),
+    organizationId: 'org_northstar', revision: 'local',
+  });
+  const workspaceId = 'workspace-northstar';
+  const deviceId = '22222222-2222-4222-8222-222222222222';
+  const segmentOf = (sessionId: string) => buildTrajectoryCapsule({
+    organizationId: 'org_northstar', deviceId, workspaceId, policy: base.policy,
+    session: {
+      provider: 'claude' as const, sessionId, sourcePath: '/private/claude.jsonl',
+      workspace: '/repo', coverage: 'observed' as const,
+      startedAt: '2026-12-06T00:00:00.000Z', endedAt: '2026-12-06T00:00:01.000Z',
+      records: [{ native: { type: 'message' }, sourcePath: '/private/claude.jsonl', line: 1,
+        workspace: '/repo', timestamp: '2026-12-06T00:00:00.000Z', kind: 'metadata' as const }],
+    },
+    rawContentId: `sha256:${'a'.repeat(64)}`, rawBytes: 32, segment: { index: 0 },
+  });
+  const denied = segmentOf('denied-session');
+  const later = segmentOf('later-session');
+  const pending = [denied, later];
+  const discarded: Array<{ trajectoryId: string; reason: string }> = [];
+  const synced: string[] = [];
+  const vault = {
+    listPendingCapsuleSyncs: async () => pending.map(capsule => ({ trajectoryId: capsule.trajectoryId,
+      revision: capsule.revision, capsule })),
+    markCapsuleSynced: (trajectoryId: string) => {
+      synced.push(trajectoryId); pending.splice(pending.findIndex(c => c.trajectoryId === trajectoryId), 1);
+    },
+    discardPendingCapsuleSync: (trajectoryId: string, _revision: number, reason: string) => {
+      discarded.push({ trajectoryId, reason });
+      pending.splice(pending.findIndex(c => c.trajectoryId === trajectoryId), 1);
+    },
+  };
+  // The relay client marks a 4xx other than 408 and 429 definitive; 408, 429 and 5xx are retryable.
+  const answer = (status: number, body: unknown) =>
+    new AgentFabricRequestError(body, status, status >= 400 && status < 500 && status !== 408 && status !== 429);
+  // The current HQ answer: the code alone, and a message that names the field it found.
+  const bare = { error: { code: 'secret_disclosure_forbidden',
+    message: 'events[0].payload.apiKey is a prohibited secret field.' } };
+  let rejection = () => answer(400, bare);
+  const fabric = {
+    config: { organizationId: 'org_northstar', deviceId },
+    syncTrajectory: async (capsule: { trajectoryId: string }) => {
+      if (capsule.trajectoryId === denied.trajectoryId) throw rejection();
+    },
+  };
+  // The capture tick drains with HQ's segment upload answer before it captures anything.
+  const drain = () => (syncPendingRetentionCapsules as unknown as (...args: unknown[]) => Promise<number>)(
+    vault, fabric, base.policy, workspaceId, { sessionSegmentUpload: 'available' });
+
+  assert.equal(await drain(), 1, 'the rejected segment does not stop the drain');
+  assert.deepEqual(discarded, [{ trajectoryId: denied.trajectoryId, reason: 'secret_disclosure_forbidden' }]);
+  assert.deepEqual(synced, [later.trajectoryId]);
+  assert.equal(pending.length, 0, 'the next tick starts with an empty queue');
+
+  // The older answer, with the code after policy_boundary, is still a definitive rejection.
+  pending.push(denied);
+  rejection = () => answer(400, { error: { code: 'policy_boundary', message: 'secret_disclosure_forbidden' } });
+  assert.equal(await drain(), 0);
+  assert.equal(discarded.length, 2);
+  assert.equal(discarded[1]!.reason, 'secret_disclosure_forbidden');
+  assert.equal(pending.length, 0);
+
+  // A timeout, throttling or server failure is retried later: the segment stays queued.
+  for (const status of [408, 429, 500, 503]) {
+    pending.push(denied);
+    rejection = () => answer(status, bare);
+    await assert.rejects(drain, (error: unknown) => error instanceof AgentFabricRequestError && error.status === status,
+      `HTTP ${status} is not a definitive rejection`);
+    assert.deepEqual(pending.map(c => c.trajectoryId), [denied.trajectoryId], `HTTP ${status} keeps the segment queued`);
+    assert.equal(discarded.length, 2, `HTTP ${status} retires nothing`);
+    pending.splice(0);
+  }
+
+  // Bootstrap evidence reports the same code for the bare answer.
+  const bootstrap = await synchronizeBootstrapEvidence(async () => { throw answer(400, bare); });
+  assert.equal(bootstrap.errorCode, 'secret_disclosure_forbidden');
+  assert.ok(!JSON.stringify(bootstrap).includes('apiKey'), 'the server message is not reported');
+});
+
 test('a definitive capsule contract rejection retires that revision after checking the accepted head', async () => {
   const base = await materializeWorkspacePolicy({
     workspace: await mkdtemp(join(tmpdir(), 'dharma-contract-rejection-')),

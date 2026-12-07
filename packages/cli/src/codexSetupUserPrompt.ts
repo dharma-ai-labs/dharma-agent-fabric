@@ -35,7 +35,7 @@ export function capturePublicCodexSetupPrompt(value: unknown): string {
     || /--grant(?:-prompt)?(?:\s|=|$)|-----BEGIN [A-Z ]*PRIVATE KEY-----/i.test(value)) return invalid();
   const stats: RedactionStats = {classes: new Set(), redactedValues: 0, excludedPaths: 0,
     inputBytes: Buffer.byteLength(value), outputBytes: Buffer.byteLength(value)};
-  redactValue(value, stats);
+  redactValue(value, stats, '', {redactTokenCredentials: true});
   // Public setup prose includes documented paths, but never secret-bearing values.
   if (containsCredential(value) || [...stats.classes].some(name => name !== 'local_path')
     || /\b(?:proxy[_-]?authorization|authorization|set[_-]?cookie|cookie)["']?\s*[:=]\s*["']?\S+/i.test(value)

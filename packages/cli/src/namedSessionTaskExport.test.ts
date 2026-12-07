@@ -160,6 +160,22 @@ test('nested sensitive fields and serialized protected reasoning never reach the
   assert.ok(result.bytes.includes('Public response'));
 });
 
+test('token values under acronym names, arrays and command assignments never reach the export', async () => {
+  const f = fixture();
+  const item = f.context.turns[0]!.items[0]! as Record<string, unknown>;
+  item.result = { NPMToken: 'ACRONYM_CANARY', github_token: ['ARRAY_CANARY'], response: 'Public response' };
+  item.arguments = JSON.stringify({ command: 'NPM_TOKEN=ASSIGNMENT_CANARY npm publish' });
+  f.input.contextBytes = Buffer.from(canonicalize(f.context)); f.input.contextHash = sha256(f.input.contextBytes);
+  const result = await prepareNamedSessionTaskExport(f.input);
+  assert.equal(result.state, 'ready');
+  if (result.state !== 'ready') throw new Error('Export was not ready');
+  for (const forbidden of ['ACRONYM_CANARY', 'ARRAY_CANARY', 'ASSIGNMENT_CANARY']) {
+    assert.equal(result.bytes.includes(forbidden), false, `${forbidden} is not exported`);
+  }
+  assert.ok(result.bytes.includes('Public response'));
+  assert.ok(result.bytes.includes('npm publish'));
+});
+
 test('Windows and UNC paths are redacted using the existing shared disclosure reducer', async () => {
   for (const workspaceRoot of ['C:\\Users\\synthetic\\repository', '\\\\host\\share\\repository']) {
     const f = fixture(); f.input.binding.workspaceRoot = workspaceRoot;

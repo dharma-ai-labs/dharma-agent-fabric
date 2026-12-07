@@ -123,7 +123,45 @@ ledger and sends it; a second run skips the segments in the ledger, and one run
 never sends more than `--maximum-upload-bytes` or the policy's daily limit.
 
 The policy's `evidence.captureContent` decides what a content capsule keeps of
-each record. `full` (the default) keeps the redacted native record.
+each record. `full` (the default) keeps the redacted native record. In the
+capsule and in an evidence response, a key whose name HQ treats as a secret
+field (any name holding `password`, `passwd`, `secret`, `api_key`, `credential`, `private_key`,
+`access_token`, `refresh_token`, `auth_token`, `authorization`, `cookie` or a
+longer form of these) is kept under a placeholder name, `redacted_field_` and
+16 hex digits derived from the original name, with the value
+`[REDACTED:sensitive_field]`. Every value, `null`, numbers and booleans
+included, becomes `[REDACTED:sensitive_field]` under a key whose name, with
+camel case, dashes and spaces turned into underscores and lowercased, is one of
+`authorization`, `authorization_header`, `proxy_authorization`,
+`proxy_authorization_header`, `cookie`, `set_cookie`, `password`, `passwd`,
+`credential`, `credentials`, `private_key`, `secret`, `token`, `api_key`,
+`x_api_key`, `client_secret`, `access_token`, `refresh_token`, `auth_token` or
+`aws_secret_access_key`.
+
+Content that leaves the device (capsules, evidence responses, task exports,
+named-peer text, task response previews, lifecycle handoffs and Codex setup
+prompts) also gets the token rule. A key whose name, with separators removed
+and lowercased, ends in `token` or `bearer` (such as `github_token`,
+`npm_token`, `id_token`, `NPMToken`, `GHToken`, `authtoken` or `npm.token`)
+keeps its name, but any value under it other than a number, a boolean, `null`
+or an empty string becomes `[REDACTED:sensitive_field]`, arrays and objects
+included. Usage and count names (`max_tokens`, `input_tokens`, `token_count`,
+`tokens_used`, `totalTokenCount`), `token_type`, `tokenizer`, pagination
+cursors (`page_token`, `nextPageToken`, `continuation_token`, `sync_token`) and
+tokenizer special tokens (`eos_token`, `bos_token`, `pad_token`) are kept.
+Inside strings, an assignment with `=` touching both sides (`NPM_TOKEN=x`,
+`export GITHUB_TOKEN=x`, `.npmrc` `_authToken=x`, `DB_PASSWORD=x`) becomes
+`[REDACTED:secret_assignment]`, name and value. The name is the whole run of
+letters, digits, `_`, `.` and `-` just before `=`, of any length, and it must
+end in `token`, `secret`, `password` or `passwd` in any case. A name ending in
+`token` is kept with its value when the key rule above would keep it (for
+example `next_page_token=abc`); the whole name is judged, so `MY_NEXT_TOKEN=x`
+is redacted although `next_token=x` is kept. An `Authorization:` header with a
+`token`, `Bearer`, `Basic` or `Digest` scheme becomes
+`[REDACTED:authorization_header]`.
+Repository package inventory and the check of stored snapshot files do not use
+the token rule, so snapshots stored by earlier versions still load.
+
 `prompts_and_responses` keeps only the typed prompts and the assistant's text:
 tool inputs and results, MCP results included, and reasoning are left out. Each
 tool-call event carries `omittedToolCalls`, the left-out calls counted by tool
@@ -152,7 +190,11 @@ default 15), `--capture-lookback-hours` (1 to 720, default 24),
 `dharma evidence preview`, read again on every tick); without it the tick
 captures nothing and logs `session_capture_requires_session_allowlist`. One tick
 holds the task lock for about 30 seconds at most, and continues after the next
-task poll.
+task poll. A segment HQ refuses with `secret_disclosure_forbidden` is retired
+from the upload queue (its raw evidence stays in the local vault) and reported
+with outcome `retired`; capture goes on with the next segment and the later
+sessions in the same tick. When HQ answered a failed request, the log line
+carries its code and `httpStatus`, never its message.
 
 ## Tasks
 
