@@ -150,8 +150,13 @@ test('actual activation signs the endpoint anchored bundle as the receipt ancest
   assert.match(activation, /const endpointPreviousBundleId = await endpointAncestorBundleId\(\{[^}]*destination,[^}]*anchorBundleId: previousAnchor\?\.bundleId \?\? null/);
   const ancestor = activation.indexOf('endpointAncestorBundleId(');
   const install = activation.indexOf('await installSkillBundle(');
-  assert.ok(ancestor > 0 && ancestor < install);
-  assert.match(activation.slice(install), /^await installSkillBundle\(\{[\s\S]*?\bendpointPreviousBundleId,/);
+  const reanchor = activation.indexOf('reanchorFirstInstallReceipt({ receipt, endpointPreviousBundleId,');
+  const anchor = activation.indexOf('await saveActiveSkillAuthorizationAnchor({', reanchor);
+  const post = activation.indexOf('await fabric.postInstallReceipt(bundle.bundleId, rollout.id, signedReceipt);');
+  assert.ok(ancestor > 0 && ancestor < install && install < reanchor && reanchor < anchor && anchor < post);
+  assert.match(activation.slice(anchor, post), /receiptHash: signedReceipt\.receiptHash/);
+  // Local restore must use the receipt the skill manager wrote, whose ancestor is this root's own state.
+  assert.match(activation, /rollbackUnconfirmedSkillBundle\(\{[^}]*nativeSkillDirectory: destination,[^}]*receipt,\s*\}\)/);
   const sync = text.slice(text.indexOf('export async function skillSync('), text.indexOf('async function installedRepositoryKnowledge('));
   assert.match(sync, /prepareSkillUpdate\(\{ workspaceId, provider, policyPath, installScope \}\)/);
 });

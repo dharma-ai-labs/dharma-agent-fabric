@@ -30,6 +30,7 @@ import {
   type AgentFabricManagedEvaluationContract,
   type AgentFabricManagedEvaluationTaskPackage,
 } from '@dharma-ai-labs/agent-fabric-sdk';
+import { reanchorFirstInstallReceipt } from './skillEndpointAncestor.js';
 import { contentHash, getActiveSkillBundleAuthorization, getExpiredSkillBundleAuthorizationForReplacement, getLegacySkillBundleIdForUpgrade, installSkillBundle, readVerifiedRepositoryKnowledge, rollbackUnconfirmedSkillBundle, verifySkillBundle, type SkillBundle } from '@dharma-ai-labs/agent-fabric-skill-manager';
 import {
   executeTask,
@@ -9330,6 +9331,7 @@ async function activatePreparedSkillUpdate(input: {
     const endpointPreviousBundleId = await endpointAncestorBundleId({ provider, workspaceId, workspace: workspace.path,
       destination, anchorBundleId: previousAnchor?.bundleId ?? null });
     const identity = await enrolledDeviceIdentity(config);
+    const devicePrivateKey = createPrivateKey({ key: identity.privateJwk, format: 'jwk' });
     repositoryDelivery?.assertCurrent();
     const current = await loadSkillSynchronizationPolicy(policyPath, workspaceId);
     if (canonicalize(current.policy) !== canonicalize(policy)
@@ -9346,14 +9348,13 @@ async function activatePreparedSkillUpdate(input: {
       // A smoke check runs through a launcher that gives it the explicit command environment.
       policy: smokeCommandId ? smokeCommandPolicy(policy, smokeCommandId) : policy,
       serverPublicKey: createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: config.serverPublicKeyEd25519 }, format: 'jwk' }),
-      devicePrivateKey: createPrivateKey({ key: identity.privateJwk, format: 'jwk' }),
+      devicePrivateKey,
       deviceId: config.deviceId,
       organizationAgentId: String(workspace.repositoryAgentId || ''),
       workspaceId,
       provider,
       smokeCommandId,
       organizationApprovalId,
-      endpointPreviousBundleId,
       ...(provider === 'agy' ? {
         providerActivationCheck: () => attestAgySkillBundleActivation({
           bundle,
@@ -9407,16 +9408,22 @@ async function activatePreparedSkillUpdate(input: {
       }
       throw error;
     };
+    // The posted and anchored receipt names the endpoint's ancestor; local restore keeps `receipt`.
+    let signedReceipt = receipt;
     try {
-      if (receipt.status === 'active') {
+      const reanchor = () => reanchorFirstInstallReceipt({ receipt, endpointPreviousBundleId,
+        nativeSkillDirectory: destination, workspaceId, devicePrivateKey });
+      const hostScope = currentBootstrapHostScope();
+      signedReceipt = hostScope ? await hostScope.step(reanchor) : await reanchor();
+      if (signedReceipt.status === 'active') {
         await saveActiveSkillAuthorizationAnchor({
           config,
           workspaceId,
           organizationAgentId: String(workspace.repositoryAgentId || ''),
           provider,
-          bundleId: receipt.bundleId,
-          receiptHash: receipt.receiptHash,
-          activatedAt: receipt.completedAt,
+          bundleId: signedReceipt.bundleId,
+          receiptHash: signedReceipt.receiptHash,
+          activatedAt: signedReceipt.completedAt,
           expiresAt: bundle.expiresAt ?? null,
           hostScope: currentBootstrapHostScope(),
         });
@@ -9425,7 +9432,7 @@ async function activatePreparedSkillUpdate(input: {
       await recoverLocalInstallation(error);
     }
     try {
-      await fabric.postInstallReceipt(bundle.bundleId, rollout.id, receipt);
+      await fabric.postInstallReceipt(bundle.bundleId, rollout.id, signedReceipt);
     } catch (error) {
       if (isDefinitiveAgentFabricRejection(error)) await recoverLocalInstallation(error);
       throw error;
