@@ -681,6 +681,50 @@ test('outbound reduction scans long whitespace, quote, digit and key runs in lin
   }
 });
 
+test('outbound reduction judges the whole colon-form credential name, however long, in linear time', () => {
+  const stats = () => ({ classes: new Set<string>(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 });
+  const options = { replaceSecretFieldNames: true, redactTokenCredentials: true };
+  const reduce = (text: string) => (redactValue({ text }, stats(), '', options) as { text: string }).text;
+  // Names with no `_`, `-` or `.` before the suffix, longer than any fixed bound.
+  const longForms: Array<[string, string]> = [
+    [`${'A'.repeat(200)}TOKEN: plain-200-letter-colon`, 'plain-200-letter-colon'],
+    [`  ${'A'.repeat(200)}TOKEN = plain-200-letter-spaced`, 'plain-200-letter-spaced'],
+    [`    12→    ${'x'.repeat(200)}Password: plain-200-letter-numbered`, 'plain-200-letter-numbered'],
+    [`     1->{"${'a'.repeat(200)}Token": "plain-200-letter-json"}`, 'plain-200-letter-json'],
+  ];
+  for (const [text, value] of longForms) {
+    const reduced = reduce(text);
+    assert.equal(reduced.includes(value), false, `${JSON.stringify(text.slice(0, 40))}...: a 200-letter name loses its value (got ${JSON.stringify(reduced.slice(-60))})`);
+  }
+  // The keep list is applied to the whole name, so a long prefix gives the same result as a short one.
+  const cursor = `${'A'.repeat(100)}_next_page_token: abc123`;
+  assert.equal(reduce(cursor), cursor, 'a cursor name after a long prefix keeps its value');
+  // Linear time on 256 KB name and separator runs, with and without a credential suffix.
+  const size = 256 * 1024;
+  const hugeName = `${'A'.repeat(size)}TOKEN: plain-huge-colon`;
+  let started = performance.now();
+  const hugeReduced = reduce(hugeName);
+  let elapsed = performance.now() - started;
+  assert.equal(hugeReduced.includes('plain-huge-colon'), false, 'a 256 KB name ending in TOKEN loses its value');
+  assert.ok(elapsed < 1000, `a 256 KB name reduces in well under a second (took ${Math.round(elapsed)} ms)`);
+  const runs: Record<string, string> = {
+    letters: `${'A'.repeat(size)}: x`,
+    'letters and dashes': `${'a-'.repeat(size / 2)}: x`,
+    'letters and dots': `${'a.'.repeat(size / 2)} = x`,
+    underscores: `${'_'.repeat(size)}: x`,
+    'long name lines': `${'A'.repeat(1024)}: plain\n`.repeat(size / 1033),
+    'a quoted name': `"${'a'.repeat(size)}": "x"`,
+    'quoted letters': '"a'.repeat(size / 2),
+    'registry prefixes': `//${'a:'.repeat(size / 2)} = x`,
+  };
+  for (const [label, text] of Object.entries(runs)) {
+    started = performance.now();
+    reduce(text);
+    elapsed = performance.now() - started;
+    assert.ok(elapsed < 1000, `a 256 KB run of ${label} reduces in well under a second (took ${Math.round(elapsed)} ms)`);
+  }
+});
+
 test('a capsule drops colon-form credentials from line-numbered file text', () => {
   const plainValues = ['plain-compose-value', 'plain-json-value', 'plain-npmrc-value'];
   const native = { type: 'tool_use', name: 'Write', input: {
