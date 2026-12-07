@@ -20,8 +20,10 @@ the command or prompt.
 
 Use the control agent from the Dharma portal or the Agent Fabric CLI. The
 ChatGPT app does not offer the tools that create a conversation, send a
-message or read its events; in ChatGPT you can only list your own
-conversations. Paid or mutating actions the agent suggests are stored as
+message or read its events. In ChatGPT, `fabric_control_agent_list_sessions`
+lists conversations and opens one: a member sees only the conversations they
+created, and organization owners and admins see every conversation in the
+organization. Paid or mutating actions the agent suggests are stored as
 proposals. Inspect the proposal's exact action, target, authority class,
 estimated cost, and source links before deciding.
 
@@ -41,7 +43,9 @@ scope, feature flag, idempotency, and action policy.
 - No tool returns provider credentials, cloud identities, or unrestricted
   filesystem data.
 - Cross-agent work is a signed, expiring, task-bound request to an authorized
-  endpoint, not arbitrary chat or shell access.
+  endpoint. There is no direct shell tool. A dispatched task goes to the
+  endpoint's coding agent, which may run shell commands inside its own sandbox
+  under the device's local policy.
 - R3 and R4 remediation and destructive operations remain organization-admin
   approved.
 - If the control-agent capability is disabled or the organization is not

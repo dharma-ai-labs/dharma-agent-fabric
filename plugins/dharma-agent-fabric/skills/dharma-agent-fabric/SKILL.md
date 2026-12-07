@@ -11,7 +11,7 @@ Connect local coding agents to Dharma's organization-wide evaluation, task, comm
 
 The local `dharma` CLI and relay own device, workspace, local evidence, provider invocation, and Skill installation. The remote Dharma app owns organization data and authorized control-plane actions. Never substitute a remote app action for local authority.
 
-The relay initiates every network connection. Do not expose an inbound localhost server or accept arbitrary shell commands.
+The relay initiates every network connection. Do not expose an inbound localhost server or accept direct shell commands.
 
 ## Step 1: Resolve local and remote capability
 
@@ -84,7 +84,7 @@ For local Skill installation, require the bundle ID, source commits, hashes, sig
 
 Do not offer or simulate:
 
-- arbitrary remote shell;
+- direct shell access, local or remote;
 - arbitrary local file read;
 - unrestricted user-home upload;
 - generic merge or deployment;
