@@ -7473,13 +7473,15 @@ type EvidenceRequest = {
 /**
  * The redacted lines an evidence response sends for the requested records.
  * `prompts_and_responses` reduces each record as a capsule does, so a response
- * never carries tool or MCP content the capsule left out.
+ * never carries tool or MCP content the capsule left out. Secret field names
+ * and their values are replaced as in a capsule.
  */
 export function evidenceExpansionContent(sourceRecords: unknown[], policy: OrganizationPolicy, stats: RedactionStats): string {
   const captureContent = policyCaptureContent(policy);
   if (captureContent === 'prompts_and_responses') stats.classes.add('automatic_content_omission');
   return sourceRecords.map((record) => redactValue(captureContentRecord(record, captureContent), stats, '', {
     pseudonymizeIdentity: policy.evidence.pseudonymizeIdentity,
+    replaceSecretFieldNames: true,
   })).map((record) => JSON.stringify(record)).join('\n');
 }
 

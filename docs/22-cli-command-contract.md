@@ -129,8 +129,8 @@ never sends more than `--maximum-upload-bytes` or the policy's daily limit.
 
 The policy's `evidence.captureContent` decides what a content capsule keeps of
 each record. `full` (the default) keeps the redacted native record. In the
-capsule, a key whose name HQ treats as a secret field (any name holding
-`password`, `passwd`, `secret`, `api_key`, `credential`, `private_key`,
+capsule and in an evidence response, a key whose name HQ treats as a secret
+field (any name holding `password`, `passwd`, `secret`, `api_key`, `credential`, `private_key`,
 `access_token`, `refresh_token`, `auth_token`, `authorization`, `cookie` or a
 longer form of these) is kept under a placeholder name, `redacted_field_` and
 16 hex digits derived from the original name, with the value
