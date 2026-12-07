@@ -749,8 +749,16 @@ async function installSkillBundleInScope(input: {
   smokeCommandId?: string;
   organizationApprovalId?: string;
   providerActivationCheck?: () => Promise<ProviderActivationCheck>;
+  // The bundle the server last accepted for this endpoint. It is the receipt's ancestor only when
+  // this skill root holds no active bundle, as on a first install into a project skill root.
+  endpointPreviousBundleId?: string | null;
 }): Promise<InstallReceipt> {
   const startedAt = new Date().toISOString();
+  const endpointPreviousBundleId = input.endpointPreviousBundleId ?? null;
+  if (endpointPreviousBundleId !== null
+    && (typeof endpointPreviousBundleId !== 'string' || !/^[0-9a-f-]{36}$/i.test(endpointPreviousBundleId))) {
+    throw new Error('The endpoint previous bundle identifier is invalid.');
+  }
   verifySkillBundle(input.bundle, input.serverPublicKey);
   if (input.bundle.organizationId !== input.policy.organizationId) throw new Error('Bundle organization does not match policy.');
   assertBundleTargetsEndpoint(input.bundle, input);
@@ -771,7 +779,9 @@ async function installSkillBundleInScope(input: {
   const release = assertContained(releases, resolve(releases, input.bundle.bundleId));
   const active = resolve(managedRoot, 'active');
   const rollback = resolve(managedRoot, 'rollback');
+  // Local restore uses only this root's pointer; the receipt names the endpoint's ancestor.
   const previousBundleId = await readActiveBundlePointer(managedRoot);
+  const receiptPreviousBundleId = previousBundleId ?? endpointPreviousBundleId;
   await mkdir(releases, { recursive: true, mode: 0o700 });
   await rm(release, { recursive: true, force: true });
   await mkdir(release, { recursive: true, mode: 0o700 });
@@ -883,7 +893,7 @@ async function installSkillBundleInScope(input: {
     workspaceId: input.workspaceId,
     provider: input.provider,
     bundleId: input.bundle.bundleId,
-    previousBundleId,
+    previousBundleId: receiptPreviousBundleId,
     status,
     activationMode: input.bundle.activationPolicy,
     checks,
@@ -946,10 +956,13 @@ async function rollbackUnconfirmedSkillBundleInScope(input: {
   const active = resolve(managedRoot, 'active');
   const currentRelease = assertContained(releases, resolve(releases, input.receipt.bundleId));
   const currentSkillIds = await releaseSkillIds(currentRelease);
-  const previousBundleId = input.receipt.previousBundleId;
-  const previousRelease = previousBundleId
-    ? assertContained(releases, resolve(releases, previousBundleId))
+  // A first install into this root names the endpoint's ancestor from another root, whose
+  // release is not here; rolling it back leaves this root with no active bundle.
+  const namedRelease = input.receipt.previousBundleId
+    ? assertContained(releases, resolve(releases, input.receipt.previousBundleId))
     : null;
+  const previousRelease = namedRelease && await pathExists(namedRelease) ? namedRelease : null;
+  const previousBundleId = previousRelease ? input.receipt.previousBundleId : null;
   const previousSkillIds = previousRelease ? await releaseSkillIds(previousRelease) : [];
   const transactionRoot = assertContained(managedRoot, resolve(managedRoot, `.rollback-${randomUUID()}`));
   const stagedActive = resolve(transactionRoot, 'staged-active');
