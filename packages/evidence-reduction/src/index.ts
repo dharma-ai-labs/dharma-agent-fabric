@@ -8,8 +8,20 @@ import type { ProviderSession, SourceRecord } from '@dharma-ai-labs/agent-fabric
 // trajectory validator accepts only its own list of classes, so a newer pattern reports an accepted class.
 // `outboundOnly` rules run only when the caller sets `redactTokenCredentials`, so stored repository
 // snapshots keep the classification they were made with. `keep` leaves a match that is not a secret.
+// `groups` holds the pattern's named groups, if it has any. `redact` returns the replacement when
+// part of the match, such as indentation or a key name, is kept around the marker.
+type SecretGroups = Record<string, string | undefined> | undefined;
+
+// The name of a likely credential in the colon and spaced forms below: a name ending in token,
+// secret, password, passwd or api key, or the `.npmrc` `_auth` key. As in secret_assignment, the
+// name is the whole run of letters, digits, `_`, `.` and `-`, however long, so keepCredentialValue
+// judges the whole name. The name can start only where such a run starts, so each run is read
+// once from its start and the scan stays linear in the length of the string.
+const CREDENTIAL_NAME = String.raw`(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key)|_auth)`;
+
 const SECRET_PATTERNS: Array<{ name: string; receiptClass?: string; pattern: RegExp; outboundOnly?: boolean;
-  keep?: (match: string) => boolean }> = [
+  keep?: (match: string, groups: SecretGroups) => boolean;
+  redact?: (match: string, marker: string, groups: SecretGroups) => string }> = [
   { name: 'private_key', pattern: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g },
   { name: 'github_token', pattern: /\b(?:gh[opusr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g },
   { name: 'openai_key', pattern: /\bsk-[A-Za-z0-9_-]{20,}\b/g },
@@ -42,8 +54,65 @@ const SECRET_PATTERNS: Array<{ name: string; receiptClass?: string; pattern: Reg
       const name = match.slice(0, separator);
       return match.slice(separator + 1).startsWith('[REDACTED:') || (/token$/i.test(name) && !isTokenCredentialName(name));
     } },
+  // A config line that gives a credential name a value with a colon or a spaced `=`: YAML, compose
+  // and env maps (`NPM_TOKEN: x`, `password: x`), INI, `.pypirc` and `.properties` (`password = x`)
+  // and `.npmrc` (`//registry.npmjs.org/:_authToken = x`, `_auth = x`). The name must start the
+  // line, after indentation, a `- ` list marker or a line number from file output (`12\t`,
+  // `12\u2192`, `12->`), and the value must be the rest of the line apart from a trailing `,`,
+  // `;` or `#`/`//` comment, so prose such as `Token: see docs` is kept. keepCredentialValue
+  // decides about the value. The line prefix is kept and the name and value are redacted.
+  { name: 'secret_line', receiptClass: 'authorization', outboundOnly: true,
+    pattern: new RegExp(String.raw`^(?<lead>[ \t]{0,256}(?:\d{1,9}(?:\t|\u2192|->)[ \t]{0,256})?(?:-[ \t]{1,16})?)`
+      + String.raw`(?:\/\/[^\s=]{0,256}:)?(?<name>${CREDENTIAL_NAME})(?::[ \t]{1,16}|[ \t]{0,16}=(?!=)[ \t]{0,16})`
+      + String.raw`(?<value>"[^"\r\n]{1,4096}"|'[^'\r\n]{1,4096}'|[^\s"'\x60]{1,4096})`
+      + String.raw`[ \t]{0,16}[,;]?[ \t]{0,16}(?:(?:#|\/\/)[^\r\n]*)?$`, 'gim'),
+    keep: (_match, groups) => keepCredentialValue(groups?.name, groups?.value),
+    redact: (_match, marker, groups) => `${groups?.lead ?? ''}${marker}` },
+  // A quoted key with a quoted value in text that is not parsed as JSON, such as line-numbered
+  // file output (`1->{"password": "x"}`), a JSON fragment in a log line or a Python dict
+  // (`{'password': 'x'}`). The key is kept and only the value inside its quotes is redacted.
+  { name: 'secret_json_field', receiptClass: 'authorization', outboundOnly: true,
+    pattern: new RegExp(String.raw`(?<q>["'])(?<name>${CREDENTIAL_NAME})\k<q>[ \t]{0,16}:[ \t]{0,16}`
+      + String.raw`(?<value>"(?:[^"\\\r\n]|\\.){1,4096}"|'(?:[^'\\\r\n]|\\.){1,4096}')`, 'gi'),
+    keep: (_match, groups) => keepCredentialValue(groups?.name, groups?.value),
+    redact: (match, marker, groups) => {
+      const value = groups?.value ?? '"';
+      const quote = value.charAt(0);
+      return `${match.slice(0, match.length - value.length)}${quote}${marker}${quote}`;
+    } },
+  // A `.netrc` password: `machine h login u password x` on one line, or `password x` on its own
+  // line. netrc keywords are lowercase, so this rule is case-sensitive.
+  { name: 'netrc_password', receiptClass: 'authorization', outboundOnly: true,
+    pattern: /(?<lead>^[ \t]{0,256}|\blogin[ \t]{1,16}\S{1,256}[ \t]{1,16})password[ \t]{1,16}(?<value>\S{1,4096})(?=[ \t]*$|[ \t]+(?:account|macdef|machine|default)\b)/gm,
+    keep: (_match, groups) => keepCredentialValue('password', groups?.value),
+    redact: (_match, marker, groups) => `${groups?.lead ?? ''}${marker}` },
   { name: 'npm_token', receiptClass: 'authorization', outboundOnly: true, pattern: /\bnpm_[A-Za-z0-9]{36}\b/g },
 ];
+
+// A value that is a type, a flag or a word of prose rather than a secret.
+const NOT_A_SECRET_WORD = /^(?:yes|no|none|null|nil|true|false|required|optional|string|str|boolean|bool|integer|int|number|undefined|empty|hidden|masked|redacted|secret|password|passwd|token|n\/a)$/i;
+// A value that refers to a secret instead of holding one: `${VAR}`, `$VAR`, `{{ template }}`,
+// `<placeholder>`, or a marker left by an earlier reduction.
+const SECRET_REFERENCE = /^(?:\$\{|\$[A-Za-z_]\w*$|\{\{|<[^<>]*>$|\[REDACTED:)/;
+// An unquoted value that is YAML syntax (an alias, tag, anchor, block marker or flow collection)
+// or code (a dotted name such as `settings.secret`, a call such as `get_token(session)`, or a
+// type name of two or more capitalized words such as `SecretStr` in `password: SecretStr`).
+const NOT_A_PLAIN_VALUE = /^(?:[*!&|>{[]|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$|[A-Za-z_$][\w$.]*\(.*\)$|[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)+$)/;
+
+/**
+ * Whether a colon-form or spaced credential is left alone. A name ending in `token` that is not a
+ * credential name (pagination cursors, tokenizer special tokens) keeps its value, as in key
+ * matching. Otherwise the value is redacted unless it is empty, a reference or placeholder, a type
+ * or prose word, or, when unquoted, shorter than 3 characters, YAML syntax or code.
+ */
+function keepCredentialValue(name: string | undefined, rawValue: string | undefined): boolean {
+  if (name && /token$/i.test(name) && !isTokenCredentialName(name)) return true;
+  if (!rawValue) return true;
+  const quoted = rawValue.length >= 2 && (rawValue[0] === '"' || rawValue[0] === "'");
+  const value = quoted ? rawValue.slice(1, -1) : rawValue.replace(/[,;]$/, '');
+  if (!value || SECRET_REFERENCE.test(value) || NOT_A_SECRET_WORD.test(value)) return true;
+  return !quoted && (value.length < 3 || NOT_A_PLAIN_VALUE.test(value));
+}
 
 /** Every redaction class a secret pattern hit can report in a capsule's redaction receipt. */
 export const SECRET_REDACTION_RECEIPT_CLASSES: readonly string[] = Object.freeze(
@@ -165,7 +234,8 @@ type RedactionOptions = {
    * reads (capsules, evidence responses, task exports, peer and setup text).
    * Redacts any value other than a number, boolean, null or empty string under
    * a token-named key (see isTokenCredentialName), and token, secret and
-   * password assignments inside strings. Off for repository package
+   * password assignments inside strings, in the `=`, colon, spaced, quoted
+   * JSON key and `.netrc` forms. Off for repository package
    * classification, so snapshots stored by earlier versions still load.
    */
   redactTokenCredentials?: boolean;
@@ -260,11 +330,14 @@ function redactString(value: string, stats: RedactionStats, options: RedactionOp
   });
   for (const rule of SECRET_PATTERNS) {
     if (rule.outboundOnly && !options.redactTokenCredentials) continue;
-    output = output.replace(rule.pattern, (match: string) => {
-      if (rule.keep?.(match)) return match;
+    output = output.replace(rule.pattern, (match: string, ...rest: unknown[]) => {
+      const last = rest.at(-1);
+      const groups = last && typeof last === 'object' ? last as Record<string, string | undefined> : undefined;
+      if (rule.keep?.(match, groups)) return match;
       stats.classes.add(rule.receiptClass ?? rule.name);
       stats.redactedValues += 1;
-      return `[REDACTED:${rule.name}]`;
+      const marker = `[REDACTED:${rule.name}]`;
+      return rule.redact ? rule.redact(match, marker, groups) : marker;
     });
   }
   for (const pattern of LOCAL_PATH_PATTERNS) {
