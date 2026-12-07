@@ -290,6 +290,33 @@ test('decoded JSON keys and nested values still exclude absolute paths and secre
   assert.equal(snapshot.manifest.exclusions.filter(item => /content$/.test(item.reason)).length, 5);
 });
 
+test('JSON and text that name tokens without a secret value are still packed, stored and loaded', async t => {
+  const f = await fixture();
+  t.after(() => rm(f.workspace, { recursive: true, force: true }));
+  await f.put('skills/review/SKILL.md', '# Review
+
+Run `export GITHUB_TOKEN=your-token` before publishing.
+');
+  const companions: Record<string, string> = {
+    'skills/review/references/pagination.json': JSON.stringify({ page_token: 'abc' }),
+    'skills/review/references/form.json': JSON.stringify({ csrf_token: 'abc', id_token: 'sample' }),
+    'skills/review/references/config.json': JSON.stringify({ github_token: '' }),
+    'skills/review/references/tokenizer_config.json': JSON.stringify({ eos_token: '</s>', pad_token: '<pad>' }),
+  };
+  for (const [path, content] of Object.entries(companions)) await f.put(path, content);
+  const snapshot = await inventoryRepositoryPackage(f);
+  for (const path of ['skills/review/SKILL.md', ...Object.keys(companions)]) {
+    assert.ok(snapshot.manifest.files.some(file => file.path === path), `${path} is packed`);
+  }
+  assert.doesNotThrow(() => serializeRepositoryPackageSnapshot(snapshot));
+  await writeRepositoryPackageSnapshot({ workspace: f.workspace, snapshot, candidateOnly: true });
+  const loaded = await readRepositoryPackageSnapshot(f.workspace, snapshot.manifest.snapshotHash);
+  assert.deepEqual(loaded.manifest, snapshot.manifest);
+  const blob = loaded.blobs.find(item => item.sha256 === snapshot.manifest.files
+    .find(file => file.path === 'skills/review/references/pagination.json')!.sha256)!;
+  assert.equal(Buffer.from(blob.contentBase64, 'base64').toString(), '{"page_token":"abc"}');
+});
+
 test('observations require the exact skill and an approved immutable source snapshot', async () => {
   const f = await fixture();
   await f.put('skills/review/SKILL.md', '# Safe');

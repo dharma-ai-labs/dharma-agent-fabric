@@ -419,3 +419,30 @@ test('an evidence response redacts a plain string under a token-named key and ke
   assert.equal(codexArguments.max_tokens, 1024);
   assert.ok(stats.classes.has('sensitive_field'));
 });
+
+test('an evidence response drops token values under acronym names, arrays, objects and command assignments', async () => {
+  const cli = await import('./index.js') as unknown as Record<string, unknown>;
+  const expansion = cli.evidenceExpansionContent as (records: unknown[], policy: OrganizationPolicy, stats: RedactionStats) => string;
+  const plainValues = ['plain-acronym-value', 'plain-array-value', 'plain-object-value', 'plain-command-value',
+    'plain-dotted-value', 'plain-header-value'];
+  const records = [
+    { type: 'assistant', cwd: '/work/repo', timestamp: at(0), message: { role: 'assistant', content: [{
+      type: 'tool_use', id: 'toolu_publish', name: 'Bash',
+      input: { NPMToken: plainValues[0], github_token: [plainValues[1]], id_token: { raw: plainValues[2] },
+        command: `export GITHUB_TOKEN=${plainValues[3]} && npm publish`, 'npm.token': plainValues[4],
+        description: `curl -H "Authorization: token ${plainValues[5]}"`, page_token: 'page-cursor-1' },
+    }], usage: { input_tokens: 12, output_tokens: 7 } } },
+  ];
+  const stats = emptyStats();
+  const response = expansion(records, contentPolicy(), stats);
+  for (const value of plainValues) assert.equal(response.includes(value), false, `${value} is not sent`);
+  const lines = response.split('\n').map((line) => JSON.parse(line) as Record<string, any>);
+  assert.deepEqual(hqRefusedFields(lines), []);
+  const input = lines[0]!.message.content[0].input as Record<string, unknown>;
+  assert.equal(input.NPMToken, '[REDACTED:sensitive_field]');
+  assert.equal(input.github_token, '[REDACTED:sensitive_field]');
+  assert.equal(input.id_token, '[REDACTED:sensitive_field]');
+  assert.equal(input.page_token, 'page-cursor-1', 'a pagination cursor is not a credential');
+  assert.ok(String(input.command).endsWith(' && npm publish'));
+  assert.deepEqual(lines[0]!.message.usage, { input_tokens: 12, output_tokens: 7 });
+});
