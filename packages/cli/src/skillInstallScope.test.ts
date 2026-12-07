@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { promisify } from 'node:util';
 import { signCanonicalObject } from '@dharma-ai-labs/agent-fabric-contracts';
 import { calculateBundleHash, type SkillBundle } from '@dharma-ai-labs/agent-fabric-skill-manager';
 import { saveActiveSkillAuthorizationAnchor, saveDeviceEnrollmentAnchor, type AgentFabricClient, type DeviceConfig,
   type SecureSecretStore } from '@dharma-ai-labs/agent-fabric-relay-client';
-import { applyServerEvidencePolicy, materializeWorkspacePolicy, prepareSkillUpdate, run } from './index.js';
+import { applyServerEvidencePolicy, endpointAncestorBundleId, materializeWorkspacePolicy, prepareSkillUpdate, run } from './index.js';
 
 // Issue #592: `skills sync` into a project Claude skill root polled and signed its receipt with no
 // previous bundle, because that root had no active pointer, while the server had last accepted the
@@ -18,7 +20,9 @@ const WORKSPACE = '11111111-1111-4111-8111-111111111111';
 const AGENT = '22222222-2222-4222-8222-222222222222';
 const DEVICE = '33333333-3333-4333-8333-333333333333';
 const BASELINE = '66666666-6666-4666-8666-666666666666';
+const BASELINE_RECEIPT = 'sha256:' + createHash('sha256').update('baseline receipt').digest('hex');
 const digest = (s: string) => 'sha256:' + createHash('sha256').update(s).digest('hex');
+const git = (cwd: string, ...args: string[]) => promisify(execFile)('git', ['-C', cwd, ...args], { windowsHide: true });
 
 async function fixture() {
   const home = await mkdtemp(join(tmpdir(), 'af-install-scope-'));
@@ -63,15 +67,17 @@ async function fixture() {
     polls.push(input);
     return { ok: true, organizationId: 'org_test', rollout: { id: 'rollout', bundle } };
   }, signedGet: async () => { throw new Error('Unexpected package transport.'); } } as unknown as AgentFabricClient;
-  // The user root holds the endpoint's clear baseline, as after a held-out rollback.
+  // The user root holds the endpoint's clear baseline, as after a held-out rollback, with the
+  // receipt the protected anchor records.
   const seedUserBaseline = async (skillIds: string[] = []) => {
     const managed = join(userRoot, '.dharma-managed', 'workspaces', WORKSPACE);
     await mkdir(join(managed, 'active'), { recursive: true });
     await writeFile(join(managed, 'ACTIVE_BUNDLE'), `${BASELINE}\n`);
     await writeFile(join(managed, 'active', 'BUNDLE.json'), JSON.stringify({ bundleId: BASELINE, workspaceId: WORKSPACE, skillIds }));
+    await writeFile(join(managed, 'active', 'INSTALL_RECEIPT.json'), JSON.stringify({ bundleId: BASELINE, receiptHash: BASELINE_RECEIPT }));
   };
-  const anchorBaseline = () => saveActiveSkillAuthorizationAnchor({ config, workspaceId: WORKSPACE, organizationAgentId: AGENT,
-    provider: 'claude', bundleId: BASELINE, receiptHash: digest('baseline receipt'), activatedAt: new Date().toISOString(),
+  const anchorBaseline = (receiptHash = BASELINE_RECEIPT) => saveActiveSkillAuthorizationAnchor({ config, workspaceId: WORKSPACE,
+    organizationAgentId: AGENT, provider: 'claude', bundleId: BASELINE, receiptHash, activatedAt: new Date().toISOString(),
     expiresAt: null, store });
   return { home, workspace, policyPath, store, userRoot, projectRoot, polls, fabric, seedUserBaseline, anchorBaseline };
 }
@@ -101,7 +107,16 @@ test('project-scoped sync polls with the endpoint anchored bundle and installs u
   assert.equal(f.polls[0]!.installedBundleId, BASELINE);
   assert.equal(f.polls[0]!.legacyBaselineMigrationRequested, false);
   assert.equal(resolve(prepared.destination), resolve(f.projectRoot));
+  // Outside a Git checkout nothing is written for Git.
+  await assert.rejects(stat(join(f.workspace, '.git')), /ENOENT/);
   await rm(prepared.sourceRoot, { recursive: true, force: true });
+}));
+
+test('project-scoped sync refuses when the endpoint anchor matches no visible skill root', () => withFixture(async f => {
+  await f.seedUserBaseline();
+  await f.anchorBaseline(digest('another receipt'));
+  await assert.rejects(prepare(f, { installScope: 'project' }), /anchored previous bundle is not active in a visible skill root/);
+  assert.equal(f.polls.length, 0);
 }));
 
 test('project-scoped sync refuses when another root is active and the endpoint anchor is unknown', () => withFixture(async f => {
@@ -117,14 +132,65 @@ test('project-scoped sync refuses while the user root holds active skills for th
   assert.equal(f.polls.length, 0);
 }));
 
-test('a redirected Claude config root with no pointer polls with the endpoint anchored bundle', () => withFixture(async f => {
+// The anchored bundle's skill root is not visible through a redirected config root, so naming it as
+// the previous bundle would let the server record it as replaced while it stays active.
+test('a redirected Claude config root with no pointer refuses an anchored bundle it cannot see', () => withFixture(async f => {
+  await f.seedUserBaseline();
   await f.anchorBaseline();
+  await assert.rejects(prepare(f), /anchored previous bundle is not active in a visible skill root/);
+  assert.equal(f.polls.length, 0);
+}, f => join(f.workspace, '.claude')));
+
+test('the anchored bundle is named as ancestor only when its skill root is a clear baseline', () => withFixture(async f => {
+  const ancestor = endpointAncestorBundleId as unknown as (input: Record<string, unknown>) => Promise<string | null>;
+  const input = { provider: 'claude', workspaceId: WORKSPACE, workspace: f.workspace, destination: f.projectRoot,
+    anchor: { bundleId: BASELINE, receiptHash: BASELINE_RECEIPT } };
+  await f.seedUserBaseline(['still-active']);
+  await assert.rejects(ancestor(input), /anchored previous bundle still holds active skills/);
+  await f.seedUserBaseline();
+  assert.equal(await ancestor(input), BASELINE);
+  await assert.rejects(ancestor({ ...input, anchor: { bundleId: BASELINE, receiptHash: digest('another receipt') } }),
+    /anchored previous bundle is not active in a visible skill root/);
+}));
+
+test('project-scoped sync in a Git checkout keeps the managed skill state out of commits', () => withFixture(async f => {
+  await git(f.workspace, 'init', '-q');
+  const exclude = join(f.workspace, '.git', 'info', 'exclude');
+  await mkdir(join(f.workspace, '.git', 'info'), { recursive: true });
+  await writeFile(exclude, '# kept\n*.log');
+  await f.seedUserBaseline();
+  await f.anchorBaseline();
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const prepared = await prepare(f, { installScope: 'project' });
+    assert.ok(prepared);
+    await rm(prepared.sourceRoot, { recursive: true, force: true });
+  }
+  const lines = (await readFile(exclude, 'utf8')).split('\n');
+  assert.deepEqual(lines.slice(0, 2), ['# kept', '*.log']);
+  for (const entry of ['/.claude/skills/.dharma-managed/', '/.claude/skills/.dharma-activation-*', '/.claude/skills/candidate/']) {
+    assert.equal(lines.filter(line => line === entry).length, 1, entry);
+  }
+  // Git now ignores a managed file and the installed skill folder.
+  await mkdir(join(f.projectRoot, '.dharma-managed'), { recursive: true });
+  await mkdir(join(f.projectRoot, 'candidate'), { recursive: true });
+  await writeFile(join(f.projectRoot, '.dharma-managed', 'state.json'), '{}');
+  await writeFile(join(f.projectRoot, 'candidate', 'SKILL.md'), '# Candidate\n');
+  await writeFile(join(f.projectRoot, 'own-skill.md'), '# Own\n');
+  const status = (await git(f.workspace, 'status', '--porcelain', '--untracked-files=all')).stdout;
+  assert.match(status, /\.claude\/skills\/own-skill\.md/);
+  assert.doesNotMatch(status, /dharma-managed|candidate/);
+}));
+
+test('default sync into the user root in a Git checkout leaves the exclude file alone', () => withFixture(async f => {
+  await git(f.workspace, 'init', '-q');
+  const exclude = join(f.workspace, '.git', 'info', 'exclude');
+  const before = await readFile(exclude, 'utf8').catch(() => null);
   const prepared = await prepare(f);
   assert.ok(prepared);
-  assert.equal(f.polls[0]!.installedBundleId, BASELINE);
-  assert.equal(resolve(prepared.destination), resolve(f.projectRoot));
+  assert.equal(resolve(prepared.destination), resolve(f.userRoot));
+  assert.equal(await readFile(exclude, 'utf8').catch(() => null), before);
   await rm(prepared.sourceRoot, { recursive: true, force: true });
-}, f => join(f.workspace, '.claude')));
+}));
 
 test('default sync on a fresh endpoint keeps the user root and polls with no installed bundle', () => withFixture(async f => {
   const prepared = await prepare(f);
@@ -147,7 +213,7 @@ async function source() {
 test('actual activation signs the endpoint anchored bundle as the receipt ancestor of an empty root', async () => {
   const text = await source();
   const activation = text.slice(text.indexOf('async function activatePreparedSkillUpdate('), text.indexOf('export async function skillSync('));
-  assert.match(activation, /const endpointPreviousBundleId = await endpointAncestorBundleId\(\{[^}]*destination,[^}]*anchorBundleId: previousAnchor\?\.bundleId \?\? null/);
+  assert.match(activation, /const endpointPreviousBundleId = await endpointAncestorBundleId\(\{[^}]*destination,\s*anchor: previousAnchor\s*\}\)/);
   const ancestor = activation.indexOf('endpointAncestorBundleId(');
   const install = activation.indexOf('await installSkillBundle(');
   const reanchor = activation.indexOf('reanchorFirstInstallReceipt({ receipt, endpointPreviousBundleId,');
