@@ -561,10 +561,10 @@ test('outbound reduction redacts colon-form and spaced credentials in YAML, env,
       gone: 'plaincolon04', kept: ['      POSTGRES_USER: app'] },
     { text: '  - API_TOKEN: "plaincolon05"', gone: 'plaincolon05' },
     { text: 'OPENAI_API_KEY: plaincolon06', gone: 'plaincolon06' },
-    { text: '    12→    password: plaincolon15  # local only', gone: 'plaincolon15', kept: ['    12→'] },
+    { text: '    12\u2192    password: plaincolon15  # local only', gone: 'plaincolon15', kept: ['    12\u2192'] },
     { text: '     1->{"password": "x"}', gone: '"password": "x"', kept: ['     1->{"password": "'] },
     { text: '     1\t{"npmToken": "plaincolon07", "name": "pkg"}', gone: 'plaincolon07', kept: ['"npmToken": "', '"name": "pkg"'] },
-    { text: '     2→  "client_secret": "plaincolon08",', gone: 'plaincolon08' },
+    { text: '     2\u2192  "client_secret": "plaincolon08",', gone: 'plaincolon08' },
     { text: "config = {'password': 'plaincolon09'}", gone: 'plaincolon09' },
     { text: '[pypi]\nusername = __token__\npassword = pypi-plaincolon10', gone: 'pypi-plaincolon10', kept: ['username = __token__'] },
     { text: '//registry.npmjs.org/:_authToken = plaincolon11', gone: 'plaincolon11' },
@@ -612,6 +612,9 @@ test('outbound reduction keeps prose, placeholders, references, code and non-cre
     '    secret = settings.secret',
     '    self.password = password',
     'password = None',
+    '    password: SecretStr',
+    '  password: string;',
+    '    token: Optional[str] = None',
   ];
   for (const text of texts) {
     const counted = stats();
@@ -645,8 +648,8 @@ test('outbound reduction scans long whitespace, quote, digit and key runs in lin
 test('a capsule drops colon-form credentials from line-numbered file text', () => {
   const plainValues = ['plain-compose-value', 'plain-json-value', 'plain-npmrc-value'];
   const native = { type: 'tool_use', name: 'Write', input: {
-    compose: `     1→services:\n     2→  db:\n     3→    environment:\n     4→      POSTGRES_PASSWORD: ${plainValues[0]}\n     5→      POSTGRES_USER: app`,
-    settings: `     1→{\n     2→  "npmToken": "${plainValues[1]}",\n     3→  "max_tokens": 1024\n     4→}`,
+    compose: `     1\u2192services:\n     2\u2192  db:\n     3\u2192    environment:\n     4\u2192      POSTGRES_PASSWORD: ${plainValues[0]}\n     5\u2192      POSTGRES_USER: app`,
+    settings: `     1\u2192{\n     2\u2192  "npmToken": "${plainValues[1]}",\n     3\u2192  "max_tokens": 1024\n     4\u2192}`,
     npmrc: `//registry.npmjs.org/:_authToken = ${plainValues[2]}`,
   } };
   const capsule = buildTrajectoryCapsule({

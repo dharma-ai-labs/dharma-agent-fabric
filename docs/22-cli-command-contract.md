@@ -159,6 +159,35 @@ Inside strings, an assignment to a name ending in `token`, `secret`,
 GITHUB_TOKEN=x`, `.npmrc` `_authToken=x`, `DB_PASSWORD=x`) and an
 `Authorization: token x` or `Authorization: Bearer x` header become
 `[REDACTED:secret_assignment]` or `[REDACTED:authorization_header]`.
+
+The colon and spaced forms that config files use are redacted too, for a name
+ending in `token`, `secret`, `password`, `passwd` or `api_key`, and for the
+`.npmrc` `_auth` key:
+
+- A line that starts with the name, after indentation, a `- ` list marker or a
+  line number from file output (`12<TAB>`, `12->`), followed by `: ` or by `=`
+  with spaces (YAML, compose and env maps such as `NPM_TOKEN: x` or
+  `password: x`, INI and `.pypirc` lines such as `password = x`, and `.npmrc`
+  lines such as `//registry.npmjs.org/:_authToken = x`). The value must be the
+  rest of the line, apart from a trailing `,`, `;` or `#` or `//` comment, so a
+  line such as `Token: see docs` is kept. The line prefix stays and the rest
+  becomes `[REDACTED:secret_line]`.
+- A quoted key with a quoted value in text that is not parsed as JSON, such as
+  line-numbered file output (`1->{"password": "x"}`) or a Python dict. The key
+  stays and the value becomes `"[REDACTED:secret_json_field]"`.
+- A `.netrc` `password x` entry, after `login u` on the same line or on a line
+  of its own, which becomes `[REDACTED:netrc_password]`.
+
+In these forms a value is kept when it is empty, a reference or placeholder
+(`${VAR}`, `$VAR`, `{{ x }}`, `<your-token>`), or a type, flag or prose word
+(`required`, `optional`, `string`, `true`, `none` and a few more). An unquoted
+value is also kept when it is shorter than 3 characters, YAML syntax (an alias,
+tag, anchor, block marker or flow collection) or code (a dotted name such as
+`settings.secret`, a call such as `get_token(session)`, or a type name of two
+or more capitalized words such as `SecretStr`). As in key matching,
+pagination cursors and tokenizer special tokens keep their values. A secret in
+a sentence, after other words on the same line, is not caught.
+
 Repository package inventory and the check of stored snapshot files do not use
 the token rule, so snapshots stored by earlier versions still load.
 
