@@ -16,7 +16,7 @@ import {
 import { buildTrajectoryCapsule, captureContentRecord, containsDisallowedLocalPath, isCaptureContent, policyCaptureContent, redactValue, referencesExcludedPath, trajectoryCapsuleHash, trajectorySegmentSessionLink, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import { assertPolicy, loadOrganizationPolicy, verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import { agyAdapter, claudeAdapter, codexAdapter, hermesAdapter, listProviderSessionFiles, providerAdapters, providerExecutionRecords, providerLaunch, providerProcessEnvironment, providerSessionId, sessionWorkspaceQualified, type ProviderSession } from '@dharma-ai-labs/agent-fabric-provider-adapters';
-import { RELAY_SESSION_CAPTURE_TICK_MS, assertSessionSegmentUploadAvailable, captureSessionSegments, relaySessionCaptureBlocked, relaySessionCaptureSettings, sessionFailureCode, type SessionSegmentCaptureReport } from './sessionSegmentCapture.js';
+import { RELAY_SESSION_CAPTURE_TICK_MS, assertSessionSegmentUploadAvailable, captureSessionSegments, relaySessionCaptureBlocked, relaySessionCaptureSettings, sessionFailureDetail, type SessionSegmentCaptureReport } from './sessionSegmentCapture.js';
 import {
   AgentFabricClient, beginEnrollment, loadDeviceIdentity, loadOrCreateDeviceIdentity, normalizeHqUrl, pollEnrollment,
   assertDeviceEnrollmentAnchorAbsent, deleteActiveSkillAuthorizationAnchor, loadActiveSkillAuthorizationAnchor, loadDeviceEnrollmentAnchor, saveActiveSkillAuthorizationAnchor,
@@ -2054,11 +2054,11 @@ function definitiveCapsuleContractRejection(error: unknown): string | null {
   return typeof code === 'string' && CAPSULE_CONTRACT_REJECTION_CODES.has(code) ? code : null;
 }
 
+// HQ answers with the code itself; older servers put it after a policy_boundary code.
 function isDefinitiveSecretDisclosureRejection(error: unknown): boolean {
-  return isDefinitiveAgentFabricRejection(error)
-    && /^policy_boundary:\s*secret_disclosure_forbidden(?:\s|\.|$)/.test(
-      String((error as Error).message),
-    );
+  if (!isDefinitiveAgentFabricRejection(error)) return false;
+  return (error as { serverCode?: unknown }).serverCode === 'secret_disclosure_forbidden'
+    || /^policy_boundary:\s*secret_disclosure_forbidden(?:\s|\.|$)/.test(String((error as Error).message));
 }
 
 export function publishedPackageCanDeferSecretEvidence(
@@ -9954,7 +9954,7 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
               });
               sessionSegmentsSynced += report.segments.filter((segment) => segment.outcome === 'synced').length;
               const failed = report.sessions.filter((session) => session.failure)
-                .map(({ sessionId, failure }) => ({ sessionId, failure }));
+                .map(({ sessionId, failure, httpStatus }) => ({ sessionId, failure, ...(httpStatus ? { httpStatus } : {}) }));
               sessionCaptureFailures += failed.length;
               if (failed.length || (report.stoppedReason && report.stoppedReason !== 'time_budget_exhausted')) {
                 process.stderr.write(`${JSON.stringify({ event: 'relay_session_capture', workspaceId: canonicalWorkspace.workspaceId,
@@ -9967,7 +9967,7 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
         } catch (error) {
           sessionCaptureFailures += 1;
           process.stderr.write(`${JSON.stringify({ event: 'relay_session_capture_failed', workspaceId: canonicalWorkspace.workspaceId,
-            failure: sessionFailureCode(error) })}\n`);
+            ...sessionFailureDetail(error) })}\n`);
         }
       }
       const result = await withRepositoryRelayStage('task_poll', () => serialized(async () => {

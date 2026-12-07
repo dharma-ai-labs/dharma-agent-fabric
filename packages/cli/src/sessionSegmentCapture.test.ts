@@ -9,13 +9,13 @@ import { canonicalize, signCanonicalObject, validateContract } from '@dharma-ai-
 import { containsDisallowedLocalPath, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import { verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import { AgentFabricRequestError } from '@dharma-ai-labs/agent-fabric-relay-client';
-import * as segmentCapture from './sessionSegmentCapture.js';
 import {
   assertSessionSegmentUploadAvailable,
   captureSessionSegments,
   relaySessionCaptureBlocked,
   relaySessionCaptureSettings,
   sessionFailureCode,
+  sessionFailureDetail,
   type SessionSegmentCaptureInput,
 } from './sessionSegmentCapture.js';
 
@@ -513,18 +513,15 @@ test('an HQ rejection is reported by its server code and HTTP status, never by i
   const rejected = new AgentFabricRequestError({ error: { code: 'secret_disclosure_forbidden', message } }, 400, true);
   assert.equal(sessionFailureCode(rejected), 'secret_disclosure_forbidden', 'the relay logs the code, not "unexpected"');
   // The relay capture-failure event spreads this detail.
-  const sessionFailureDetail = (segmentCapture as unknown as Record<string, unknown>).sessionFailureDetail as
-    ((error: unknown) => Record<string, unknown>) | undefined;
-  assert.equal(typeof sessionFailureDetail, 'function');
-  const detail = sessionFailureDetail!(rejected);
+  const detail = sessionFailureDetail(rejected);
   assert.deepEqual(detail, { failure: 'secret_disclosure_forbidden', httpStatus: 400, errorCode: 'secret_disclosure_forbidden' });
   // Without a usable server code the status still names the failure.
-  assert.deepEqual(sessionFailureDetail!(new AgentFabricRequestError(null, 503, false)), { failure: 'http_503', httpStatus: 503 });
-  assert.deepEqual(sessionFailureDetail!(new AgentFabricRequestError({ error: { code: 'Not A Code', message } }, 429, false)),
+  assert.deepEqual(sessionFailureDetail(new AgentFabricRequestError(null, 503, false)), { failure: 'http_503', httpStatus: 503 });
+  assert.deepEqual(sessionFailureDetail(new AgentFabricRequestError({ error: { code: 'Not A Code', message } }, 429, false)),
     { failure: 'http_429', httpStatus: 429 });
   // Other failures keep their stable codes and carry no status.
-  assert.deepEqual(sessionFailureDetail!(new Error(`fetch failed for ${message}`)), { failure: 'unexpected' });
-  for (const value of [detail, sessionFailureDetail!(new AgentFabricRequestError({ error: { code: 'Not A Code', message } }, 400, true))]) {
+  assert.deepEqual(sessionFailureDetail(new Error(`fetch failed for ${message}`)), { failure: 'unexpected' });
+  for (const value of [detail, sessionFailureDetail(new AgentFabricRequestError({ error: { code: 'Not A Code', message } }, 400, true))]) {
     assert.ok(!/apiKey|prohibited|events\[/.test(JSON.stringify(value)), 'the server message can name data and is not reported');
   }
 

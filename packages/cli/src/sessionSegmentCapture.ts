@@ -14,6 +14,7 @@ import {
   type SessionTurn,
   type SourceRecord,
 } from '@dharma-ai-labs/agent-fabric-provider-adapters';
+import { AgentFabricRequestError } from '@dharma-ai-labs/agent-fabric-relay-client';
 
 export interface SessionSegmentStore {
   /** Keeps the raw segment and its capsule in the local encrypted vault. */
@@ -58,6 +59,8 @@ export interface SessionSegmentCaptureReport {
   sessions: Array<{
     sessionId: string; segmentsCommitted: number; segmentsSkipped: number; segmentsPlanned: number;
     held: boolean; stoppedReason: string | null; failure: string | null;
+    /** Present only when HQ answered the failed request. */
+    httpStatus?: number;
   }>;
   segments: Array<{
     sessionId: string; trajectoryId: string; index: number; capsuleHash: string; status: string;
@@ -228,13 +231,18 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
     // A missing file keeps its given spelling here and is reported by the stat below.
     const localSessionId = providerSessionId(input.provider, await canonicalSessionPath(sourcePath).catch(() => sourcePath));
     const path = ledgerPath(input.ledgerRoot, input.workspaceId, input.provider, localSessionId);
-    const summary = { sessionId: localSessionId, segmentsCommitted: 0, segmentsSkipped: 0,
-      segmentsPlanned: 0, held: false, stoppedReason: null as string | null, failure: null as string | null };
+    const summary: SessionSegmentCaptureReport['sessions'][number] = { sessionId: localSessionId, segmentsCommitted: 0,
+      segmentsSkipped: 0, segmentsPlanned: 0, held: false, stoppedReason: null, failure: null };
+    const recordFailure = (error: unknown) => {
+      const { failure, httpStatus } = sessionFailureDetail(error);
+      summary.failure = failure;
+      if (httpStatus !== undefined) summary.httpStatus = httpStatus;
+    };
     report.sessions.push(summary);
     // A failure stops this session only; later sessions are still captured.
     const fail = (error: unknown) => {
       summary.stoppedReason = 'session_capture_failed';
-      summary.failure = sessionFailureCode(error);
+      recordFailure(error);
     };
     let ledger: SegmentLedger;
     let source: Stats;
@@ -335,7 +343,10 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
           try {
             await input.store.sync(capsule);
           } catch (error) {
-            throw new StopSession((error as Error).message === DAILY_LIMIT_MESSAGE ? 'daily_upload_limit' : 'sync_failed', true);
+            if ((error as Error).message === DAILY_LIMIT_MESSAGE) throw new StopSession('daily_upload_limit', true);
+            // HQ's answer says why it refused the segment; a failure with no answer has nothing more to report.
+            if (error instanceof AgentFabricRequestError) recordFailure(error);
+            throw new StopSession('sync_failed', true);
           }
           segment.outcome = 'synced';
         }
@@ -425,6 +436,23 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
 
 /** A stable code for a session failure. Messages are not reported: they can carry paths or content. */
 export function sessionFailureCode(error: unknown): string {
+  return sessionFailureDetail(error).failure;
+}
+
+/**
+ * The code, and for an HQ answer its HTTP status and server code. The server
+ * message is never read: it can name the field or value HQ refused.
+ */
+export function sessionFailureDetail(error: unknown): { failure: string; httpStatus?: number; errorCode?: string } {
+  if (error instanceof AgentFabricRequestError) {
+    return error.serverCode
+      ? { failure: error.serverCode, httpStatus: error.status, errorCode: error.serverCode }
+      : { failure: `http_${error.status}`, httpStatus: error.status };
+  }
+  return { failure: localFailureCode(error) };
+}
+
+function localFailureCode(error: unknown): string {
   const message = error instanceof Error ? error.message : '';
   if (message === 'session_segment_ledger_invalid' || message.startsWith('session_capture_requires_')) return message;
   if (message.startsWith('session_segment_upload_unavailable:')) return 'session_segment_upload_unavailable';
