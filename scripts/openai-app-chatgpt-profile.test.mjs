@@ -84,8 +84,7 @@ test('the dispatch_task and list_sessions justifications are the served descript
   assert.match(dispatch, /commandIds can only name commands already registered in the workspace's local command policy; the device refuses any other ID before the agent starts\./);
   assert.doesNotMatch(dispatch, /free-form|runs no MCP tool/, 'dispatch_task claims no shell or MCP limit the device lacks');
   assert.match(listSessions, /A member sees only the conversations they created; organization owners and admins see every conversation in the organization\./);
-  assert.match(listSessions, /Conversations are created in the Dharma portal or the Agent Fabric CLI/);
-  assert.match(listSessions, /fabric_control_agent_create_session, which is not offered to ChatGPT/);
+  assert.match(listSessions, /Conversations are created in the Dharma portal, the Agent Fabric CLI or another MCP client, not with this tool\./);
 });
 
 test('every reviewer test case calls only tools inside the served ChatGPT profile', () => {
