@@ -8,6 +8,8 @@ import { generateKeyPairSync } from 'node:crypto';
 import { canonicalize, signCanonicalObject, validateContract } from '@dharma-ai-labs/agent-fabric-contracts';
 import { containsDisallowedLocalPath, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import { verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
+import { AgentFabricRequestError } from '@dharma-ai-labs/agent-fabric-relay-client';
+import * as segmentCapture from './sessionSegmentCapture.js';
 import {
   assertSessionSegmentUploadAvailable,
   captureSessionSegments,
@@ -504,6 +506,41 @@ test('a refused segment upload keeps its code and reports it as a stable failure
   let refusal: unknown;
   try { assertSessionSegmentUploadAvailable(false); } catch (error) { refusal = error; }
   assert.equal(sessionFailureCode(refusal), 'session_segment_upload_unavailable', 'the relay logs the code, not "unexpected"');
+});
+
+test('an HQ rejection is reported by its server code and HTTP status, never by its message', async () => {
+  const message = 'events[0].payload.apiKey is a prohibited secret field.';
+  const rejected = new AgentFabricRequestError({ error: { code: 'secret_disclosure_forbidden', message } }, 400, true);
+  assert.equal(sessionFailureCode(rejected), 'secret_disclosure_forbidden', 'the relay logs the code, not "unexpected"');
+  // The relay capture-failure event spreads this detail.
+  const sessionFailureDetail = (segmentCapture as unknown as Record<string, unknown>).sessionFailureDetail as
+    ((error: unknown) => Record<string, unknown>) | undefined;
+  assert.equal(typeof sessionFailureDetail, 'function');
+  const detail = sessionFailureDetail!(rejected);
+  assert.deepEqual(detail, { failure: 'secret_disclosure_forbidden', httpStatus: 400, errorCode: 'secret_disclosure_forbidden' });
+  // Without a usable server code the status still names the failure.
+  assert.deepEqual(sessionFailureDetail!(new AgentFabricRequestError(null, 503, false)), { failure: 'http_503', httpStatus: 503 });
+  assert.deepEqual(sessionFailureDetail!(new AgentFabricRequestError({ error: { code: 'Not A Code', message } }, 429, false)),
+    { failure: 'http_429', httpStatus: 429 });
+  // Other failures keep their stable codes and carry no status.
+  assert.deepEqual(sessionFailureDetail!(new Error(`fetch failed for ${message}`)), { failure: 'unexpected' });
+  for (const value of [detail, sessionFailureDetail!(new AgentFabricRequestError({ error: { code: 'Not A Code', message } }, 400, true))]) {
+    assert.ok(!/apiKey|prohibited|events\[/.test(JSON.stringify(value)), 'the server message can name data and is not reported');
+  }
+
+  // A segment HQ refuses stops the run, and its session reports the code and status.
+  const base = await fixture('dharma-segments-secret-rejection-', 30, { outputBytes: 2_000 });
+  const { store, committed } = fakeStore();
+  const refusing = { ...store, async sync() { throw rejected; } };
+  const report = await captureSessionSegments(input(base, {
+    store: refusing as unknown as SessionSegmentCaptureInput['store'], now: () => new Date(Date.now() + 3_600_000),
+  }));
+  assert.equal(report.stoppedReason, 'sync_failed');
+  assert.equal(committed.length, 1);
+  const session = report.sessions[0] as unknown as Record<string, unknown>;
+  assert.equal(session.failure, 'secret_disclosure_forbidden');
+  assert.equal(session.httpStatus, 400);
+  assert.ok(!JSON.stringify(report).includes('apiKey'), 'the report carries no server message');
 });
 
 test('in content mode the relay timer captures only sessions a person listed after a preview', () => {
