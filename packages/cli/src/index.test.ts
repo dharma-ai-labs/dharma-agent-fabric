@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -3236,10 +3236,83 @@ test('Agy activation gives every plugin MCP server the command or serverUrl that
   });
   assert.deepEqual(validated, [{
     mcpServers: {
-      'dharma-agent-fabric': { serverUrl: 'https://mcp.dharma-ai.io/mcp' },
+      'dharma-agent-fabric': { url: 'https://mcp.dharma-ai.io/mcp', serverUrl: 'https://mcp.dharma-ai.io/mcp' },
       local: { command: 'node', args: ['server.js'] },
     },
   }]);
+});
+
+async function activateAgyPluginWithMcpConfig(contents: string, options: { rename?: (from: string, to: string) => Promise<void> } = {}) {
+  const home = await mkdtemp(join(tmpdir(), 'dharma-agy-plugin-mcp-'));
+  const root = join(home, '.gemini', 'antigravity-cli', 'plugins', 'dharma-agent-fabric');
+  await mkdir(root, { recursive: true });
+  await writeFile(join(root, 'mcp_config.json'), contents);
+  const calls: string[] = [];
+  const validated: string[] = [];
+  await activateAgyPlugin({
+    home,
+    env: {},
+    ...options,
+    execute: async (_executable, argv) => {
+      calls.push(argv[1] ?? '');
+      if (argv[1] === 'validate') validated.push(await readFile(join(root, 'mcp_config.json'), 'utf8'));
+    },
+  } as Parameters<typeof activateAgyPlugin>[0]);
+  return { root, calls, validated };
+}
+
+const urlOnlyServer = { url: 'https://mcp.dharma-ai.io/mcp' };
+const repairedServer = { url: 'https://mcp.dharma-ai.io/mcp', serverUrl: 'https://mcp.dharma-ai.io/mcp' };
+
+test('Agy activation repairs a url-only plugin MCP server in a configuration that starts with a UTF-8 byte order mark', async () => {
+  const { calls, validated } = await activateAgyPluginWithMcpConfig(`\uFEFF${JSON.stringify({ mcpServers: { fabric: urlOnlyServer } }, null, 2)}\n`);
+  assert.deepEqual(calls, ['validate', 'install', 'enable']);
+  assert.deepEqual(validated.map((text) => JSON.parse(text)), [{ mcpServers: { fabric: repairedServer } }]);
+});
+
+test('Agy activation repairs a url-only plugin MCP server in a configuration with comments', async () => {
+  const { calls, validated } = await activateAgyPluginWithMcpConfig([
+    '{',
+    '  // Hosted Dharma server',
+    '  "mcpServers": {',
+    '    /* Claude-style field */ "fabric": { "url": "https://mcp.dharma-ai.io/mcp" },',
+    '    "local": { "command": "node", "args": ["a // b.js", "c /* d */.js"] }',
+    '  }',
+    '}',
+    '',
+  ].join('\n'));
+  assert.deepEqual(calls, ['validate', 'install', 'enable']);
+  assert.deepEqual(validated.map((text) => JSON.parse(text)), [{
+    mcpServers: { fabric: repairedServer, local: { command: 'node', args: ['a // b.js', 'c /* d */.js'] } },
+  }]);
+});
+
+test('Agy activation repairs a url-only plugin MCP server in a configuration with trailing commas', async () => {
+  const { calls, validated } = await activateAgyPluginWithMcpConfig(
+    '{ "mcpServers": { "fabric": { "url": "https://mcp.dharma-ai.io/mcp", }, "local": { "command": "node", "args": ["x,}",], }, }, }\n',
+  );
+  assert.deepEqual(calls, ['validate', 'install', 'enable']);
+  assert.deepEqual(validated.map((text) => JSON.parse(text)), [{
+    mcpServers: { fabric: repairedServer, local: { command: 'node', args: ['x,}'] } },
+  }]);
+});
+
+test('Agy activation leaves an unreadable plugin MCP configuration for Agy validation to judge', async () => {
+  for (const contents of ['{ "mcpServers": ', '[]\n', 'null\n']) {
+    const { calls, validated } = await activateAgyPluginWithMcpConfig(contents);
+    assert.deepEqual(calls, ['validate', 'install', 'enable']);
+    assert.deepEqual(validated, [contents]);
+  }
+});
+
+test('Agy activation continues and removes its temporary file when the MCP configuration repair cannot be saved', async () => {
+  const original = `${JSON.stringify({ mcpServers: { fabric: urlOnlyServer } }, null, 2)}\n`;
+  const { root, calls, validated } = await activateAgyPluginWithMcpConfig(original, {
+    rename: async () => { throw Object.assign(new Error('rename blocked'), { code: 'EPERM' }); },
+  });
+  assert.deepEqual(calls, ['validate', 'install', 'enable']);
+  assert.deepEqual(validated, [original]);
+  assert.deepEqual((await readdir(root)).sort(), ['mcp_config.json', 'plugin.json']);
 });
 
 test('Agy activation leaves the plugin without an MCP configuration when none exists', async () => {
