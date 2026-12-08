@@ -70,7 +70,7 @@ import { inventoryRepositoryPackage, readRepositoryPackageSnapshot, readReposito
 import { validateRepositorySourceAuthorization, type RepositorySourceAuthorization } from './repositorySourceAuthorization.js';
 import { createNamedPeerContentAuthorization } from './namedPeerContentAuthorization.js';
 import { advanceRepositorySourceBaseline, BlockedRepositorySourceRetry, fetchRepositorySourceAuthorization, recoverPublishedLocalSourceBaseline, repositorySourceComparisonBaseline, repositorySourcePollInvalidatesWatcher, RepositorySourceWatcher,
-  scanRepositorySourceChanges, seedRepositorySourceWatcher } from './repositorySourceSync.js';
+  repositorySourceScanFailure, scanRepositorySourceChanges, seedRepositorySourceWatcher } from './repositorySourceSync.js';
 import { captureRepositoryInstallerInput, prepareRepositoryInstallerWorkspace, writeRepositoryInstallerFile,
   type RepositoryInstallerInput } from './repositoryInstallerFiles.js';
 import { installRepositoryJoinConnection } from './repositoryJoinConnection.js';
@@ -6720,10 +6720,16 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
   const config = await readDeviceConfig();
   const workspace = (await registry()).find(row => row.workspaceId === workspaceId && row.organizationId === config?.organizationId);
   if (!config || !workspace?.repositoryBindingId || !workspace.repositoryAgentId
-    || workspace.accessMode === 'knowledge_only' || !workspace.repositoryPackage
-    || workspace.repositoryPackage.generation < 1 || !apply && workspace.repositoryPackage.pendingLocalOperationId) {
+    || workspace.accessMode === 'knowledge_only' || !apply && workspace.repositoryPackage?.pendingLocalOperationId) {
     throw new Error('repository_source_restoration_workspace_not_authorized');
   }
+  // A bound workspace that never published (for example a newly joined device)
+  // has no package receipt. It may only re-initialize, after the server confirms
+  // every published generation was rolled back; it can never restore signed knowledge.
+  const unpublished = !workspace.repositoryPackage || workspace.repositoryPackage.generation < 1;
+  const localPackage: NonNullable<WorkspaceRecord['repositoryPackage']> = workspace.repositoryPackage ?? { state: 'absent',
+    candidateId: null, operationId: null, snapshotHash: null, sourceManifestHash: null, releaseId: null, generation: 0,
+    consolidationMode: null };
   // An explicit recovery must not race the relay's candidate outbox or silently
   // undo containment. The operator uses the normal owned relay stop/start flow.
   if (apply && (await relaySupervisorProcessState() !== 'stopped' || await relayProcessState() !== 'stopped')) {
@@ -6742,7 +6748,7 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
     const authorization = validateRepositorySourceAuthorization(await fetchRepositorySourceAuthorization(fabric, scope), scope, new Date());
     if (!authorization.policy.automaticValidatedPublication) throw new Error('repository_source_restoration_publication_denied');
     if (flags.has('fence-upload')) {
-      if (workspace.repositoryPackage.pendingLocalOperationId) throw new Error('repository_source_restoration_workspace_not_authorized');
+      if (localPackage.pendingLocalOperationId) throw new Error('repository_source_restoration_workspace_not_authorized');
       let fenced: Awaited<ReturnType<typeof fenceRepositoryRestorationUpload>> | undefined;
       const assertFenceAuthority = async () => {
         const current = validateRepositorySourceAuthorization(await fetchRepositorySourceAuthorization(fabric, scope), scope, new Date());
@@ -6757,7 +6763,7 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
         fenced = await fenceRepositoryRestorationUpload({ transport: fabric, scope,
           outboxRoot: resolve(dharmaHome(), 'relay', 'repository-candidates'), planHash: required(flags, 'plan-hash'),
           policyGenerationId: authorization.generationId,
-          expectedPreviousOperationId: workspace.repositoryPackage!.operationId ?? null });
+          expectedPreviousOperationId: localPackage.operationId ?? null });
         // Persist acknowledged containment even if source authority rolls over
         // during the request. This receipt cannot authorize another upload.
         if (await relaySupervisorProcessState() !== 'stopped' || await relayProcessState() !== 'stopped') {
@@ -6777,12 +6783,12 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
     const recovered = await recoverRepositoryRestorationCandidate({ transport: fabric, scope,
       outboxRoot: resolve(dharmaHome(), 'relay', 'repository-candidates'), planHash: required(flags, 'plan-hash') });
     if (recovered) {
-      const currentOperationId = workspace.repositoryPackage.operationId ?? null;
+      const currentOperationId = localPackage.operationId ?? null;
       if (currentOperationId !== recovered.previousOperationId && currentOperationId !== recovered.candidate.operationId) {
         throw new Error('repository_source_restoration_checkpoint_registry_changed');
       }
-      if (workspace.repositoryPackage.pendingLocalOperationId
-        && workspace.repositoryPackage.pendingLocalOperationId !== recovered.candidate.operationId) {
+      if (localPackage.pendingLocalOperationId
+        && localPackage.pendingLocalOperationId !== recovered.candidate.operationId) {
         throw new Error('repository_source_restoration_checkpoint_registry_changed');
       }
       if (recovered.candidate.state === 'published' && recovered.candidate.releaseId === recovered.priorReleaseId) {
@@ -6816,7 +6822,7 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
       await assertWorkspaceAuthorizationCurrent(workspaceId, policy.serverAuthorization);
       const candidate = recovered.candidate;
       const pending = candidate.state === 'accepted' || candidate.state === 'processing';
-      await saveWorkspaceRecord({ ...workspace, repositoryPackage: { ...workspace.repositoryPackage,
+      await saveWorkspaceRecord({ ...workspace, repositoryPackage: { ...localPackage,
         ...candidate, sourceManifestHash: recovered.sourceManifestHash, consolidationMode: 'repository_update',
         sourcePolicyGenerationId: admissionAuthorization.generationId,
         localBaselineSnapshotHash: candidate.state === 'blocked' ? recovered.baselineSnapshotHash : recovered.localSnapshotHash,
@@ -6840,12 +6846,12 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
         nextAction: 'Resume the owned relay; recovery only reconciled the existing candidate receipt.' };
     }
   }
-  if (workspace.repositoryPackage.pendingLocalOperationId) throw new Error('repository_source_restoration_workspace_not_authorized');
-  if (!['published', 'blocked'].includes(workspace.repositoryPackage.state)) {
+  if (localPackage.pendingLocalOperationId) throw new Error('repository_source_restoration_workspace_not_authorized');
+  if (!['published', 'blocked', ...(unpublished ? ['absent'] : [])].includes(localPackage.state)) {
     throw new Error('repository_source_restoration_publication_pending');
   }
-  const baseline = repositorySourceComparisonBaseline(workspace.repositoryPackage,
-    workspace.repositoryPackage.publishedLocalSnapshotHash ?? null);
+  const baseline = repositorySourceComparisonBaseline(localPackage,
+    localPackage.publishedLocalSnapshotHash ?? null);
   const restorationAttempt = await readRepositoryRestorationAttempt({ scope,
     outboxRoot: resolve(dharmaHome(), 'relay', 'repository-candidates') });
   const collected = await collectRepositorySourceRestoration({ ...scope, workspace: workspace.path, transport: fabric,
@@ -6853,12 +6859,16 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
     serverPublicKey: createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: enrollment.serverPublicKeyEd25519 }, format: 'jwk' }),
     loadPublishedLocalBaseline: () => baseline ? readRepositoryPackageSnapshot(workspace.path, baseline) : Promise.resolve(null),
     loadResolution: () => readActiveRepositorySourceResolution(workspace.path) });
+  if (unpublished && !collected.reinitialize) throw new Error('repository_source_restoration_workspace_not_authorized');
   const planHash = sha256(canonicalize({ schema: 'dharma.repository-restoration-plan/v1', ...scope,
     priorReleaseId: collected.priorReleaseId, priorGeneration: collected.priorGeneration,
     headCandidateId: collected.headCandidateId, headSnapshotHash: collected.headSnapshotHash, operationId: collected.operationId,
     expectedLatestSourceFingerprint: collected.expectedLatestSourceFingerprint,
-    localSnapshotHash: collected.local.manifest.snapshotHash, snapshotHash: collected.snapshot.manifest.snapshotHash }));
+    localSnapshotHash: collected.local.manifest.snapshotHash, snapshotHash: collected.snapshot.manifest.snapshotHash,
+    // Only the re-initialization path names itself, so existing restoration plan hashes are unchanged.
+    ...(collected.reinitialize ? { reinitialize: true } : {}) }));
   if (!apply) return { ok: true, stage: 'repository_restoration_planned', dryRun: true, planHash,
+    reinitialize: collected.reinitialize,
     priorReleaseId: collected.priorReleaseId, priorGeneration: collected.priorGeneration,
     headCandidateId: collected.headCandidateId, operationId: collected.operationId,
     expectedLatestSourceFingerprint: collected.expectedLatestSourceFingerprint,
@@ -6917,7 +6927,7 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
       snapshot: collected.snapshot, initialRepository: false,
       expectedLatestSourceFingerprint: collected.expectedLatestSourceFingerprint,
       restoration: { planHash, localSnapshotHash: collected.local.manifest.snapshotHash,
-        baselineSnapshotHash: baseline, previousOperationId: workspace.repositoryPackage!.operationId ?? null,
+        baselineSnapshotHash: baseline, previousOperationId: localPackage.operationId ?? null,
         priorReleaseId: collected.priorReleaseId, headCandidateId: collected.headCandidateId,
         ...(restorationAttempt ? { attemptId: restorationAttempt } : {}) } });
     if (await relaySupervisorProcessState() !== 'stopped' || await relayProcessState() !== 'stopped') {
@@ -6927,7 +6937,7 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
       throw new Error('repository_source_restoration_archived_release_reused');
     }
     const pending = candidate.state === 'accepted' || candidate.state === 'processing';
-    return { ...workspace.repositoryPackage!,
+    return { ...localPackage,
       ...candidate, sourceManifestHash: sha256(canonicalize(collected.snapshot.manifest)), consolidationMode: 'repository_update',
       sourcePolicyGenerationId,
       localBaselineSnapshotHash: candidate.state === 'blocked' ? baseline : collected.local.manifest.snapshotHash,
@@ -6938,6 +6948,7 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
     outboxRoot: resolve(dharmaHome(), 'relay', 'repository-candidates') }) });
   if (!candidate) throw new Error('repository_source_restoration_admission_unavailable');
   return { ok: candidate.state !== 'blocked', stage: 'repository_restoration_candidate_submitted', planHash, candidate,
+    reinitialize: collected.reinitialize,
     priorReleaseId: collected.priorReleaseId, localMutation: true, serverSourceMutation: true, activated: false,
     nextAction: 'Resume the owned relay; evaluation, signing, delivery and activation must pass independently.' };
 }
@@ -9980,10 +9991,16 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
     sourceScanReady = null;
     sourceScanFlight = null;
     if ('error' in ready) {
+      const failure = repositorySourceScanFailure(ready.error);
       repositorySourceWatcher.invalidate();
-      repositorySourceFailures += 1;
-      repositorySourceState = 'blocked';
-      nextRepositorySourceScanAt = performance.now() + 60_000;
+      if (failure.state === 'blocked') repositorySourceFailures += 1;
+      else if (repositorySourceState !== failure.state) {
+        process.stderr.write(`${JSON.stringify({ event: 'relay_repository_reinitialization_required',
+          workspaceId: canonicalWorkspace.workspaceId,
+          nextAction: `Stop the relay, then run dharma repositories restore --workspace-id ${canonicalWorkspace.workspaceId} --dry-run and review the plan.` })}\n`);
+      }
+      repositorySourceState = failure.state;
+      nextRepositorySourceScanAt = performance.now() + failure.retryMs;
       return;
     }
     if ('state' in ready) {
