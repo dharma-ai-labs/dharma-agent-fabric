@@ -334,15 +334,16 @@ test('a pass over one turn of oversized tool results sizes a bounded source span
   assert.ok(longestStretch < 6_000, `${longestStretch} ms passed between two deadline checks`);
 });
 
-test('a pass whose deadline has already passed does no work', async () => {
-  const base = await longSession('dharma-capture-late-', 50);
-  const { store, committed } = memoryStore();
+test('a pass past its deadline stops before the next session once it has finished one', async () => {
+  const sessions = await Promise.all([0, 1, 2].map((index) => longSession(`dharma-capture-late-${index}-`, 30)));
+  const { store } = memoryStore();
+  // Every session is still being written, so none of them adds a segment: only the
+  // finished first session counts as this run's progress.
   const result = await captureSessionSegments({
-    organizationId: ORGANIZATION, deviceId: DEVICE, workspaceId: WORKSPACE_ID, workspacePath: base.workspace,
-    provider: 'claude', sources: [base.source], policy: contentPolicy(40_000), ledgerRoot: base.ledgerRoot,
-    idleMinutes: 0, store, deadline: Date.now() - 1,
+    organizationId: ORGANIZATION, deviceId: DEVICE, workspaceId: WORKSPACE_ID, workspacePath: sessions[0]!.workspace,
+    provider: 'claude', sources: sessions.map((session) => session.source), policy: contentPolicy(40_000),
+    ledgerRoot: sessions[0]!.ledgerRoot, idleMinutes: 60, store, deadline: Date.now() - 1,
   });
   assert.equal(result.stoppedReason, 'time_budget_exhausted');
-  assert.deepEqual(result.segments, []);
-  assert.deepEqual(committed, []);
+  assert.equal(result.sessions.length, 1, `the pass went on to ${result.sessions.length} sessions`);
 });

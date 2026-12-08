@@ -46,9 +46,10 @@ export interface SessionSegmentCaptureInput {
   maximumUploadBytes?: number;
   maximumRecordBytes?: number;
   /**
-   * Epoch ms. Once the run has a whole segment, it stops at the first segment or
-   * sizing step at or after it, even inside one long turn; the next run continues
-   * from the ledger.
+   * Epoch ms. Once the run has written a segment or finished a session, it stops
+   * at the first session, segment or sizing step at or after it, even inside one
+   * long turn; the next run continues from the ledger. So every run makes
+   * progress, and the work before its first stop is bounded by one segment.
    */
   deadline?: number;
   now?: () => Date;
@@ -85,9 +86,21 @@ interface SegmentLedger {
   nextIndex: number;
   nextOffset: number;
   insideTurn: boolean;
+  /** Present when `nextOffset` is inside a turn: how to read on from there as an uncut run would. */
+  resume?: UnitResume | null;
   previousEnd: string | null;
   anchor: string | null;
   segments: Array<{ index: number; trajectoryId: string; capsuleHash: string; startOffset: number; endOffset: number }>;
+}
+
+/**
+ * The reader state after a unit that ends inside a turn: the part it is in and
+ * its Codex turn id. A run resumed there reads the same parts and turns as one
+ * that went on.
+ */
+interface UnitResume {
+  partStartOffset: number;
+  turnId: string | null;
 }
 
 interface Unit {
@@ -95,6 +108,8 @@ interface Unit {
   coverage: SessionTurn['coverage'];
   startOffset: number;
   endOffset: number;
+  /** Null when the unit ends at the end of a turn. */
+  after: UnitResume | null;
 }
 
 interface Sized extends Unit {
@@ -108,6 +123,12 @@ class StopSession extends Error {
 }
 
 const ANCHOR_BYTES = 4_096;
+/**
+ * One unit is sized, and one segment built, from at most about this much session
+ * source (a single record may be larger). Records larger than half a capsule
+ * become small hash stubs, so the capsule size alone does not bound the work.
+ */
+const MAXIMUM_SEGMENT_SOURCE_BYTES = 4 * 1_048_576;
 const ESTIMATE_SLACK_BYTES = 4_096;
 const DAILY_LIMIT_MESSAGE = 'Organization daily content upload limit would be exceeded.';
 
@@ -128,10 +149,18 @@ async function readLedger(path: string, expected: Pick<SegmentLedger, 'workspace
   if (value?.schema !== 'dharma.session-segment-ledger/v1' || value.workspaceId !== expected.workspaceId
     || value.provider !== expected.provider || value.sessionId !== expected.sessionId
     || !Number.isSafeInteger(value.nextIndex) || value.nextIndex < 0
-    || !Number.isSafeInteger(value.nextOffset) || value.nextOffset < 0 || !Array.isArray(value.segments)) {
+    || !Number.isSafeInteger(value.nextOffset) || value.nextOffset < 0 || !Array.isArray(value.segments)
+    || !validResume(value.resume, value.nextOffset)) {
     throw new Error('session_segment_ledger_invalid');
   }
   return value;
+}
+
+function validResume(resume: unknown, nextOffset: number): boolean {
+  if (resume === undefined || resume === null) return true;
+  const value = resume as Partial<UnitResume>;
+  return typeof value === 'object' && Number.isSafeInteger(value.partStartOffset) && value.partStartOffset! >= 0
+    && value.partStartOffset! <= nextOffset && (value.turnId === null || typeof value.turnId === 'string');
 }
 
 async function writeLedger(path: string, ledger: SegmentLedger) {
@@ -197,31 +226,50 @@ function pendingToolCalls(records: SourceRecord[]): number {
   return records.reduce(pendingAfter, 0);
 }
 
-function toolExchangeSteps(unit: Unit): Unit[] {
+// Steps and records inside a part end inside its turn; the last one ends where the part does.
+function toolExchangeSteps(unit: Unit, inside: UnitResume): Unit[] {
   const steps: Unit[] = [];
   let current: SourceRecord[] = [];
   let pending = 0;
+  const push = (records: SourceRecord[]) => steps.push({
+    records, coverage: unit.coverage, startOffset: records[0]!.line, endOffset: 0, after: inside,
+  });
   for (const record of unit.records) {
     current.push(record);
     pending = pendingAfter(pending, record);
     if (pending === 0) {
-      steps.push({ records: current, coverage: unit.coverage, startOffset: current[0]!.line, endOffset: 0 });
+      push(current);
       current = [];
     }
   }
-  if (current.length) steps.push({ records: current, coverage: unit.coverage, startOffset: current[0]!.line, endOffset: 0 });
+  if (current.length) push(current);
   steps.forEach((step, index) => { step.endOffset = steps[index + 1]?.startOffset ?? unit.endOffset; });
-  if (steps.length) steps[0]!.startOffset = unit.startOffset;
+  if (steps.length) {
+    steps[0]!.startOffset = unit.startOffset;
+    steps.at(-1)!.after = unit.after;
+  }
   return steps;
 }
 
-function singleRecords(unit: Unit): Unit[] {
-  const records = unit.records.map((record, index) => ({
+// The records of one step that cannot be sized whole.
+function singleRecords(unit: Unit, inside: UnitResume): Unit[] {
+  const records = unit.records.map((record, index): Unit => ({
     records: [record], coverage: unit.coverage, startOffset: index === 0 ? unit.startOffset : record.line, endOffset: 0,
+    after: inside,
   }));
   records.forEach((step, index) => { step.endOffset = records[index + 1]?.startOffset ?? unit.endOffset; });
+  if (records.length) records.at(-1)!.after = unit.after;
   return records;
 }
+
+function turnUnit(turn: SessionTurn): Unit {
+  return {
+    records: turn.records, coverage: turn.coverage, startOffset: turn.startOffset, endOffset: turn.endOffset,
+    after: turn.continues ? { partStartOffset: turn.endOffset, turnId: turn.turnId } : null,
+  };
+}
+
+const sourceSpan = (units: Unit[]) => units.at(-1)!.endOffset - units[0]!.startOffset;
 
 export async function captureSessionSegments(input: SessionSegmentCaptureInput): Promise<SessionSegmentCaptureReport> {
   const now = input.now ?? (() => new Date());
@@ -234,8 +282,16 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
     budgetExhausted: false, stoppedReason: null, sessions: [], segments: [],
   };
 
+  let sessionsFinished = 0;
+  const pastDeadline = () => input.deadline !== undefined && (report.segments.length > 0 || sessionsFinished > 0)
+    && now().getTime() >= input.deadline;
   for (const sourcePath of input.sources) {
     if (report.stoppedReason) break;
+    if (pastDeadline()) {
+      report.stoppedReason = 'time_budget_exhausted';
+      break;
+    }
+    if (report.sessions.length) sessionsFinished += 1;
     // A missing file keeps its given spelling here and is reported by the stat below.
     const localSessionId = providerSessionId(input.provider, await canonicalSessionPath(sourcePath).catch(() => sourcePath));
     const path = ledgerPath(input.ledgerRoot, input.workspaceId, input.provider, localSessionId);
@@ -299,25 +355,29 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
     };
     // Sizing is the CPU work of a pass. Before each unit the pass yields to the
     // event loop, and once it has a whole segment it stops at the deadline. Units
-    // sized after the last segment are sized again by the next run, from the
-    // ledger, so the segments are the same however a run is cut.
+    // sized after the last segment are sized again by the next run, which reads
+    // on from the ledger as this run would have (see `UnitResume`).
     const sized = async (unit: Unit): Promise<Sized | null> => {
       await new Promise<void>((resume) => setImmediate(resume));
-      if (input.deadline !== undefined && report.segments.length > 0 && now().getTime() >= input.deadline) {
-        throw new StopSession('time_budget_exhausted', true);
-      }
+      if (pastDeadline()) throw new StopSession('time_budget_exhausted', true);
       return sizedNow(unit);
     };
     // A conservative, deterministic size bound for several units in one capsule.
     const estimate = (units: Sized[]) => Math.max(...units.map((unit) => unit.overhead))
       + units.reduce((total, unit) => total + unit.eventBytes + 8 * unit.eventCount + 1, 0) + ESTIMATE_SLACK_BYTES;
 
-    const emit = async (units: Unit[], insideTurnAfter: boolean): Promise<void> => {
+    // A unit is sized whole only if its source span is within the limit, and a
+    // segment takes another unit only while its span stays within it.
+    const sizedWithin = async (unit: Unit) => (sourceSpan([unit]) > MAXIMUM_SEGMENT_SOURCE_BYTES ? null : sized(unit));
+    const overflows = (units: Sized[], next: Sized) => estimate([...units, next]) > maximumBytes
+      || next.endOffset - units[0]!.startOffset > MAXIMUM_SEGMENT_SOURCE_BYTES;
+
+    const emit = async (units: Unit[]): Promise<void> => {
       let built = build(units, ledger.nextIndex);
       while (!built && units.length > 1) {
         // The estimate is conservative; this only guards against a wrong bound.
         const last = units.pop()!;
-        await emit(units, false);
+        await emit(units);
         units = [last];
         built = build(units, ledger.nextIndex);
       }
@@ -346,9 +406,11 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
       }
       ledger.segments.push({ index: ledger.nextIndex, trajectoryId: capsule.trajectoryId, capsuleHash: capsule.capsuleHash,
         startOffset: units[0]!.startOffset, endOffset });
+      const after = units.at(-1)!.after;
       ledger.nextIndex += 1;
       ledger.nextOffset = endOffset;
-      ledger.insideTurn = insideTurnAfter;
+      ledger.insideTurn = after !== null;
+      ledger.resume = after;
       ledger.previousEnd = capsule.timeRange.end;
       report.segments.push(segment);
       summary.segmentsPlanned += 1;
@@ -376,43 +438,55 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
       if (input.deadline !== undefined && now().getTime() >= input.deadline) throw new StopSession('time_budget_exhausted', true);
     };
 
-    // Splits one turn that cannot fit a capsule. Every piece is closed; the
-    // last piece of a turn still being written waits like any open tail. Steps
-    // are sized one at a time and a piece is emitted as soon as the next step
-    // would not fit, so a very long turn makes progress within one run.
-    const emitPieces = async (turn: Unit, atEndOfFile: boolean): Promise<boolean> => {
+    // Splits one turn (or part of a turn) that cannot be one unit. Every piece
+    // is closed; the last piece of a turn still being written waits like any
+    // open tail. Steps are sized one at a time and a piece is emitted as soon as
+    // the next step would not fit, so a very long turn makes progress within one
+    // run.
+    const emitPieces = async (turn: SessionTurn, atEndOfFile: boolean): Promise<boolean> => {
+      const inside: UnitResume = { partStartOffset: turn.partStartOffset, turnId: turn.turnId };
+      const unit = turnUnit(turn);
       let piece: Sized[] = [];
       const add = async (step: Sized) => {
-        if (piece.length && estimate([...piece, step]) > maximumBytes) {
-          await emit(piece, true);
+        if (piece.length && overflows(piece, step)) {
+          await emit(piece);
           piece = [];
         }
         piece.push(step);
       };
-      for (const step of toolExchangeSteps(turn)) {
-        const fitted = await sized(step);
-        if (fitted) { await add(fitted); continue; }
-        for (const record of singleRecords(step)) {
+      const addRecords = async (step: Unit) => {
+        for (const record of singleRecords(step, inside)) {
           const single = await sized(record);
           if (!single) throw new StopSession('record_exceeds_capsule_limit');
           await add(single);
         }
+      };
+      for (const step of toolExchangeSteps(unit, inside)) {
+        const fitted = await sizedWithin(step);
+        if (fitted) await add(fitted);
+        else await addRecords(step);
       }
       if (!piece.length) return false;
       // A call still waiting for its result keeps the piece open, even in an idle file.
       if (atEndOfFile && (!idle || pendingToolCalls(piece.flatMap((step) => step.records)) > 0)) return true;
-      await emit(piece, false);
+      await emit(piece);
       return false;
     };
 
     let current: Sized[] = [];
     let first = true;
+    // Inside a turn the reader resumes the part the ledger names, so its parts
+    // and its next turn start are those of an uncut run. Ledgers written before
+    // `resume` existed resume at their offset.
+    const resume = ledger.insideTurn
+      ? { partStartOffset: ledger.resume?.partStartOffset ?? ledger.nextOffset, turnId: ledger.resume?.turnId ?? null } : undefined;
     try {
       for await (const turn of readSessionTurns({
         provider: input.provider, path: sourcePath, workspace: input.workspacePath,
-        startOffset: ledger.nextOffset, maximumRecordBytes: input.maximumRecordBytes,
+        startOffset: ledger.nextOffset, maximumRecordBytes: input.maximumRecordBytes, resume,
       })) {
-        const resumedInsideTurn = first && ledger.insideTurn;
+        // Resumed inside a part: an uncut run was splitting it into pieces.
+        const resumedInsidePart = first && ledger.insideTurn && (!ledger.resume || ledger.resume.partStartOffset < ledger.nextOffset);
         first = false;
         if (turn.records.length === 0) {
           // Its bytes join the previous unit, and so does the fact that records were left out.
@@ -420,19 +494,20 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
           const previous = current.at(-1);
           if (previous) {
             previous.endOffset = turn.endOffset;
+            previous.after = turnUnit(turn).after;
             if (turn.coverage === 'partial') previous.coverage = 'partial';
           }
           continue;
         }
-        const unit = resumedInsideTurn ? null : await sized(turn);
+        const unit = resumedInsidePart ? null : await sizedWithin(turnUnit(turn));
         if (!unit) {
-          if (current.length) await emit(current, false);
+          if (current.length) await emit(current);
           current = [];
           if (await emitPieces(turn, turn.atEndOfFile)) summary.held = true;
           continue;
         }
-        if (current.length && estimate([...current, unit]) > maximumBytes) {
-          await emit(current, false);
+        if (current.length && overflows(current, unit)) {
+          await emit(current);
           current = [];
         }
         current.push(unit);
@@ -441,9 +516,9 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
         if (!idle) summary.held = true;
         else if (pendingToolCalls(current.at(-1)!.records) > 0) {
           // A call still waiting for its result keeps its turn open, even in an idle file.
-          if (current.length > 1) await emit(current.slice(0, -1), false);
+          if (current.length > 1) await emit(current.slice(0, -1));
           summary.held = true;
-        } else await emit(current, false);
+        } else await emit(current);
       }
     } catch (error) {
       if (!(error instanceof StopSession)) {
@@ -508,7 +583,10 @@ export function assertSessionSegmentUploadAvailable(available: boolean) {
 
 /** One relay capture tick runs for about this long; the next loop pass continues it. */
 export const RELAY_SESSION_CAPTURE_TICK_MS = 30_000;
-/** A pass that ends later than this after its deadline is logged as an overrun. */
+/**
+ * A pass that ends later than this after its deadline, not counting time spent
+ * waiting for the work lock, is logged as an overrun.
+ */
 export const RELAY_SESSION_CAPTURE_OVERRUN_GRACE_MS = 5_000;
 
 export interface RelaySessionCaptureTickInput {
@@ -541,20 +619,34 @@ export async function runRelaySessionCaptureTick(input: RelaySessionCaptureTickI
   const now = input.now ?? Date.now;
   const result: RelaySessionCaptureTickResult = { segmentsSynced: 0, failures: 0, overruns: 0, continueNow: false };
   const started = now();
+  const cpuStarted = process.cpuUsage();
   const deadline = started + RELAY_SESSION_CAPTURE_TICK_MS;
-  await input.exclusive(() => input.syncPending());
+  // Time spent waiting for the lock while other workspaces' work holds it is
+  // their time, not this pass's: it is reported, but not counted as overrun.
+  let lockWaitMs = 0;
+  const exclusive = <T>(operation: () => Promise<T>): Promise<T> => {
+    const asked = now();
+    return input.exclusive(() => {
+      lockWaitMs += Math.max(0, now() - asked);
+      return operation();
+    });
+  };
+  await exclusive(() => input.syncPending());
   // Reading and sizing sessions runs outside the work lock, which is taken only
   // for each vault and HQ store operation. Task polls of every workspace on the
   // device go between segments. A tick that runs out continues on the next loop
   // pass, after this workspace's own task poll.
   for (const provider of input.providers) {
     if (input.stopping()) break;
-    const report = await input.capture(provider, deadline, input.exclusive);
+    const report = await input.capture(provider, deadline, exclusive);
     const ended = now();
-    if (ended - deadline > RELAY_SESSION_CAPTURE_OVERRUN_GRACE_MS) {
+    const overrunMs = ended - lockWaitMs - deadline;
+    if (overrunMs > RELAY_SESSION_CAPTURE_OVERRUN_GRACE_MS) {
       result.overruns += 1;
+      const cpu = process.cpuUsage(cpuStarted);
       input.log({ event: 'relay_session_capture_overrun', workspaceId: input.workspaceId, provider,
-        budgetMs: RELAY_SESSION_CAPTURE_TICK_MS, elapsedMs: ended - started, overrunMs: ended - deadline,
+        budgetMs: RELAY_SESSION_CAPTURE_TICK_MS, elapsedMs: ended - started, lockWaitMs,
+        captureMs: ended - started - lockWaitMs, cpuMs: Math.round((cpu.user + cpu.system) / 1_000), overrunMs,
         segments: report.segments.length, stoppedReason: report.stoppedReason });
     }
     result.segmentsSynced += report.segments.filter((segment) => segment.outcome === 'synced').length;
