@@ -398,17 +398,50 @@ test('the submitted cases hold whatever order they run in, including after a dec
 test('the reviewer guide says how an expected output is read against ChatGPT\'s reply', () => {
   // The reviewer compares ChatGPT's answer with the expected output, and this
   // guide is not in the upload ZIP. So the expected outputs themselves say what
-  // the answer shows (fields seen on web and mobile) and what only the tool
-  // result carries; the guide records the observations behind that split.
+  // the answer shows and what only the tool result carries; the guide records
+  // the observations behind that split, each labelled with the run's date,
+  // surface and case text. No earlier run is evidence for the 1.0.5 package.
   const beforeStart = guide.slice(guide.indexOf('## Before you start'), guide.indexOf('## Run order'));
   const bullet = (beforeStart.split(/\n(?=- )/).find(item => item.startsWith('- Each expected output first says')) ?? '').replace(/\s+/g, ' ');
   assert.ok(bullet, 'REVIEWER_GUIDE.md "Before you start" has a bullet on reading expected outputs');
-  assert.match(bullet, /appeared in ChatGPT's answer on both web and mobile/, 'shown fields were seen on both surfaces');
+  assert.doesNotMatch(bullet, /appeared in ChatGPT's answer on both web and mobile/, 'no unversioned claim that a field was seen on both surfaces');
+  assert.match(bullet, /Nov 28-29 ChatGPT web and mobile runs, on an earlier six-case text/, 'the web and mobile observations name their runs and case text');
+  assert.match(bullet, /Dec 5 ChatGPT web run, on the 1\.0\.4 case text/, 'the 1.0.4 web run is labelled by version and surface');
+  assert.match(bullet, /1\.0\.5[^.]*Codex on Dec 8/, 'the 1.0.5 Codex result is reported on its own');
+  assert.match(bullet, /1\.0\.5 ChatGPT web and mobile results are reported separately/, 'no 1.0.5 ChatGPT result is claimed before it exists');
   assert.match(bullet, /after "The tool result also carries"/, 'tool-only fields are marked');
   assert.match(bullet, /OAuth scopes in TC-1 on web/, 'records the TC-1 observation');
   assert.match(bullet, /agent keys in TC-2 on mobile/, 'records the TC-2 mobile observation');
   assert.match(bullet, /`validation_results` and sometimes `capsule_hash` in TC-4 on web/, 'records the TC-4 observation');
   assert.match(bullet, /passes when ChatGPT calls the named tool once, the answer shows what the expected output says it shows/, 'states the pass rule');
+});
+
+// A sentence that cites our own ChatGPT or Codex runs is evidence only for the
+// case text it ran on. So every such sentence in the reviewer-facing docs names
+// the run's date and its case text (a package version or the earlier six-case
+// text).
+test('every reviewer-doc sentence that cites our runs names their date and case text', () => {
+  const problems = [];
+  for (const [name, text] of [['README.md', readme], ['REVIEWER_GUIDE.md', guide], ['REVIEWER_SEED_PLAN.md', seedPlan],
+    ['PUBLICATION_CHECKLIST.md', checklist], ['DATA_AND_SECURITY.md', dataAndSecurity]]) {
+    const sentences = text.replace(/\s+/g, ' ').split(/(?<=[.!?])\s+/);
+    for (const sentence of sentences.filter(item => /\bour\b[^.]*\bruns?\b/i.test(item))) {
+      if (!/\b(?:Nov|Dec) \d{1,2}\b/.test(sentence) || !/\b1\.0\.\d+\b|six-case text/.test(sentence)) problems.push(`${name}: ${sentence}`);
+    }
+  }
+  assert.deepEqual(problems, []);
+});
+
+// Only the five positive cases call a Dharma tool; the three negative cases
+// expect no Dharma call. No reviewer doc may say that every submitted case
+// calls one read-only tool.
+test('the one-turn, one-read-only-tool rule is scoped to the five positive cases', () => {
+  for (const [name, text] of [['REVIEWER_GUIDE.md', guide], ['REVIEWER_SEED_PLAN.md', seedPlan], ['PUBLICATION_CHECKLIST.md', checklist]]) {
+    assert.doesNotMatch(text.replace(/\s+/g, ' '), /every submitted case\b[^.]*\bone read-only tool/i, name);
+  }
+  const flatGuide = guide.replace(/\s+/g, ' ');
+  assert.match(flatGuide, /Each of the five positive cases \(TC-1 to TC-5\) is one user turn that calls one read-only tool\./);
+  assert.match(flatGuide, /The three negative cases expect no Dharma tool call\./);
 });
 
 test('the pre-round check sees every conversation, including one the reviewer created', () => {
