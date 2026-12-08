@@ -261,3 +261,21 @@ test('CLI pins evidence-reduction and local-vault published with colon-form and 
   assert.equal(lifecycle.dependencies[evidence.name], evidence.version);
   for (const runtime of [evidence, vault]) assert.equal(cli.dependencies[runtime.name], runtime.version);
 });
+
+test('CLI pins provider-adapters, evidence-reduction, task-runner and local-vault published with bounded session capture', async () => {
+  const manifest = async workspace => JSON.parse(await readFile(resolve(sourceRoot, 'packages', workspace, 'package.json'), 'utf8'));
+  const [cli, provider, evidence, runner, vault, lifecycle] = await Promise.all(
+    ['cli', 'provider-adapters', 'evidence-reduction', 'task-runner', 'local-vault', 'lifecycle-adapter'].map(manifest));
+  const atLeast = (version, floor) => version.localeCompare(floor, undefined, {numeric: true}) >= 0;
+  // provider-adapters 0.1.45 is on npm without the readSessionTurns resume option, so a capture pass cut at its
+  // tick deadline cannot continue inside a turn. evidence-reduction 0.2.47 is on npm with the regular-expression
+  // exclude matcher that took seconds to minutes on one long tool payload. 0.1.46 and 0.2.48 add the resume
+  // option and the segment matcher; task-runner and local-vault pin them and the CLI pins them all.
+  assert.ok(atLeast(provider.version, '0.1.46'), `provider-adapters ${provider.version} lacks the readSessionTurns resume option`);
+  assert.ok(atLeast(evidence.version, '0.2.48'), `evidence-reduction ${evidence.version} lacks the segment exclude matcher`);
+  assert.equal(evidence.dependencies[provider.name], provider.version);
+  assert.equal(runner.dependencies[provider.name], provider.version);
+  assert.equal(vault.dependencies[evidence.name], evidence.version);
+  assert.equal(lifecycle.dependencies[evidence.name], evidence.version);
+  for (const runtime of [provider, evidence, runner, vault]) assert.equal(cli.dependencies[runtime.name], runtime.version);
+});
