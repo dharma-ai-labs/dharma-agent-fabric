@@ -8882,6 +8882,7 @@ export async function activateAgyPlugin(input: {
   env?: NodeJS.ProcessEnv;
   home?: string;
   execute?: AgyPluginExecutor;
+  rename?: (from: string, to: string) => Promise<void>;
 } = {}) {
   await ensureAgyReadOnlyAttestationPermission({ env: input.env, home: input.home });
   const root = resolve(nativeSkillDirectory('agy', input.env, input.home), '..');
@@ -8891,7 +8892,7 @@ export async function activateAgyPlugin(input: {
   const manifest = resolve(root, 'plugin.json');
   try { await access(manifest); }
   catch { await writeFile(manifest, `${JSON.stringify({ name: 'dharma-agent-fabric' }, null, 2)}\n`, { mode: 0o600 }); }
-  await repairAgyPluginMcpServers(root);
+  await repairAgyPluginMcpServers(root, input.rename || rename);
   await execute('agy', ['plugin', 'validate', root], options);
   await execute('agy', ['plugin', 'install', root], options);
   await execute('agy', ['plugin', 'enable', 'dharma-agent-fabric'], options);
@@ -8899,30 +8900,65 @@ export async function activateAgyPlugin(input: {
 
 // Agy reads plugin MCP servers from mcp_config.json. Some Agy releases reject a server
 // that has neither `command` (stdio) nor `serverUrl` (HTTP), so a Claude-style `url`
-// fails `agy plugin validate` and with it the whole activation.
-async function repairAgyPluginMcpServers(root: string) {
+// fails `agy plugin validate` and with it the whole activation. Newer releases read
+// `url`, so a repaired server keeps it next to the added `serverUrl`. The repair is
+// best effort: a file it cannot read, parse or save stays as it is, and
+// `agy plugin validate` decides whether the plugin is valid.
+async function repairAgyPluginMcpServers(root: string, renameFile: (from: string, to: string) => Promise<void>) {
   const path = resolve(root, 'mcp_config.json');
-  if (!await pathExists(path)) return;
   let config: unknown;
-  try { config = JSON.parse(await readFile(path, 'utf8')); }
-  catch { throw new Error('Agy plugin mcp_config.json is not valid JSON.'); }
-  if (!config || typeof config !== 'object' || Array.isArray(config)) {
-    throw new Error('Agy plugin mcp_config.json must be a JSON object.');
-  }
+  try { config = parseAgyJsonc(await readFile(path, 'utf8')); }
+  catch { return; }
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return;
   const servers = (config as { mcpServers?: unknown }).mcpServers;
   if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return;
   let changed = false;
   const repaired = Object.fromEntries(Object.entries(servers).map(([name, server]) => {
     if (!server || typeof server !== 'object' || Array.isArray(server)) return [name, server];
-    const { url, ...rest } = server as Record<string, unknown>;
-    if (typeof url !== 'string' || 'command' in rest || 'serverUrl' in rest) return [name, server];
+    const fields = server as Record<string, unknown>;
+    if (typeof fields.url !== 'string' || 'command' in fields || 'serverUrl' in fields) return [name, server];
     changed = true;
-    return [name, { ...rest, serverUrl: url }];
+    return [name, { ...fields, serverUrl: fields.url }];
   }));
   if (!changed) return;
   const temporary = resolve(root, `.mcp_config.${randomUUID()}.tmp`);
-  await writeFile(temporary, `${JSON.stringify({ ...config, mcpServers: repaired }, null, 2)}\n`, { mode: 0o600 });
-  await rename(temporary, path);
+  try {
+    await writeFile(temporary, `${JSON.stringify({ ...config, mcpServers: repaired }, null, 2)}\n`, { mode: 0o600 });
+    await renameFile(temporary, path);
+  } catch {
+    await rm(temporary, { force: true }).catch(() => {});
+  }
+}
+
+// Agy accepts mcp_config.json with a UTF-8 byte order mark, comments and trailing commas.
+function parseAgyJsonc(text: string): unknown {
+  const source = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  try { return JSON.parse(source); } catch { /* read it as JSONC below */ }
+  let output = '';
+  for (let index = 0; index < source.length; index += 1) {
+    const char = source.charAt(index);
+    const next = source.charAt(index + 1);
+    if (char === '"') {
+      let end = index + 1;
+      while (end < source.length && source.charAt(end) !== '"') end += source.charAt(end) === '\\' ? 2 : 1;
+      output += source.slice(index, end + 1);
+      index = end;
+    } else if (char === '/' && next === '/') {
+      const end = source.indexOf('\n', index);
+      index = end < 0 ? source.length : end - 1;
+    } else if (char === '/' && next === '*') {
+      const end = source.indexOf('*/', index + 2);
+      if (end < 0) throw new SyntaxError('Unterminated comment in JSONC.');
+      index = end + 1;
+    } else {
+      if (char === '}' || char === ']') {
+        const trimmed = output.trimEnd();
+        if (trimmed.endsWith(',')) output = trimmed.slice(0, -1);
+      }
+      output += char;
+    }
+  }
+  return JSON.parse(output);
 }
 
 const AGY_ATTESTATION_PERMISSION = 'command(git status)';

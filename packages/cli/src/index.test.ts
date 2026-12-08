@@ -3257,7 +3257,7 @@ async function activateAgyPluginWithMcpConfig(contents: string, options: { renam
       calls.push(argv[1] ?? '');
       if (argv[1] === 'validate') validated.push(await readFile(join(root, 'mcp_config.json'), 'utf8'));
     },
-  } as Parameters<typeof activateAgyPlugin>[0]);
+  });
   return { root, calls, validated };
 }
 
