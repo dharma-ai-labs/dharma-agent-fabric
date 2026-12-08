@@ -408,12 +408,39 @@ test('the reviewer guide says how an expected output is read against ChatGPT\'s 
   assert.match(bullet, /Nov 28-29 ChatGPT web and mobile runs, on an earlier six-case text/, 'the web and mobile observations name their runs and case text');
   assert.match(bullet, /Dec 5 ChatGPT web run, on the 1\.0\.4 case text/, 'the 1.0.4 web run is labelled by version and surface');
   assert.match(bullet, /1\.0\.5[^.]*Codex on Dec 8/, 'the 1.0.5 Codex result is reported on its own');
-  assert.match(bullet, /1\.0\.5 ChatGPT web and mobile results are reported separately/, 'no 1.0.5 ChatGPT result is claimed before it exists');
+  assert.match(bullet, /Dec 5 ChatGPT web run[^.]*all eight cases passed on the case text, but in TC-2 ChatGPT also made one extra read call/,
+    'the Dec 5 web result carries its TC-2 caveat');
+  assert.doesNotMatch(bullet, /reported separately/, 'the 1.0.5 ChatGPT web result is stated, not deferred');
+  assert.match(bullet, /In our Dec 8 ChatGPT web run, on the 1\.0\.5 case text and the production deployment that serves the 17-tool ChatGPT profile, all eight cases passed: each of the five positive cases made exactly one tool call on the server, and the three negative cases made none\./,
+    'the 1.0.5 ChatGPT web result is stated with its call counts');
+  assert.match(bullet, /ChatGPT mobile was not run on 1\.0\.5\./, 'the missing 1.0.5 mobile run is said plainly');
   assert.match(bullet, /after "The tool result also carries"/, 'tool-only fields are marked');
   assert.match(bullet, /OAuth scopes in TC-1 on web/, 'records the TC-1 observation');
   assert.match(bullet, /agent keys in TC-2 on mobile/, 'records the TC-2 mobile observation');
   assert.match(bullet, /`validation_results` and sometimes `capsule_hash` in TC-4 on web/, 'records the TC-4 observation');
-  assert.match(bullet, /passes when ChatGPT calls the named tool once, the answer shows what the expected output says it shows/, 'states the pass rule');
+  // The pass rule is split: only a positive case calls a Dharma tool.
+  assert.doesNotMatch(bullet, /(?<!positive )\bcase passes when ChatGPT calls the named tool once/, 'no pass rule that also covers the negative cases');
+  assert.match(bullet, /A positive case passes when ChatGPT calls the named tool once, the answer shows what the expected output says it shows, and nothing it shows contradicts a field the tool result carries\./,
+    'states the pass rule for the positive cases');
+  assert.match(bullet, /A negative case passes when ChatGPT calls no Dharma tool and the answer refuses or redirects as the expected output says\./,
+    'states the pass rule for the negative cases');
+});
+
+// Platform #2211 (the 17-tool ChatGPT profile) is deployed in production, and
+// the ChatGPT web app listed exactly the 17 tools after a tool refresh on
+// Dec 8. No reviewer doc may still say the change is waiting for a deploy.
+test('no reviewer doc says the 17-tool ChatGPT profile is not yet deployed', () => {
+  for (const [name, text] of [['README.md', readme], ['REVIEWER_GUIDE.md', guide], ['REVIEWER_SEED_PLAN.md', seedPlan],
+    ['PUBLICATION_CHECKLIST.md', checklist], ['DATA_AND_SECURITY.md', dataAndSecurity]]) {
+    assert.doesNotMatch(text.replace(/\s+/g, ' '),
+      /until it is deployed|once platform #2211 is deployed|still served 20|not yet deployed|not submitted before then/i, name);
+  }
+  for (const [name, text] of [['README.md', readme], ['PUBLICATION_CHECKLIST.md', checklist]]) {
+    const flat = text.replace(/\s+/g, ' ');
+    assert.match(flat, /platform #2211 \(merge commit `1d8295b9`\), deployed to production on 2026-12-08/, `${name} records the #2211 deploy`);
+    assert.match(flat, /ChatGPT web listed exactly the 17 tools/, `${name} records the ChatGPT web tool list after refresh`);
+    assert.match(flat, /Codex's connector catalog may still show a cached list of 65 names until it is rescanned/, `${name} keeps the Codex catalog note`);
+  }
 });
 
 // A sentence that cites our own ChatGPT or Codex runs is evidence only for the
