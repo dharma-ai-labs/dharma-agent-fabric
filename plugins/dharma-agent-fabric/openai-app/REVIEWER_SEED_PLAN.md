@@ -12,7 +12,8 @@ owner approves them.
 
 OpenAI re-runs every submitted test case on ChatGPT web and on ChatGPT mobile,
 one after the other, without resetting anything. A test case passes only if it
-returns the documented result on both runs. So every submitted case:
+returns the documented result on both runs. The three negative cases expect
+no Dharma tool call. Each of the five positive cases:
 
 - is one user turn that calls one read-only tool, so ChatGPT adds no approval
   step and no second turn decides the outcome;

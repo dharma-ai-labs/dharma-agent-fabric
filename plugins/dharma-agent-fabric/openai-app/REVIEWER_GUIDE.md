@@ -16,16 +16,19 @@ private review channel. They are never committed to this repository.
 
 - Every tool needs the organization ID, so every test prompt names it. The
   server never guesses an organization.
-- Every submitted case is one user turn that calls one read-only tool. None of
-  them changes state.
+- Each of the five positive cases (TC-1 to TC-5) is one user turn that calls
+  one read-only tool. The three negative cases expect no Dharma tool call. No
+  submitted case changes state.
 - Evidence expansion needs explicit confirmation (`confirmed: true`). TC-4
   gives it in the prompt ("I confirm ..."). The tool is read-only, so ChatGPT
   adds no approval step of its own, and the call happens in that one turn.
 - The other four prompts start "I confirm this read.". The server tells
-  ChatGPT that sensitive reads need the user's confirmation, and in our
-  ChatGPT web and mobile runs ChatGPT sometimes asked for it before a plain
+  ChatGPT that sensitive reads need the user's confirmation. In our Nov 26-27
+  ChatGPT web and mobile runs, on an earlier six-case text whose prompts did
+  not carry this confirmation, ChatGPT sometimes asked for it before a plain
   read and called no tool in that turn. With the confirmation in the prompt,
-  each case stays one turn.
+  ChatGPT did not ask in our Nov 28-29 web and mobile runs, also on the
+  earlier six-case text, and each case stayed one turn.
 - Writes need explicit confirmation too, and ChatGPT adds its own approval
   step to every write tool, so their outcome depends on a second turn. They
   are guided checks below, not submitted cases.
@@ -50,15 +53,19 @@ private review channel. They are never committed to this repository.
   read its events) are not in the ChatGPT app: control-agent conversations are
   created and messaged in the Dharma portal or the Agent Fabric CLI, and
   ChatGPT only lists them with `fabric_control_agent_list_sessions`.
-- Each expected output first says what the answer shows. Every field named
-  there appeared in ChatGPT's answer on both web and mobile in our runs.
-  Fields that only the tool result carries come after "The tool result also
-  carries"; the answer may or may not print them. In our runs ChatGPT left out
-  the OAuth scopes in TC-1 on web, the agent keys in TC-2 on mobile, and
-  `validation_results` and sometimes `capsule_hash` in TC-4 on web. A case
-  passes when ChatGPT calls the named tool once, the answer shows what the
-  expected output says it shows, and nothing it shows contradicts a field the
-  tool result carries.
+- Each expected output first says what the answer shows. Fields that only
+  the tool result carries come after "The tool result also carries"; the
+  answer may or may not print them. This split comes from earlier runs, not
+  from runs of the 1.0.5 package. In our Nov 28-29 ChatGPT web and mobile
+  runs, on an earlier six-case text, ChatGPT left out the OAuth scopes in
+  TC-1 on web, the agent keys in TC-2 on mobile, and `validation_results`
+  and sometimes `capsule_hash` in TC-4 on web. In our Dec 5 ChatGPT web run,
+  on the 1.0.4 case text and an earlier server deployment, all eight cases
+  passed; that text had no mobile run. For 1.0.5, all eight cases passed in
+  Codex on Dec 8; the 1.0.5 ChatGPT web and mobile results are reported
+  separately. A case passes when ChatGPT calls the named tool once, the answer
+  shows what the expected output says it shows, and nothing it shows
+  contradicts a field the tool result carries.
 
 ## Run order
 
