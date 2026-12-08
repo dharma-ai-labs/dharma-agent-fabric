@@ -408,7 +408,7 @@ test('the reviewer guide says how an expected output is read against ChatGPT\'s 
   assert.match(bullet, /Nov 28-29 ChatGPT web and mobile runs, on an earlier six-case text/, 'the web and mobile observations name their runs and case text');
   assert.match(bullet, /Dec 5 ChatGPT web run, on the 1\.0\.4 case text/, 'the 1.0.4 web run is labelled by version and surface');
   assert.match(bullet, /1\.0\.5[^.]*Codex on Dec 8/, 'the 1.0.5 Codex result is reported on its own');
-  assert.match(bullet, /Dec 5 ChatGPT web run[^.]*all eight cases passed on the case text, but in TC-2 ChatGPT also made one extra read call/,
+  assert.match(bullet, /Dec 5 ChatGPT web run, on the 1\.0\.4 case text and an earlier server deployment, all eight cases passed on the case text, but in TC-2 ChatGPT also made one extra read call, so the server logged two tool calls for that case/,
     'the Dec 5 web result carries its TC-2 caveat');
   assert.doesNotMatch(bullet, /reported separately/, 'the 1.0.5 ChatGPT web result is stated, not deferred');
   assert.match(bullet, /In our Dec 8 ChatGPT web run, on the 1\.0\.5 case text and the production deployment that serves the 17-tool ChatGPT profile, all eight cases passed: each of the five positive cases made exactly one tool call on the server, and the three negative cases made none\./,
