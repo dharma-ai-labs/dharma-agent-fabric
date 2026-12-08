@@ -3216,6 +3216,39 @@ test('Agy activation validates and registers the generated plugin before enablin
   ]);
 });
 
+test('Agy activation gives every plugin MCP server the command or serverUrl that plugin validation requires', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dharma-agy-plugin-mcp-'));
+  const root = join(home, '.gemini', 'antigravity-cli', 'plugins', 'dharma-agent-fabric');
+  await mkdir(root, { recursive: true });
+  await writeFile(join(root, 'mcp_config.json'), `${JSON.stringify({
+    mcpServers: {
+      'dharma-agent-fabric': { url: 'https://mcp.dharma-ai.io/mcp' },
+      local: { command: 'node', args: ['server.js'] },
+    },
+  }, null, 2)}\n`);
+  const validated: unknown[] = [];
+  await activateAgyPlugin({
+    home,
+    env: {},
+    execute: async (_executable, argv) => {
+      if (argv[1] === 'validate') validated.push(JSON.parse(await readFile(join(root, 'mcp_config.json'), 'utf8')));
+    },
+  });
+  assert.deepEqual(validated, [{
+    mcpServers: {
+      'dharma-agent-fabric': { serverUrl: 'https://mcp.dharma-ai.io/mcp' },
+      local: { command: 'node', args: ['server.js'] },
+    },
+  }]);
+});
+
+test('Agy activation leaves the plugin without an MCP configuration when none exists', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dharma-agy-plugin-no-mcp-'));
+  await activateAgyPlugin({ home, env: {}, execute: async () => {} });
+  const root = join(home, '.gemini', 'antigravity-cli', 'plugins', 'dharma-agent-fabric');
+  await assert.rejects(readFile(join(root, 'mcp_config.json'), 'utf8'), { code: 'ENOENT' });
+});
+
 test('Agy attestation permission adds only the supported read-only Git preflight', async () => {
   const home = await mkdtemp(join(tmpdir(), 'dharma-agy-permission-'));
   const root = join(home, '.gemini', 'antigravity-cli');
