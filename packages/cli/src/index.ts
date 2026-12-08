@@ -41,6 +41,7 @@ import {
   type TaskReceipt,
 } from '@dharma-ai-labs/agent-fabric-task-runner';
 import { CLI_USAGE } from './usage.js';
+import { renameDemoStateFile, type DemoStateRenameDependencies } from './demoStateRename.js';
 import { claudeSignInPreflight } from './claudeSignInPreflight.js';
 import { runAssignedCaptureCommand, type AssignedCaptureCommandContext } from './assignedCapture.js';
 export type { AssignedCaptureCommandContext } from './assignedCapture.js';
@@ -8878,11 +8879,20 @@ type AgyPluginExecutor = (
   options: { timeout: number; env: NodeJS.ProcessEnv },
 ) => Promise<unknown>;
 
+// What the mcp_config.json repair did, for the provider:agy:activation check details.
+export type AgyMcpConfigRepair = {
+  status: 'none' | 'unchanged' | 'repaired' | 'skipped' | 'failed';
+  details: string | null;
+};
+
 export async function activateAgyPlugin(input: {
   env?: NodeJS.ProcessEnv;
   home?: string;
   execute?: AgyPluginExecutor;
-} = {}) {
+  rename?: (from: string, to: string) => Promise<void>;
+  sleep?: (milliseconds: number) => Promise<void>;
+  platform?: NodeJS.Platform;
+} = {}): Promise<{ mcpConfigRepair: AgyMcpConfigRepair }> {
   await ensureAgyReadOnlyAttestationPermission({ env: input.env, home: input.home });
   const root = resolve(nativeSkillDirectory('agy', input.env, input.home), '..');
   const execute = input.execute || ((executable, argv, options) => execFileAsync(executable, argv, { ...options, windowsHide: true }));
@@ -8891,9 +8901,126 @@ export async function activateAgyPlugin(input: {
   const manifest = resolve(root, 'plugin.json');
   try { await access(manifest); }
   catch { await writeFile(manifest, `${JSON.stringify({ name: 'dharma-agent-fabric' }, null, 2)}\n`, { mode: 0o600 }); }
-  await execute('agy', ['plugin', 'validate', root], options);
-  await execute('agy', ['plugin', 'install', root], options);
-  await execute('agy', ['plugin', 'enable', 'dharma-agent-fabric'], options);
+  const mcpConfigRepair = await repairAgyPluginMcpServers(root, {
+    rename: input.rename,
+    sleep: input.sleep,
+    platform: input.platform,
+  });
+  try {
+    await execute('agy', ['plugin', 'validate', root], options);
+    await execute('agy', ['plugin', 'install', root], options);
+    await execute('agy', ['plugin', 'enable', 'dharma-agent-fabric'], options);
+  } catch (error) {
+    // Name the repair first: the activation check keeps only the first 1,000 characters.
+    if (mcpConfigRepair.details && error instanceof Error) throw new Error(`${mcpConfigRepair.details} ${error.message}`);
+    throw error;
+  }
+  return { mcpConfigRepair };
+}
+
+// Agy reads plugin MCP servers from mcp_config.json. Some Agy releases reject a server
+// that has neither `command` (stdio) nor `serverUrl` (HTTP), so a Claude-style `url`
+// fails `agy plugin validate` and with it the whole activation. Agy 1.5.26 reads `url`
+// and `serverUrl` and only warns about Claude's `type` and `note`, so a repaired server
+// gets `serverUrl`, keeps `url` and every other field, and loses `type: "http"` and
+// `note`. The repair is best effort: a file it cannot read, parse or save stays as it
+// is, `agy plugin validate` decides whether the plugin is valid, and the outcome goes
+// into the provider:agy:activation check details.
+async function repairAgyPluginMcpServers(root: string, renameDependencies: DemoStateRenameDependencies): Promise<AgyMcpConfigRepair> {
+  await removeStaleAgyMcpConfigTemporaryFiles(root);
+  const path = resolve(root, 'mcp_config.json');
+  const skipped = (reason: string): AgyMcpConfigRepair => ({
+    status: 'skipped',
+    details: `Agy plugin mcp_config.json repair skipped: ${reason}; Agy validation judged the file as it is.`,
+  });
+  let text: string;
+  try { text = await readFile(path, 'utf8'); }
+  catch (error) {
+    const code = fileErrorCode(error);
+    return code === 'ENOENT' ? { status: 'none', details: null } : skipped(`the file could not be read (${code})`);
+  }
+  let config: unknown;
+  try { config = parseAgyJsonc(text); }
+  catch { return skipped('the file is not valid JSON or JSONC'); }
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return skipped('the file is not a JSON object');
+  const servers = (config as { mcpServers?: unknown }).mcpServers;
+  if (servers === undefined) return { status: 'unchanged', details: null };
+  if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return skipped('mcpServers is not an object');
+  const repairedNames: string[] = [];
+  const repaired = Object.fromEntries(Object.entries(servers).map(([name, server]) => {
+    if (!server || typeof server !== 'object' || Array.isArray(server)) return [name, server];
+    const fields = server as Record<string, unknown>;
+    if (typeof fields.url !== 'string' || 'command' in fields || 'serverUrl' in fields) return [name, server];
+    // Agy has no SSE transport; leave any other `type` for validation to report.
+    if (fields.type !== undefined && fields.type !== 'http') return [name, server];
+    const { type: _type, note: _note, ...rest } = fields;
+    repairedNames.push(name);
+    return [name, { ...rest, serverUrl: fields.url }];
+  }));
+  if (repairedNames.length === 0) return { status: 'unchanged', details: null };
+  const temporary = resolve(root, `.mcp_config.${randomUUID()}.tmp`);
+  try {
+    await writeFile(temporary, `${JSON.stringify({ ...config, mcpServers: repaired }, null, 2)}\n`, { mode: 0o600 });
+    // Defender or the search indexer can hold the file for a moment on Windows.
+    await renameDemoStateFile(temporary, path, renameDependencies);
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => {});
+    return {
+      status: 'failed',
+      details: `Agy plugin mcp_config.json repair failed: ${fileErrorCode(error)}; Agy validation ran on the original file.`,
+    };
+  }
+  return {
+    status: 'repaired',
+    details: `Agy plugin mcp_config.json repair added serverUrl to ${repairedNames.join(', ').slice(0, 200)}.`,
+  };
+}
+
+// A temporary file from an interrupted repair is not part of the plugin.
+async function removeStaleAgyMcpConfigTemporaryFiles(root: string) {
+  let names: string[];
+  try { names = await readdir(root); }
+  catch { return; }
+  await Promise.all(names
+    .filter((name) => /^\.mcp_config\.[^\\/]+\.tmp$/.test(name))
+    .map((name) => rm(resolve(root, name), { force: true }).catch(() => {})));
+}
+
+// Only the error code: a file system message would carry local paths into the check details.
+function fileErrorCode(error: unknown) {
+  const code = error && typeof error === 'object' ? (error as NodeJS.ErrnoException).code : undefined;
+  return typeof code === 'string' && /^[A-Z0-9_]{1,32}$/.test(code) ? code : 'unknown error';
+}
+
+// Agy accepts mcp_config.json with a UTF-8 byte order mark, comments and trailing commas.
+function parseAgyJsonc(text: string): unknown {
+  const source = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  try { return JSON.parse(source); } catch { /* read it as JSONC below */ }
+  let output = '';
+  for (let index = 0; index < source.length; index += 1) {
+    const char = source.charAt(index);
+    const next = source.charAt(index + 1);
+    if (char === '"') {
+      let end = index + 1;
+      while (end < source.length && source.charAt(end) !== '"') end += source.charAt(end) === '\\' ? 2 : 1;
+      output += source.slice(index, end + 1);
+      index = end;
+    } else if (char === '/' && next === '/') {
+      const end = source.indexOf('\n', index);
+      index = end < 0 ? source.length : end - 1;
+    } else if (char === '/' && next === '*') {
+      const end = source.indexOf('*/', index + 2);
+      if (end < 0) throw new SyntaxError('Unterminated comment in JSONC.');
+      index = end + 1;
+    } else {
+      if (char === '}' || char === ']') {
+        const trimmed = output.trimEnd();
+        if (trimmed.endsWith(',')) output = trimmed.slice(0, -1);
+      }
+      output += char;
+    }
+  }
+  return JSON.parse(output);
 }
 
 const AGY_ATTESTATION_PERMISSION = 'command(git status)';
@@ -9035,6 +9162,8 @@ export async function attestAgySkillBundleActivation(input: {
   bundle: SkillBundle;
   nativeSkillDirectory: string;
   workspace: string;
+  activate?: () => Promise<{ mcpConfigRepair: AgyMcpConfigRepair }>;
+  execute?: AgyAttestationExecutor;
 }) {
   if (input.bundle.skills.length === 0) {
     return {
@@ -9043,20 +9172,27 @@ export async function attestAgySkillBundleActivation(input: {
       details: 'The signed bundle contains no Agy skill content to attest.',
     };
   }
-  await activateAgyPlugin();
+  const { mcpConfigRepair } = await (input.activate || (() => activateAgyPlugin()))();
   for (const skill of input.bundle.skills) {
     const check = await attestAgySkillActivation({
       skillId: skill.skillId,
       skillPath: resolve(input.nativeSkillDirectory, skill.skillId, 'SKILL.md'),
       workspace: input.workspace,
+      execute: input.execute,
     });
-    if (check.status !== 'pass') return check;
+    if (check.status !== 'pass') return withAgyMcpConfigRepairDetails(check, mcpConfigRepair);
   }
-  return {
+  return withAgyMcpConfigRepairDetails({
     name: 'provider:agy:activation',
     status: 'pass' as const,
     details: `Agy expanded ${input.bundle.skills.length} signed skill${input.bundle.skills.length === 1 ? '' : 's'} with fresh content-bound challenges.`,
-  };
+  }, mcpConfigRepair);
+}
+
+function withAgyMcpConfigRepairDetails<T extends { details: string }>(check: T, repair: AgyMcpConfigRepair): T {
+  if (!repair.details) return check;
+  const note = repair.details.slice(0, 400);
+  return { ...check, details: `${check.details.slice(0, 1_000 - note.length - 1)} ${note}` };
 }
 
 function containedInlinePath(root: string, value: string) {
