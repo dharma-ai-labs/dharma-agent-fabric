@@ -562,6 +562,17 @@ dharma remediations act \
 UUIDs for that repository agent. HQ rejects source, older, cross-agent, deleted,
 or unavailable evidence.
 
+To keep a Codex or Claude candidate visible only to sessions in that
+repository, add `--install-scope project` to the `skills sync` command. The
+bundle then installs into the workspace's `.agents/skills` or `.claude/skills`
+folder. The user skill root must hold no active skills for the workspace, so
+roll back to a clear bundle first. Later syncs, rollback included, find the
+project install without the flag. In a Git checkout, each sync into the
+project folder adds the installed skill folders and the managed
+`.dharma-managed` state to the repository's local `.git/info/exclude`, so they
+stay out of commits. That file is never committed or pushed, and skills the
+repository already tracks in the same folder stay tracked.
+
 - [Dharma AI](https://www.dharma-ai.io)
 - [Evaluation task package and API](https://www.dharma-ai.io/docs/evaluations)
 - [Source and issue tracker](https://github.com/dharma-ai-labs/dharma-agent-fabric)
