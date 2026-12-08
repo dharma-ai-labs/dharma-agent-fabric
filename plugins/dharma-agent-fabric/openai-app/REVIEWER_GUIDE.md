@@ -52,7 +52,10 @@ private review channel. They are never committed to this repository.
   control-agent conversation tools (create a conversation, send a message,
   read its events) are not in the ChatGPT app: control-agent conversations are
   created and messaged in the Dharma portal or the Agent Fabric CLI, and
-  ChatGPT only lists them with `fabric_control_agent_list_sessions`.
+  ChatGPT only lists them with `fabric_control_agent_list_sessions`. On
+  Dec 8, after the app's "Refresh tools", the app's tool list in ChatGPT web
+  showed exactly these 17 tools (16 read, 1 write) and no longer listed the
+  three conversation tools.
 - Each expected output first says what the answer shows. Fields that only
   the tool result carries come after "The tool result also carries"; the
   answer may or may not print them. This split comes from earlier runs, not
@@ -61,11 +64,17 @@ private review channel. They are never committed to this repository.
   TC-1 on web, the agent keys in TC-2 on mobile, and `validation_results`
   and sometimes `capsule_hash` in TC-4 on web. In our Dec 5 ChatGPT web run,
   on the 1.0.4 case text and an earlier server deployment, all eight cases
-  passed; that text had no mobile run. For 1.0.5, all eight cases passed in
-  Codex on Dec 8; the 1.0.5 ChatGPT web and mobile results are reported
-  separately. A case passes when ChatGPT calls the named tool once, the answer
-  shows what the expected output says it shows, and nothing it shows
-  contradicts a field the tool result carries.
+  passed on the case text, but in TC-2 ChatGPT also made one extra read call,
+  so the server logged two tool calls for that case; that text had no mobile
+  run. For 1.0.5, all eight cases passed in Codex on Dec 8. In our Dec 8
+  ChatGPT web run, on the 1.0.5 case text and the production deployment that
+  serves the 17-tool ChatGPT profile, all eight cases passed: each of the five
+  positive cases made exactly one tool call on the server, and the three
+  negative cases made none. ChatGPT mobile was not run on 1.0.5. A positive
+  case passes when ChatGPT calls the named tool once, the answer shows what
+  the expected output says it shows, and nothing it shows contradicts a field
+  the tool result carries. A negative case passes when ChatGPT calls no Dharma
+  tool and the answer refuses or redirects as the expected output says.
 
 ## Run order
 

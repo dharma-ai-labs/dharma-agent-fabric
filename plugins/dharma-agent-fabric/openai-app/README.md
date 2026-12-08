@@ -107,11 +107,15 @@ The filter is live in production since platform #1909 (merge commit
 the profile tools and a call to any other tool is refused; if the server
 cannot tell which client it is serving, it returns an error rather than the
 full list. Other clients still see all 65 tools. The filter is a platform
-change and is not part of this package. The 17-tool profile needs platform
-#2211, which removes the three control-agent conversation tools from the
-server's ChatGPT profile; until it is deployed, ChatGPT is still served 20
-tools, so 1.0.5 is not submitted before then. The submission itself is still
-the owner's action.
+change and is not part of this package. The 17-tool profile comes from
+platform #2211 (merge commit `1d8295b9`), deployed to production on
+2026-12-08, which removes the three control-agent conversation tools from the
+server's ChatGPT profile. On Dec 8 the server refused
+`fabric_control_agent_list_events` on the ChatGPT-profile path, and after the
+app's "Refresh tools", ChatGPT web listed exactly the 17 tools (16 read, 1
+write). Codex's connector catalog may still show a cached list of 65 names
+until it is rescanned; the server refuses the tools outside the profile there.
+The submission itself is still the owner's action.
 
 ## Plugin package (ZIP for the OpenAI plugin portal)
 
