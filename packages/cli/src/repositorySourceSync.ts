@@ -152,6 +152,18 @@ export async function seedRepositorySourceWatcher(input: BoundRepositorySource &
   input.watcher.seed(manifest.sourceFingerprint);
 }
 
+// HQ names a package whose every published generation was rolled back. The
+// relay never re-initializes it on its own (an explicit, reviewed restore with
+// the relay stopped does), so it reports that state and backs off instead of
+// counting a generic source failure.
+export function repositorySourceScanFailure(error: unknown): {
+  state: 'blocked' | 'reinitialization_required'; retryMs: number;
+} {
+  const code = error && typeof error === 'object' ? (error as { serverCode?: unknown }).serverCode : undefined;
+  return code === 'repository_package_reinitialization_required'
+    ? { state: 'reinitialization_required', retryMs: 600_000 } : { state: 'blocked', retryMs: 60_000 };
+}
+
 export class BlockedRepositorySourceRetry {
   #attempted = new Set<string>();
   consider(candidateId: string, knowledge: { authority: 'locally_initialized_unsigned' }
