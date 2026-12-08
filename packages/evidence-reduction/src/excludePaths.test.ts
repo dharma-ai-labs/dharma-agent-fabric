@@ -46,7 +46,8 @@ test('exclude patterns keep the policy glob meaning on fixed and generated paths
 
 test('the exclude check on a long slash-separated line or quoted block takes linear time', () => {
   const longToken = `${'workspace-part/'.repeat(2_700)}notes.txt`;
-  const quotedBlock = `"${Array.from({ length: 700 }, (_, line) => `see src/module-${line}/part/file-${line}.ts and docs/x/y`).join('\n')}"`;
+  // Long lines: the old expression's cost on a quoted block grew with slashes times line length.
+  const quotedBlock = `"${Array.from({ length: 4 }, (_, line) => `see ${'src/module/'.repeat(1_000)}file-${line}.ts and docs/x/y`).join('\n')}"`;
   for (const [name, text, expected] of [
     ['slash-separated token', longToken, false],
     ['quoted multi-line block', quotedBlock, false],
