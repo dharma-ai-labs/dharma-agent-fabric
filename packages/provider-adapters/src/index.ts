@@ -924,6 +924,21 @@ export interface SessionTurn {
   startOffset: number;
   endOffset: number;
   atEndOfFile: boolean;
+  /**
+   * Where this part of the turn began, which bounds its size. It is before
+   * `startOffset` only for the first part of a read resumed inside a part.
+   */
+  partStartOffset: number;
+  /** The turn goes on in the next part: this part ended at the turn byte limit. */
+  continues: boolean;
+  /** The Codex turn id in effect at the end of this part, if any. */
+  turnId: string | null;
+}
+
+/** Where a read resumed inside a turn picks up: the start of its part and its turn id. */
+export interface SessionTurnResume {
+  partStartOffset: number;
+  turnId: string | null;
 }
 
 // A typed Claude prompt opens a turn; tool results, meta caveats and subagent
@@ -940,22 +955,35 @@ function claudeTurnStart(native: Record<string, unknown>): boolean {
  * newline is still being written and is left for the next read. A turn whose
  * byte range would pass the turn limit is yielded in consecutive parts, so one
  * turn (or a file without turn boundaries) is never held in memory whole.
+ *
+ * Part boundaries are counted from the start of each part. A read that starts
+ * inside a turn passes `resume` with the start of the part it starts in, so
+ * it yields the same parts, and ends the turn at the same next turn start, as
+ * a read from the beginning of the file.
  */
 export async function* readSessionTurns(input: {
   provider: 'claude' | 'codex'; path: string; workspace: string; startOffset?: number; maximumRecordBytes?: number;
-  maximumTurnBytes?: number;
+  maximumTurnBytes?: number; resume?: SessionTurnResume;
 }): AsyncGenerator<SessionTurn> {
   const maximumRecordBytes = Math.min(Math.max(input.maximumRecordBytes ?? 16 * 1_048_576, 4_096), 64 * 1_048_576);
   const maximumTurnBytes = Math.min(Math.max(input.maximumTurnBytes ?? 32 * 1_048_576, maximumRecordBytes), 128 * 1_048_576);
   const startOffset = input.startOffset ?? 0;
   if (!Number.isSafeInteger(startOffset) || startOffset < 0) throw new Error('provider_session_offset_invalid');
+  const resume = input.resume;
+  if (resume && (!Number.isSafeInteger(resume.partStartOffset) || resume.partStartOffset < 0
+    || resume.partStartOffset > startOffset || (resume.turnId !== null && typeof resume.turnId !== 'string'))) {
+    throw new Error('provider_session_offset_invalid');
+  }
   const handle = await open(input.path, 'r');
   let turn: SessionTurn | null = null;
-  let codexTurnId: string | null = null;
+  // A read resumed inside a part continues it: the part already holds records.
+  let resumedPart = Boolean(resume && resume.partStartOffset < startOffset);
+  let codexTurnId: string | null = resume?.turnId ?? null;
   // Codex records the working directory on the turn context, not on each item:
   // the last one seen governs the items after it.
   let codexContextOutside = false;
-  let opened = false;
+  // Inside a turn, the next turn start ends it, as in a read from the start of the file.
+  let opened = Boolean(resume);
   let position = startOffset;
   const pending: Buffer[] = [];
   let pendingBytes = 0;
@@ -982,12 +1010,19 @@ export async function* readSessionTurns(input: {
     // Records before the first turn start (a summary, a session header, or the
     // rest of a turn a resumed read starts inside) belong to that first turn.
     let completed: SessionTurn | null = null;
-    const full = turn !== null && turn.records.length > 0 && lineEnd - turn.startOffset > maximumTurnBytes;
-    if (!turn || (starts && opened && turn.records.length > 0) || full) {
+    const hasRecords = turn !== null && (turn.records.length > 0 || resumedPart);
+    const full = hasRecords && lineEnd - turn!.partStartOffset > maximumTurnBytes;
+    if (!turn || (starts && opened && hasRecords) || full) {
+      if (turn) turn.continues = full && !(starts && opened);
       completed = turn;
-      turn = { records: [], coverage: 'observed', startOffset: lineStart, endOffset: lineStart, atEndOfFile: false };
+      if (turn) resumedPart = false;
+      turn = {
+        records: [], coverage: 'observed', startOffset: lineStart, endOffset: lineStart, atEndOfFile: false,
+        partStartOffset: !completed && resume ? resume.partStartOffset : lineStart, continues: false, turnId: codexTurnId,
+      };
     }
     if (starts) opened = true;
+    turn.turnId = codexTurnId;
     turn.endOffset = lineEnd;
     if (!oversizedLine && !text.trim()) return completed;
     if (!native) {

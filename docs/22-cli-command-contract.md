@@ -224,8 +224,21 @@ default 15), `--capture-lookback-hours` (1 to 720, default 24),
 `--capture-session-ids-file` (a JSON array of session ids from
 `dharma evidence preview`, read again on every tick); without it the tick
 captures nothing and logs `session_capture_requires_session_allowlist`. One tick
-holds the task lock for about 30 seconds at most, and continues after the next
-task poll. A segment HQ refuses with `secret_disclosure_forbidden` is retired
+runs for about 30 seconds: once it has written a segment or finished a
+session, it stops at the first session, segment, turn or tool exchange after its
+deadline, even inside one very long turn, and the next loop pass continues from
+the segment ledger. One turn or segment is sized from at most about 4 MiB of
+session source (a single larger record is sized alone), because records larger
+than half a capsule become small hash stubs and the capsule size alone would
+not bound the work. A run resumed inside a turn reads on from the part of the
+turn the ledger names, so a turn longer than one 32 MiB read part becomes the
+same segments however the runs are cut. Capture takes the relay's task
+lock only for each vault and HQ store operation, so every workspace keeps
+polling for tasks while it runs. A tick that ends more than 5 seconds after its
+deadline, not counting time spent waiting for that lock, logs
+`relay_session_capture_overrun` with `budgetMs`, `elapsedMs`, `lockWaitMs`,
+`captureMs` (elapsed minus lock wait), `cpuMs` (process CPU time during the
+tick) and `overrunMs`, and the relay counts it in `sessionCaptureOverruns`. A segment HQ refuses with `secret_disclosure_forbidden` is retired
 from the upload queue (its raw evidence stays in the local vault) and reported
 with outcome `retired`; capture goes on with the next segment and the later
 sessions in the same tick. When HQ answered a failed request, the log line

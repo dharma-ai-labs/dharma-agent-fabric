@@ -249,17 +249,111 @@ function globPattern(pattern: string): RegExp {
   return new RegExp(`(?:^|/)${escaped}$`, 'i');
 }
 
+// `globPattern` gives the meaning of an exclude pattern; the matcher below gives
+// the same answers in time linear in the candidate. As a regular expression, a
+// `**/` pattern retries `(?:.*/)?` at every slash of a long candidate, so one
+// long tool payload cost seconds to minutes. Here a candidate is split into
+// segments once and every pattern steps through them.
+type CandidateSegment = { folded: string; dotLine: boolean };
+type CompiledExclude = (segments: CandidateSegment[], candidate: string) => boolean;
+
+// The `i` flag compares the upper-case form of each character. Upper-casing both
+// sides matches at least as much: it has no context rules, unlike lower-casing,
+// which turns a sigma into a final sigma depending on the letters after it.
+const foldCase = (value: string) => value.toUpperCase();
+// `**` becomes `.*`, which crosses only text without a line terminator.
+const DOT_LINE = /^.*$/;
+
+// A segment glob has only `*`, which never crosses a slash. Pieces between the
+// stars are found leftmost and in order, which is exact for such globs.
+function segmentGlobMatches(pieces: string[], text: string): boolean {
+  const first = pieces[0]!;
+  if (pieces.length === 1) return text === first;
+  const last = pieces.at(-1)!;
+  if (text.length < first.length + last.length || !text.startsWith(first) || !text.endsWith(last)) return false;
+  let position = first.length;
+  const end = text.length - last.length;
+  for (const piece of pieces.slice(1, -1)) {
+    if (!piece) continue;
+    const found = text.indexOf(piece, position);
+    if (found < 0 || found + piece.length > end) return false;
+    position = found + piece.length;
+  }
+  return true;
+}
+
+function compileExcludePattern(pattern: string): CompiledExclude {
+  const normalized = pattern.replaceAll('\\', '/').replace(/^\.\//, '');
+  const parts = normalized.split('/');
+  // `?` stays a regular-expression quantifier, and `**` inside a segment crosses
+  // slashes: both keep the expression. No configured pattern has either.
+  if (normalized.includes('?') || parts.some((part) => part !== '**' && part.includes('**'))) {
+    const expression = globPattern(pattern);
+    return (_segments, candidate) => expression.test(candidate);
+  }
+  const compiled = parts.map((part) => (part === '**' ? null : foldCase(part).split('*')));
+  const last = compiled.length - 1;
+  // States are pattern positions. The match may start at any segment (`(?:^|/)`)
+  // and must end at the last one (`$`). A `**` followed by more pattern skips
+  // zero or more segments; a final `**` takes one or more.
+  const close = (states: Uint8Array) => {
+    for (let index = 0; index < last; index += 1) if (states[index] && compiled[index] === null) states[index + 1] = 1;
+  };
+  return (segments) => {
+    let states = new Uint8Array(compiled.length + 1);
+    for (const segment of segments) {
+      states[0] = 1;
+      close(states);
+      const next = new Uint8Array(compiled.length + 1);
+      for (let index = 0; index <= last; index += 1) {
+        if (!states[index]) continue;
+        const part = compiled[index]!;
+        if (part === null) {
+          if (!segment.dotLine) continue;
+          next[index] = 1;
+          if (index === last) next[index + 1] = 1;
+        } else if (segmentGlobMatches(part, segment.folded)) next[index + 1] = 1;
+      }
+      states = next;
+    }
+    close(states);
+    return states[compiled.length] === 1;
+  };
+}
+
+const excludeMatchers = new Map<string, (candidate: string) => boolean>();
+
+/** Whether one path candidate matches any exclude pattern, as the policy glob defines it. */
+export function excludePathMatcher(excludePaths: readonly string[]): (candidate: string) => boolean {
+  const key = JSON.stringify(excludePaths);
+  const cached = excludeMatchers.get(key);
+  if (cached) return cached;
+  const compiled = excludePaths.map(compileExcludePattern);
+  const matcher = (candidate: string) => {
+    if (!compiled.length) return false;
+    const segments = candidate.split('/').map((raw) => ({ folded: foldCase(raw), dotLine: DOT_LINE.test(raw) }));
+    return compiled.some((matches) => matches(segments, candidate));
+  };
+  if (excludeMatchers.size >= 64) excludeMatchers.clear();
+  excludeMatchers.set(key, matcher);
+  return matcher;
+}
+
 function normalizedFieldName(key: string) {
   return key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[-\s]+/g, '_').toLowerCase();
 }
 
 export function referencesExcludedPath(value: unknown, excludePaths: string[], key = '', depth = 0): boolean {
+  return referencesExcludedCandidate(value, excludePathMatcher(excludePaths), key, depth);
+}
+
+function referencesExcludedCandidate(value: unknown, excluded: (candidate: string) => boolean, key: string, depth: number): boolean {
   if (depth > 64) return true;
   if (typeof value === 'string') {
     if (/^[\[{]/.test(value.trim())) {
       let parsed: unknown;
       try { parsed = JSON.parse(value); } catch {}
-      if (parsed !== undefined && referencesExcludedPath(parsed, excludePaths, 'arguments', depth + 1)) return true;
+      if (parsed !== undefined && referencesExcludedCandidate(parsed, excluded, 'arguments', depth + 1)) return true;
     }
     const normalizedKey = normalizedFieldName(key);
     const pathBearingKey = /(?:^|_)(?:path|file|filename|source|cwd)(?:$|_)/i.test(normalizedKey);
@@ -272,18 +366,17 @@ export function referencesExcludedPath(value: unknown, excludePaths: string[], k
           .map((match) => match[1] || match[2] || match[3] || match[4])
           .filter((candidate): candidate is string => Boolean(candidate)),
       ];
-      if (candidates.some((candidate) => excludePaths.some((pattern) => globPattern(pattern).test(candidate.replace(/^\.\//, ''))))) {
+      if (candidates.some((candidate) => excluded(candidate.replace(/^\.\//, '')))) {
         return true;
       }
     }
   }
-  if (Array.isArray(value)) return value.some((item) => referencesExcludedPath(item, excludePaths, key, depth + 1));
+  if (Array.isArray(value)) return value.some((item) => referencesExcludedCandidate(item, excluded, key, depth + 1));
   if (value && typeof value === 'object') {
     return Object.entries(value as Record<string, unknown>)
       .some(([childKey, child]) => {
         const normalizedChildKey = childKey.replaceAll('\\', '/').replace(/^\.?\/+/, '');
-        return excludePaths.some((pattern) => globPattern(pattern).test(normalizedChildKey))
-          || referencesExcludedPath(child, excludePaths, childKey, depth + 1);
+        return excluded(normalizedChildKey) || referencesExcludedCandidate(child, excluded, childKey, depth + 1);
       });
   }
   return false;
@@ -828,6 +921,7 @@ export function buildTrajectoryCapsule(input: {
   if (captureContent === 'prompts_and_responses') stats.classes.add('automatic_content_omission');
   let automaticInputBytes = 0;
   let automaticOutputBytes = 0;
+  let eventPayloadBytes = 0;
   for (const [index, record] of input.session.records.entries()) {
     const recordKind = normalizedReducedEventKind(record.kind);
     const excludedPath = referencesExcludedPath(record.native, input.policy.evidence.excludePaths);
@@ -858,11 +952,16 @@ export function buildTrajectoryCapsule(input: {
         : redactedNative;
     }
     automaticInputBytes += payload.recordBytes;
-    automaticOutputBytes += Buffer.byteLength(canonicalize(payload));
+    const payloadBytes = Buffer.byteLength(canonicalize(payload));
+    automaticOutputBytes += payloadBytes;
     excludedContentClasses(record).forEach((value) => excludedClasses.add(value));
     const fingerprint = sha256(canonicalize({ kind: record.kind, payload }));
     if (seen.has(fingerprint)) continue;
     seen.add(fingerprint);
+    // A segment's capsule holds every event payload, so once the payloads alone pass
+    // the limit the caller needs a smaller range: stop before reducing the rest.
+    eventPayloadBytes += payloadBytes;
+    if (segment && eventPayloadBytes > input.policy.evidence.maximumCapsuleBytes) throw new Error(TRAJECTORY_SEGMENT_TOO_LARGE);
     const occurredAt = record.timestamp ? new Date(record.timestamp).toISOString() : input.session.startedAt;
     const bundleWasActive = signedTaskCapture
       && input.activeSkillBundleId != null
