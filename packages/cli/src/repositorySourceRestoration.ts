@@ -109,17 +109,27 @@ export async function collectRepositorySourceRestoration(input: BoundRepositoryS
   if (reinitialize && local.manifest.knowledge?.authority !== 'locally_initialized_unsigned') {
     throw new Error('repository_source_reinitialization_local_catalog_required');
   }
-  const published = await fetchPublishedRepositorySource({ ...input, scope: input, authorization, local, restoration: true });
-  if (!published || published.sourceFingerprint !== retained.sourceFingerprint) throw new Error('repository_source_restoration_head_changed');
-  const previousLocal = await input.loadPublishedLocalBaseline();
   let resolution: RepositorySourceResolution | null = null;
   let snapshot: RepositoryPackageSnapshot;
-  try { snapshot = reconcileRepositorySourceSnapshot({ local, previousLocal, published }); }
-  catch (error) {
-    if (!(error instanceof RepositorySourceConflictError)) throw error;
-    resolution = await input.loadResolution();
-    if (!resolution) throw error;
-    snapshot = reconcileRepositorySourceSnapshot({ local, previousLocal, published, resolution });
+  let previousLocal: RepositoryPackageSnapshot | null = null;
+  let published: Awaited<ReturnType<typeof fetchPublishedRepositorySource>> = null;
+  if (reinitialize) {
+    // The rolled-back generation is not a merge parent. Its source is replaced by
+    // this workspace's current approved (policy-filtered) source; the server
+    // deletes every rolled-back path the new generation no longer has. No
+    // rolled-back bytes are downloaded and no local baseline is consulted.
+    snapshot = local;
+  } else {
+    published = await fetchPublishedRepositorySource({ ...input, scope: input, authorization, local, restoration: true });
+    if (!published || published.sourceFingerprint !== retained.sourceFingerprint) throw new Error('repository_source_restoration_head_changed');
+    previousLocal = await input.loadPublishedLocalBaseline();
+    try { snapshot = reconcileRepositorySourceSnapshot({ local, previousLocal, published }); }
+    catch (error) {
+      if (!(error instanceof RepositorySourceConflictError)) throw error;
+      resolution = await input.loadResolution();
+      if (!resolution) throw error;
+      snapshot = reconcileRepositorySourceSnapshot({ local, previousLocal, published, resolution });
+    }
   }
   const operationId = repositoryCandidateOperationId({ scope: input, snapshotHash: snapshot.manifest.snapshotHash,
     sourceManifestHash: digest(canonicalize(snapshot.manifest)), consolidation: { mode: 'repository_update',
