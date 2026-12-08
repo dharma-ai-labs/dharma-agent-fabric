@@ -664,3 +664,19 @@ test('changed plan, revoked authorization, pending source and live/unknown relay
     assert.ok(!f.calls.some(call => /write|submit/.test(call)));
   }
 });
+
+test('a re-initialization plan names itself in the reviewed plan hash and output; restoration plans do not', async () => {
+  for (const reinitialize of [true, false]) {
+    const f = fixture(), hashed: string[] = [];
+    const collect = f.overrides.collectRepositorySourceRestoration as (() => Promise<Record<string, unknown>>) | undefined;
+    f.overrides.sha256 = (value: string) => { hashed.push(value);return 'reviewed-plan'; };
+    f.overrides.collectRepositorySourceRestoration = async () => ({ ...(collect ? await collect() : {}),
+      local: { manifest: { snapshotHash: 'local' } }, snapshot: { manifest: { snapshotHash: 'snapshot' } },
+      expectedLatestSourceFingerprint: 'head', headCandidateId: 'rolled-back-head', headSnapshotHash: 'head-snapshot',
+      operationId: 'operation', priorReleaseId: 'rolled-back', priorGeneration: 1, reinitialize });
+    const result = await f.run(f.flags(['dry-run', true]));
+    assert.equal(result.reinitialize, reinitialize);
+    assert.equal(JSON.parse(hashed.at(-1)!).reinitialize, reinitialize ? true : undefined);
+    assert.ok(!f.calls.some(call => /write|submit/.test(call)));
+  }
+});

@@ -6931,8 +6931,11 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
     priorReleaseId: collected.priorReleaseId, priorGeneration: collected.priorGeneration,
     headCandidateId: collected.headCandidateId, headSnapshotHash: collected.headSnapshotHash, operationId: collected.operationId,
     expectedLatestSourceFingerprint: collected.expectedLatestSourceFingerprint,
-    localSnapshotHash: collected.local.manifest.snapshotHash, snapshotHash: collected.snapshot.manifest.snapshotHash }));
+    localSnapshotHash: collected.local.manifest.snapshotHash, snapshotHash: collected.snapshot.manifest.snapshotHash,
+    // Only the re-initialization path names itself, so existing restoration plan hashes are unchanged.
+    ...(collected.reinitialize ? { reinitialize: true } : {}) }));
   if (!apply) return { ok: true, stage: 'repository_restoration_planned', dryRun: true, planHash,
+    reinitialize: collected.reinitialize,
     priorReleaseId: collected.priorReleaseId, priorGeneration: collected.priorGeneration,
     headCandidateId: collected.headCandidateId, operationId: collected.operationId,
     expectedLatestSourceFingerprint: collected.expectedLatestSourceFingerprint,
@@ -7012,6 +7015,7 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
     outboxRoot: resolve(dharmaHome(), 'relay', 'repository-candidates') }) });
   if (!candidate) throw new Error('repository_source_restoration_admission_unavailable');
   return { ok: candidate.state !== 'blocked', stage: 'repository_restoration_candidate_submitted', planHash, candidate,
+    reinitialize: collected.reinitialize,
     priorReleaseId: collected.priorReleaseId, localMutation: true, serverSourceMutation: true, activated: false,
     nextAction: 'Resume the owned relay; evaluation, signing, delivery and activation must pass independently.' };
 }

@@ -16,6 +16,8 @@ const digest = (value: string | Buffer) => `sha256:${createHash('sha256').update
 const fail = (): never => { throw new Error('repository_source_restoration_reference_invalid'); };
 const row = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value)
   ? value as Record<string, unknown> : fail();
+const REINITIALIZATION = 'dharma.repository-knowledge-reinitialization/v1';
+const sameBytes = (left: Buffer | null, right: Buffer | null) => left === null ? right === null : right !== null && left.equals(right);
 
 // A prior signed catalog is only a candidate input, never current activation.
 export async function fetchRepositorySourceRestoration(input: {
@@ -34,6 +36,22 @@ export async function fetchRepositorySourceRestoration(input: {
     || response.policyGenerationId !== authorization.generationId) fail();
   if (response.restoration === null) throw new Error('repository_source_restoration_not_required');
   const reference = row(response.restoration), source = row(response.source);
+  if (reference.schema === REINITIALIZATION) {
+    // Every published generation was rolled back: no signed knowledge exists to
+    // restore. The outcome carries no bytes and cannot install or activate.
+    if (Object.keys(reference).sort().join(',') !== 'authority,nextGeneration,outcome,rolledBackGeneration,rolledBackReleaseId,schema'
+      || reference.outcome !== 'reinitialize' || reference.authority !== 'local_initialization_only'
+      || !UUID.test(String(reference.rolledBackReleaseId))
+      || !Number.isSafeInteger(reference.rolledBackGeneration) || Number(reference.rolledBackGeneration) < 1
+      || reference.nextGeneration !== Number(reference.rolledBackGeneration) + 1
+      || !HASH.test(String(source.sourceFingerprint)) || !HASH.test(String(source.sourceSnapshotHash))
+      || !UUID.test(String(source.candidateId))) fail();
+    if (input.operationId && response.restorationOperationId !== input.operationId) fail();
+    return { kind: 'reinitialize' as const, catalogBytes: null, manifestBytes: null,
+      sourceFingerprint: String(source.sourceFingerprint), headCandidateId: String(source.candidateId),
+      headSnapshotHash: String(source.sourceSnapshotHash), releaseId: String(reference.rolledBackReleaseId),
+      generation: Number(reference.rolledBackGeneration), assertCurrent: () => {} };
+  }
   if (!(await validateContract(fileURLToPath(new URL('./schemas/', import.meta.url)),
     'https://schemas.dharma-ai.io/repository-knowledge-restoration/v1', reference)).ok
     || !HASH.test(String(source.sourceFingerprint)) || !HASH.test(String(source.sourceSnapshotHash))
@@ -68,7 +86,7 @@ export async function fetchRepositorySourceRestoration(input: {
     || retained.catalog.sourceLocalCatalogHash !== descriptor.sourceLocalCatalogHash
     || manifest.sourceManifestHash !== descriptor.sourceManifestHash) fail();
   assertCurrent();
-  return { catalogBytes, manifestBytes, sourceFingerprint: String(source.sourceFingerprint),
+  return { kind: 'restore' as const, catalogBytes, manifestBytes, sourceFingerprint: String(source.sourceFingerprint),
     headCandidateId: String(source.candidateId), headSnapshotHash: String(source.sourceSnapshotHash),
     releaseId: String(descriptor.releaseId), generation: retained.reference.generation, assertCurrent };
 }
@@ -82,7 +100,15 @@ export async function collectRepositorySourceRestoration(input: BoundRepositoryS
   const authorization = await fetchRepositorySourceAuthorization(input.transport, input);
   if (!authorization.policy.automaticValidatedPublication) throw new Error('repository_source_restoration_publication_denied');
   const retained = await fetchRepositorySourceRestoration({ ...input, scope: input, authorization });
-  const local = await inventoryRepositoryPackage({ ...input, retainedKnowledge: retained, sourceAuthorization: authorization });
+  const reinitialize = retained.kind === 'reinitialize';
+  const retainedKnowledge = retained.kind === 'restore'
+    ? { catalogBytes: retained.catalogBytes, manifestBytes: retained.manifestBytes } : null;
+  const local = await inventoryRepositoryPackage({ ...input, retainedKnowledge, sourceAuthorization: authorization });
+  // Re-initialization publishes only the locally initialized catalog; a
+  // delivered catalog of the rolled-back release is never relabelled as one.
+  if (reinitialize && local.manifest.knowledge?.authority !== 'locally_initialized_unsigned') {
+    throw new Error('repository_source_reinitialization_local_catalog_required');
+  }
   const published = await fetchPublishedRepositorySource({ ...input, scope: input, authorization, local, restoration: true });
   if (!published || published.sourceFingerprint !== retained.sourceFingerprint) throw new Error('repository_source_restoration_head_changed');
   const previousLocal = await input.loadPublishedLocalBaseline();
@@ -102,7 +128,7 @@ export async function collectRepositorySourceRestoration(input: BoundRepositoryS
     restorationContext: { headCandidateId: retained.headCandidateId, priorReleaseId: retained.releaseId } });
   const assertLocalCurrent = async () => {
     retained.assertCurrent();
-    const currentLocal = await inventoryRepositoryPackage({ ...input, retainedKnowledge: retained, sourceAuthorization: authorization });
+    const currentLocal = await inventoryRepositoryPackage({ ...input, retainedKnowledge, sourceAuthorization: authorization });
     if (currentLocal.manifest.sourceFingerprint !== local.manifest.sourceFingerprint) throw new Error('repository_source_restoration_workspace_changed');
     if (resolution) {
       const active = await input.loadResolution();
@@ -116,9 +142,9 @@ export async function collectRepositorySourceRestoration(input: BoundRepositoryS
     const current = await fetchRepositorySourceAuthorization(input.transport, input);
     if (canonicalize(current) !== canonicalize(authorization)) throw new Error('repository_source_restoration_policy_changed');
     const next = await fetchRepositorySourceRestoration({ ...input, scope: input, authorization: current, operationId });
-    if (next.sourceFingerprint !== retained.sourceFingerprint || next.releaseId !== retained.releaseId
+    if (next.kind !== retained.kind || next.sourceFingerprint !== retained.sourceFingerprint || next.releaseId !== retained.releaseId
       || next.headCandidateId !== retained.headCandidateId || next.headSnapshotHash !== retained.headSnapshotHash
-      || !next.catalogBytes.equals(retained.catalogBytes) || !next.manifestBytes.equals(retained.manifestBytes)) {
+      || !sameBytes(next.catalogBytes, retained.catalogBytes) || !sameBytes(next.manifestBytes, retained.manifestBytes)) {
       throw new Error('repository_source_restoration_head_changed');
     }
   };
@@ -129,5 +155,6 @@ export async function collectRepositorySourceRestoration(input: BoundRepositoryS
   await assertCurrent();
   return { local, snapshot, expectedLatestSourceFingerprint: retained.sourceFingerprint,
     headCandidateId: retained.headCandidateId, headSnapshotHash: retained.headSnapshotHash, operationId,
-    priorReleaseId: retained.releaseId, priorGeneration: retained.generation, assertCurrent, assertLocalCurrent, assertHeadCurrent };
+    priorReleaseId: retained.releaseId, priorGeneration: retained.generation, reinitialize,
+    assertCurrent, assertLocalCurrent, assertHeadCurrent };
 }
