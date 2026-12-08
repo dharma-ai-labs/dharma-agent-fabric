@@ -747,3 +747,21 @@ test('re-initialization refuses to relabel a delivered rolled-back catalog as a 
   await f.put(CATALOG, f.catalogBytes); await f.put(MANIFEST, f.manifestBytes);
   await assert.rejects(collectRepositorySourceRestoration(f.input), /repository_source_reinitialization_local_catalog_required/);
 });
+
+// Production state from a newly joined device: another member's workspace published the only
+// generation, which was rolled back for every device; this workspace never published, so it has
+// no published local baseline. It re-initializes from its own local catalog against that head.
+test('a joined workspace that never published re-initializes against another member head without a local baseline', async t => {
+  const f = await reinitializationFixture(t);
+  f.body.source.workspaceId = 'a9b5a90c-3b7a-4a81-9503-c9f49be790c3';
+  const input = { ...f.input, loadPublishedLocalBaseline: async () => null };
+  const result = await collectRepositorySourceRestoration(input);
+  assert.equal(result.reinitialize, true);
+  assert.equal(result.snapshot.manifest.knowledge?.authority, 'locally_initialized_unsigned');
+  assert.equal(result.priorReleaseId, ROLLED_BACK_RELEASE);
+  assert.equal(result.expectedLatestSourceFingerprint, f.baseline.manifest.sourceFingerprint);
+  assert.deepEqual(await readFile(resolve(f.workspace, CATALOG)), f.initialCatalogBytes);
+  // The same joined workspace holding the delivered rolled-back catalog is still refused.
+  await f.put(CATALOG, f.catalogBytes); await f.put(MANIFEST, f.manifestBytes);
+  await assert.rejects(collectRepositorySourceRestoration(input), /repository_source_reinitialization_local_catalog_required/);
+});

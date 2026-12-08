@@ -680,3 +680,93 @@ test('a re-initialization plan names itself in the reviewed plan hash and output
     assert.ok(!f.calls.some(call => /write|submit/.test(call)));
   }
 });
+
+// Production state from a newly joined device: its bound workspace never published, so its
+// registry record has no package receipt (absent, generation 0) or none at all, while every
+// published generation of the agent was rolled back. It may only re-initialize, and only when
+// the server says so; it can never restore signed knowledge.
+const neverPublished = () => ({ state: 'absent', candidateId: null, operationId: null, snapshotHash: null,
+  sourceManifestHash: null, releaseId: null, generation: 0, consolidationMode: null, pendingLocalOperationId: null as string | null });
+function reinitializing(f: ReturnType<typeof fixture>, reinitialize: boolean) {
+  f.overrides.collectRepositorySourceRestoration = async () => {
+    f.calls.push('collect');
+    return { local: { manifest: { snapshotHash: 'local' } }, snapshot: { manifest: { snapshotHash: 'snapshot', sourceAuthorization: {
+        generationId: 'current-generation', policy: { automaticValidatedPublication: true } } } },
+      expectedLatestSourceFingerprint: 'head', headCandidateId: 'rolled-back-head', headSnapshotHash: 'head-snapshot',
+      operationId: 'operation', priorReleaseId: 'rolled-back', priorGeneration: 1, reinitialize,
+      assertCurrent: async () => { f.calls.push('recheck'); }, assertHeadCurrent: async () => { f.calls.push('head-recheck'); },
+      assertLocalCurrent: async () => { f.calls.push('local-recheck'); } };
+  };
+}
+
+test('a joined workspace that never published plans and submits a re-initialization from its bound record', async () => {
+  for (const record of ['absent', 'missing'] as const) {
+    const planned = fixture();
+    (planned.workspace as Record<string, unknown>).repositoryPackage = record === 'absent' ? neverPublished() : undefined;
+    reinitializing(planned, true);
+    const plan = await planned.run(planned.flags(['dry-run', true]));
+    assert.equal(plan.stage, 'repository_restoration_planned');assert.equal(plan.reinitialize, true);
+    assert.ok(!planned.calls.some(call => /write|submit/.test(call)));
+
+    const applied = fixture();
+    (applied.workspace as Record<string, unknown>).repositoryPackage = record === 'absent' ? neverPublished() : undefined;
+    reinitializing(applied, true);
+    const result = await applied.run(applied.flags(['apply', true], ['plan-hash', 'reviewed-plan']));
+    assert.equal(result.stage, 'repository_restoration_candidate_submitted');assert.equal(result.reinitialize, true);
+    assert.equal(result.activated, false);
+    assert.ok(applied.calls.indexOf('submit') > applied.calls.indexOf('collect'));
+    const saved = applied.saved()!.repositoryPackage;
+    assert.equal(saved.state, 'accepted');assert.equal(saved.generation, 0);
+    assert.equal(saved.pendingLocalOperationId, 'operation');assert.equal(saved.consolidationMode, 'repository_update');
+  }
+});
+
+test('a joined workspace that never published cannot restore signed knowledge or bypass a pending candidate', async () => {
+  for (const mode of ['dry-run', 'apply'] as const) {
+    const f = fixture();
+    (f.workspace as Record<string, unknown>).repositoryPackage = neverPublished();
+    reinitializing(f, false);
+    await assert.rejects(f.run(mode === 'apply' ? f.flags(['apply', true], ['plan-hash', 'reviewed-plan'])
+      : f.flags(['dry-run', true])), /workspace_not_authorized/);
+    assert.ok(f.calls.includes('collect'));
+    assert.ok(!f.calls.some(call => /write|submit/.test(call)));
+  }
+  for (const state of ['accepted', 'processing']) {
+    const f = fixture();
+    (f.workspace as Record<string, unknown>).repositoryPackage = { ...neverPublished(), state, candidateId: 'candidate',
+      operationId: 'operation', snapshotHash: 'snapshot', sourceManifestHash: 'manifest', consolidationMode: 'repository_update' };
+    reinitializing(f, true);
+    await assert.rejects(f.run(f.flags(['dry-run', true])), /publication_pending/);
+    assert.ok(!f.calls.some(call => /collect|write|submit/.test(call)));
+  }
+});
+
+test('relay reports a re-initialization required scan once, backs off, and never counts it as a source failure', async () => {
+  let branch: ts.IfStatement | undefined;
+  const visit = (node: ts.Node) => {
+    if (ts.isIfStatement(node) && node.expression.getText(source) === "'error' in ready") branch = node;
+    ts.forEachChild(node, visit);
+  };
+  visit(source);assert.ok(branch);
+  const branchCode = ts.transpileModule(`function consume(ready: any) { ${branch.getText(source)} }`,
+    { compilerOptions: { target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.CommonJS } }).outputText;
+  const sync = await import('./repositorySourceSync.js') as unknown as Record<string, unknown>;
+  const written: string[] = [];let invalidated = 0;
+  const context: Record<string, unknown> = { exports: {}, JSON, repositorySourceScanFailure: sync.repositorySourceScanFailure,
+    repositorySourceWatcher: { invalidate: () => { invalidated++; } }, repositorySourceFailures: 0, repositorySourceState: 'debouncing',
+    nextRepositorySourceScanAt: 0, performance: { now: () => 1000 }, canonicalWorkspace: { workspaceId: 'workspace' },
+    process: { stderr: { write: (line: string) => { written.push(line);return true; } } } };
+  const consume = runInNewContext(`${branchCode}\nconsume`, context,
+    { timeout: 1000, contextCodeGeneration: { strings: false, wasm: false } }) as (ready: unknown) => void;
+  const typed = Object.assign(new Error('typed'), { serverCode: 'repository_package_reinitialization_required' });
+  consume({ error: typed });consume({ error: typed });
+  assert.equal(context.repositorySourceState, 'reinitialization_required');
+  assert.equal(context.repositorySourceFailures, 0);assert.equal(context.nextRepositorySourceScanAt, 601_000);
+  assert.equal(invalidated, 2);assert.equal(written.length, 1);
+  const event = JSON.parse(written[0]!);
+  assert.equal(event.event, 'relay_repository_reinitialization_required');assert.equal(event.workspaceId, 'workspace');
+  assert.match(event.nextAction, /dharma repositories restore --workspace-id workspace --dry-run/);
+  consume({ error: new Error('other') });
+  assert.equal(context.repositorySourceState, 'blocked');assert.equal(context.repositorySourceFailures, 1);
+  assert.equal(context.nextRepositorySourceScanAt, 61_000);
+});
