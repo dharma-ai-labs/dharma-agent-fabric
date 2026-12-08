@@ -62,3 +62,47 @@ test('the exclude check on a long slash-separated line or quoted block takes lin
     assert.ok(elapsed < 1_000, `${name} took ${Math.round(elapsed)} ms`);
   }
 });
+
+// Characters whose case mappings differ between the `i` flag, upper case and lower case:
+// final and medial sigma, dotted and dotless i, sharp s, long s, Kelvin and Angstrom
+// signs, a title-case digraph, a ligature, and a letter that only maps to upper case.
+const CASE_PIECES = [
+  'σ', 'ς', 'Σ', 'Κωδικός', 'ΚΩΔΙΚΟΣ', 'λόγος', 'ı', 'İ', 'i', 'I', 'ß', 'ẞ', 'SS', 'ss', 'ſ', 's', 'S', 'K', 'k', 'K',
+  'Å', 'å', 'Å', 'ǅ', 'ǆ', 'Ǆ', 'ﬁ', 'FI', 'µ', 'μ', 'Μ', 'ŉ', 'é', 'É', 'a', '.', '-', '_', ' ', '/',
+];
+
+test('an exclude pattern excludes every path the policy glob expression excludes, whatever the letter case', () => {
+  // Reported cases: lower-casing after upper-casing turns a sigma into a final sigma
+  // on one side only, so the folded pattern and path no longer compared equal.
+  for (const [pattern, candidate] of [
+    ['**/Κωδικός*', 'Κωδικός.txt'], ['**/Κωδικός*', 'docs/Κωδικός.txt'], ['*σ', 'aσ'], ['*σ', 'AΣ'], ['*ς', 'aσ'],
+    ['**/*λόγος*/**', 'a/λόγοσ-x/b'], ['**/ΚΩΔΙΚΟΣ.key', 'keys/κωδικοσ.key'],
+  ] as const) {
+    assert.equal(referenceGlob(pattern).test(candidate), true, `the reference excludes ${candidate}`);
+    assert.equal(keyMatches(candidate, pattern), true, `${JSON.stringify(pattern)} on ${JSON.stringify(candidate)}`);
+  }
+  let seed = 7_301;
+  const random = (limit: number) => { seed = (seed * 1_103_515_245 + 12_345) & 0x7fffffff; return seed % limit; };
+  const word = (length: number) => Array.from({ length }, () => CASE_PIECES[random(CASE_PIECES.length)]).join('');
+  const shapes = [
+    (a: string) => `**/${a}*`, (a: string) => `*${a}`, (a: string) => `**/*${a}*/**`, (a: string) => `${a}/**`,
+    (a: string, b: string) => `**/${a}*${b}`, (a: string, b: string) => `**/${a}/**/${b}`, (a: string) => `**/${a}`,
+  ];
+  let excludedByReference = 0;
+  for (let round = 0; round < 3_000; round += 1) {
+    const a = word(1 + random(3)).replaceAll('/', '');
+    const b = word(1 + random(2)).replaceAll('/', '');
+    const pattern = shapes[random(shapes.length)]!(a || 'x', b || 'y');
+    // Candidates built from the pattern's own letters in other cases, so many of them match.
+    const flip = (value: string) => [...value].map((char) => [char, char.toUpperCase(), char.toLowerCase()][random(3)]).join('');
+    const candidates = [
+      flip(`${a}.txt`), flip(`x/${a}${b}`), flip(`x/${a}/y/${b}`), flip(`${a}x/z`), flip(`q${a}`), flip(`${word(2)}${a}${word(1)}`),
+    ].map((candidate) => normalizedKey(candidate));
+    for (const candidate of candidates) {
+      if (!referenceGlob(pattern).test(candidate)) continue;
+      excludedByReference += 1;
+      assert.equal(keyMatches(candidate, pattern), true, `${JSON.stringify(pattern)} on ${JSON.stringify(candidate)}`);
+    }
+  }
+  assert.ok(excludedByReference > 1_000, `only ${excludedByReference} generated paths were excluded by the reference`);
+});
