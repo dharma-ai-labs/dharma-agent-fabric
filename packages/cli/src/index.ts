@@ -8878,12 +8878,20 @@ type AgyPluginExecutor = (
   options: { timeout: number; env: NodeJS.ProcessEnv },
 ) => Promise<unknown>;
 
+// What the mcp_config.json repair did, for the provider:agy:activation check details.
+export type AgyMcpConfigRepair = {
+  status: 'none' | 'unchanged' | 'repaired' | 'skipped' | 'failed';
+  details: string | null;
+};
+
 export async function activateAgyPlugin(input: {
   env?: NodeJS.ProcessEnv;
   home?: string;
   execute?: AgyPluginExecutor;
   rename?: (from: string, to: string) => Promise<void>;
-} = {}) {
+  sleep?: (milliseconds: number) => Promise<void>;
+  platform?: NodeJS.Platform;
+} = {}): Promise<{ mcpConfigRepair: AgyMcpConfigRepair }> {
   await ensureAgyReadOnlyAttestationPermission({ env: input.env, home: input.home });
   const root = resolve(nativeSkillDirectory('agy', input.env, input.home), '..');
   const execute = input.execute || ((executable, argv, options) => execFileAsync(executable, argv, { ...options, windowsHide: true }));
@@ -8896,6 +8904,7 @@ export async function activateAgyPlugin(input: {
   await execute('agy', ['plugin', 'validate', root], options);
   await execute('agy', ['plugin', 'install', root], options);
   await execute('agy', ['plugin', 'enable', 'dharma-agent-fabric'], options);
+  return { mcpConfigRepair: { status: 'unchanged', details: null } };
 }
 
 // Agy reads plugin MCP servers from mcp_config.json. Some Agy releases reject a server
@@ -9100,6 +9109,8 @@ export async function attestAgySkillBundleActivation(input: {
   bundle: SkillBundle;
   nativeSkillDirectory: string;
   workspace: string;
+  activate?: () => Promise<{ mcpConfigRepair: AgyMcpConfigRepair }>;
+  execute?: AgyAttestationExecutor;
 }) {
   if (input.bundle.skills.length === 0) {
     return {
@@ -9108,12 +9119,13 @@ export async function attestAgySkillBundleActivation(input: {
       details: 'The signed bundle contains no Agy skill content to attest.',
     };
   }
-  await activateAgyPlugin();
+  await (input.activate || (() => activateAgyPlugin()))();
   for (const skill of input.bundle.skills) {
     const check = await attestAgySkillActivation({
       skillId: skill.skillId,
       skillPath: resolve(input.nativeSkillDirectory, skill.skillId, 'SKILL.md'),
       workspace: input.workspace,
+      execute: input.execute,
     });
     if (check.status !== 'pass') return check;
   }
