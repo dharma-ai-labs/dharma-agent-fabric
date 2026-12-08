@@ -489,10 +489,11 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
     let current: Sized[] = [];
     let first = true;
     // Inside a turn the reader resumes the part the ledger names, so its parts
-    // and its next turn start are those of an uncut run. Ledgers written before
-    // `resume` existed resume at their offset.
-    const resume = ledger.insideTurn
-      ? { partStartOffset: ledger.resume?.partStartOffset ?? ledger.nextOffset, turnId: ledger.resume?.turnId ?? null } : undefined;
+    // and its next turn start are those of an uncut run. A ledger written before
+    // `resume` existed resumes as it did then, so a segment replayed after an
+    // upgrade is the one the earlier version wrote.
+    const resume = ledger.insideTurn && ledger.resume
+      ? { partStartOffset: ledger.resume.partStartOffset, turnId: ledger.resume.turnId } : undefined;
     try {
       for await (const turn of readSessionTurns({
         provider: input.provider, path: sourcePath, workspace: input.workspacePath,
