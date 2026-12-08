@@ -722,6 +722,21 @@ test('a reinitialize outcome with foreign or inconsistent fields is rejected', a
   }
 });
 
+test('the reinitialize outcome is a runtime contract shipped with the CLI schemas', async () => {
+  const schemas = fileURLToPath(new URL('./schemas/', import.meta.url));
+  const id = 'https://schemas.dharma-ai.io/repository-knowledge-reinitialization/v1', good = reinitializationOutcome();
+  assert.deepEqual(await validateContract(schemas, id, good), { ok: true });
+  assert.deepEqual(await validateContract(schemas, id, { ...good, rolledBackGeneration: 41, nextGeneration: 42 }), { ok: true });
+  const { nextGeneration: _missing, ...withoutNext } = good;
+  for (const outcome of [withoutNext, { ...good, catalogBase64: 'AAAA' }, { ...good, outcome: 'restore' },
+    { ...good, authority: 'candidate_reference_only' }, { ...good, schema: 'dharma.repository-knowledge-restoration/v1' },
+    { ...good, rolledBackReleaseId: 'not-a-release' }, { ...good, rolledBackReleaseId: `${ROLLED_BACK_RELEASE}\n` },
+    { ...good, rolledBackGeneration: 0 }, { ...good, rolledBackGeneration: 1.5 }, { ...good, nextGeneration: '2' },
+    { ...good, nextGeneration: 0 }]) {
+    assert.equal((await validateContract(schemas, id, outcome)).ok, false, JSON.stringify(outcome));
+  }
+});
+
 test('re-initialization collects a locally initialized update against the rolled-back source head', async t => {
   const f = await reinitializationFixture(t);
   await f.put('output/approved/reinitialization-report.md', '# Reviewed correction\n');

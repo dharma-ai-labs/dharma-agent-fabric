@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.dharma-ai.io/repository-knowledge-reinitialization/v1",
+  "title": "Repository Knowledge Reinitialization Outcome",
+  "description": "Returned instead of a restoration reference when every published generation of a repository was rolled back, so no signed knowledge exists to restore. It carries no knowledge bytes and is not installation or activation authority: it only permits a fresh locally initialized candidate, which must independently pass current-head, evaluation, signing and activation gates. nextGeneration must equal rolledBackGeneration + 1; the CLI checks that relation.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "outcome", "authority", "rolledBackReleaseId", "rolledBackGeneration", "nextGeneration"],
+  "properties": {
+    "schema": { "const": "dharma.repository-knowledge-reinitialization/v1" },
+    "outcome": { "const": "reinitialize" },
+    "authority": { "const": "local_initialization_only" },
+    "rolledBackReleaseId": { "$ref": "#/$defs/uuid" },
+    "rolledBackGeneration": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "nextGeneration": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+  },
+  "$defs": {
+    "uuid": { "type": "string", "pattern": "^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[1-8][a-fA-F0-9]{3}-[89abAB][a-fA-F0-9]{3}-[a-fA-F0-9]{12}$(?![\\s\\S])" }
+  }
+}
