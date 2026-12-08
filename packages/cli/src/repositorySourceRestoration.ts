@@ -39,10 +39,9 @@ export async function fetchRepositorySourceRestoration(input: {
   if (reference.schema === REINITIALIZATION) {
     // Every published generation was rolled back: no signed knowledge exists to
     // restore. The outcome carries no bytes and cannot install or activate.
-    if (Object.keys(reference).sort().join(',') !== 'authority,nextGeneration,outcome,rolledBackGeneration,rolledBackReleaseId,schema'
-      || reference.outcome !== 'reinitialize' || reference.authority !== 'local_initialization_only'
-      || !UUID.test(String(reference.rolledBackReleaseId))
-      || !Number.isSafeInteger(reference.rolledBackGeneration) || Number(reference.rolledBackGeneration) < 1
+    // The schema fixes the shape; the generation relation is not expressible there.
+    if (!(await validateContract(fileURLToPath(new URL('./schemas/', import.meta.url)),
+      'https://schemas.dharma-ai.io/repository-knowledge-reinitialization/v1', reference)).ok
       || reference.nextGeneration !== Number(reference.rolledBackGeneration) + 1
       || !HASH.test(String(source.sourceFingerprint)) || !HASH.test(String(source.sourceSnapshotHash))
       || !UUID.test(String(source.candidateId))) fail();
