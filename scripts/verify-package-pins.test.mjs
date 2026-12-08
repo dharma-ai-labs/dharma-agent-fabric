@@ -247,3 +247,17 @@ test('CLI pins evidence-reduction and local-vault published with outbound token 
   assert.equal(lifecycle.dependencies[evidence.name], evidence.version);
   for (const runtime of [evidence, vault]) assert.equal(cli.dependencies[runtime.name], runtime.version);
 });
+
+test('CLI pins evidence-reduction and local-vault published with colon-form and spaced credential redaction', async () => {
+  const manifest = async workspace => JSON.parse(await readFile(resolve(sourceRoot, 'packages', workspace, 'package.json'), 'utf8'));
+  const [cli, evidence, vault, lifecycle] = await Promise.all(
+    ['cli', 'evidence-reduction', 'local-vault', 'lifecycle-adapter'].map(manifest));
+  const atLeast = (version, floor) => version.localeCompare(floor, undefined, {numeric: true}) >= 0;
+  // evidence-reduction 0.2.46 is on npm without the secret_line, secret_json_field and netrc_password rules:
+  // a CLI that loads it sends 'password: value' and 'NPM_TOKEN = value' lines inside captured text.
+  // 0.2.47 adds them, so local-vault pins it and the CLI pins both.
+  assert.ok(atLeast(evidence.version, '0.2.47'), `evidence-reduction ${evidence.version} lacks colon-form credential redaction`);
+  assert.equal(vault.dependencies[evidence.name], evidence.version);
+  assert.equal(lifecycle.dependencies[evidence.name], evidence.version);
+  for (const runtime of [evidence, vault]) assert.equal(cli.dependencies[runtime.name], runtime.version);
+});
