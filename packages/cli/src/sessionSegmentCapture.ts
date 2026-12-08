@@ -45,7 +45,11 @@ export interface SessionSegmentCaptureInput {
   idleMinutes?: number;
   maximumUploadBytes?: number;
   maximumRecordBytes?: number;
-  /** Epoch ms. The run stops after the first whole segment finished at or after it; the next run continues. */
+  /**
+   * Epoch ms. Once the run has a whole segment, it stops at the first segment or
+   * sizing step at or after it, even inside one long turn; the next run continues
+   * from the ledger.
+   */
   deadline?: number;
   now?: () => Date;
   /** Absent: plan only. Nothing is written, uploaded or recorded in the ledger. */
@@ -287,11 +291,22 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
         throw error;
       }
     };
-    const sized = (unit: Unit): Sized | null => {
+    const sizedNow = (unit: Unit): Sized | null => {
       const built = build([unit], 0);
       if (!built) return null;
       const eventBytes = Buffer.byteLength(canonicalize(built.capsule.events));
       return { ...unit, overhead: built.bytes - eventBytes, eventBytes, eventCount: built.capsule.events.length };
+    };
+    // Sizing is the CPU work of a pass. Before each unit the pass yields to the
+    // event loop, and once it has a whole segment it stops at the deadline. Units
+    // sized after the last segment are sized again by the next run, from the
+    // ledger, so the segments are the same however a run is cut.
+    const sized = async (unit: Unit): Promise<Sized | null> => {
+      await new Promise<void>((resume) => setImmediate(resume));
+      if (input.deadline !== undefined && report.segments.length > 0 && now().getTime() >= input.deadline) {
+        throw new StopSession('time_budget_exhausted', true);
+      }
+      return sizedNow(unit);
     };
     // A conservative, deterministic size bound for several units in one capsule.
     const estimate = (units: Sized[]) => Math.max(...units.map((unit) => unit.overhead))
@@ -362,25 +377,26 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
     };
 
     // Splits one turn that cannot fit a capsule. Every piece is closed; the
-    // last piece of a turn still being written waits like any open tail.
+    // last piece of a turn still being written waits like any open tail. Steps
+    // are sized one at a time and a piece is emitted as soon as the next step
+    // would not fit, so a very long turn makes progress within one run.
     const emitPieces = async (turn: Unit, atEndOfFile: boolean): Promise<boolean> => {
-      const steps: Sized[] = [];
-      for (const step of toolExchangeSteps(turn)) {
-        const fitted = sized(step);
-        if (fitted) { steps.push(fitted); continue; }
-        for (const record of singleRecords(step)) {
-          const single = sized(record);
-          if (!single) throw new StopSession('record_exceeds_capsule_limit');
-          steps.push(single);
-        }
-      }
       let piece: Sized[] = [];
-      for (const step of steps) {
+      const add = async (step: Sized) => {
         if (piece.length && estimate([...piece, step]) > maximumBytes) {
           await emit(piece, true);
           piece = [];
         }
         piece.push(step);
+      };
+      for (const step of toolExchangeSteps(turn)) {
+        const fitted = await sized(step);
+        if (fitted) { await add(fitted); continue; }
+        for (const record of singleRecords(step)) {
+          const single = await sized(record);
+          if (!single) throw new StopSession('record_exceeds_capsule_limit');
+          await add(single);
+        }
       }
       if (!piece.length) return false;
       // A call still waiting for its result keeps the piece open, even in an idle file.
@@ -408,7 +424,7 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
           }
           continue;
         }
-        const unit = resumedInsideTurn ? null : sized(turn);
+        const unit = resumedInsideTurn ? null : await sized(turn);
         if (!unit) {
           if (current.length) await emit(current, false);
           current = [];
@@ -490,8 +506,10 @@ export function assertSessionSegmentUploadAvailable(available: boolean) {
   }
 }
 
-/** One relay capture tick holds the task lock for at most about this long. */
+/** One relay capture tick runs for about this long; the next loop pass continues it. */
 export const RELAY_SESSION_CAPTURE_TICK_MS = 30_000;
+/** A pass that ends later than this after its deadline is logged as an overrun. */
+export const RELAY_SESSION_CAPTURE_OVERRUN_GRACE_MS = 5_000;
 
 export interface RelaySessionCaptureTickInput {
   workspaceId: string;
@@ -512,6 +530,8 @@ export interface RelaySessionCaptureTickInput {
 export interface RelaySessionCaptureTickResult {
   segmentsSynced: number;
   failures: number;
+  /** Provider passes that ended more than the grace period after the deadline. */
+  overruns: number;
   /** The pass ran out of time; the next loop pass continues it. */
   continueNow: boolean;
 }
@@ -519,27 +539,35 @@ export interface RelaySessionCaptureTickResult {
 /** One relay capture tick for one workspace: queued segments first, then each provider. */
 export async function runRelaySessionCaptureTick(input: RelaySessionCaptureTickInput): Promise<RelaySessionCaptureTickResult> {
   const now = input.now ?? Date.now;
-  const result: RelaySessionCaptureTickResult = { segmentsSynced: 0, failures: 0, continueNow: false };
-  // Capture holds the task lock, so one tick is bounded in time. A tick that
-  // runs out continues on the next loop pass, after a task poll.
-  const deadline = now() + RELAY_SESSION_CAPTURE_TICK_MS;
-  await input.exclusive(async () => {
-    await input.syncPending();
-    for (const provider of input.providers) {
-      if (input.stopping()) return;
-      const report = await input.capture(provider, deadline, (operation) => operation());
-      result.segmentsSynced += report.segments.filter((segment) => segment.outcome === 'synced').length;
-      const failed = report.sessions.filter((session) => session.failure)
-        .map(({ sessionId, failure, httpStatus }) => ({ sessionId, failure, ...(httpStatus ? { httpStatus } : {}) }));
-      result.failures += failed.length;
-      if (failed.length || (report.stoppedReason && report.stoppedReason !== 'time_budget_exhausted')) {
-        input.log({ event: 'relay_session_capture', workspaceId: input.workspaceId,
-          provider, stoppedReason: report.stoppedReason, failed });
-      }
-      if (report.stoppedReason === 'time_budget_exhausted') result.continueNow = true;
-      if (report.stoppedReason) return;
+  const result: RelaySessionCaptureTickResult = { segmentsSynced: 0, failures: 0, overruns: 0, continueNow: false };
+  const started = now();
+  const deadline = started + RELAY_SESSION_CAPTURE_TICK_MS;
+  await input.exclusive(() => input.syncPending());
+  // Reading and sizing sessions runs outside the work lock, which is taken only
+  // for each vault and HQ store operation. Task polls of every workspace on the
+  // device go between segments. A tick that runs out continues on the next loop
+  // pass, after this workspace's own task poll.
+  for (const provider of input.providers) {
+    if (input.stopping()) break;
+    const report = await input.capture(provider, deadline, input.exclusive);
+    const ended = now();
+    if (ended - deadline > RELAY_SESSION_CAPTURE_OVERRUN_GRACE_MS) {
+      result.overruns += 1;
+      input.log({ event: 'relay_session_capture_overrun', workspaceId: input.workspaceId, provider,
+        budgetMs: RELAY_SESSION_CAPTURE_TICK_MS, elapsedMs: ended - started, overrunMs: ended - deadline,
+        segments: report.segments.length, stoppedReason: report.stoppedReason });
     }
-  });
+    result.segmentsSynced += report.segments.filter((segment) => segment.outcome === 'synced').length;
+    const failed = report.sessions.filter((session) => session.failure)
+      .map(({ sessionId, failure, httpStatus }) => ({ sessionId, failure, ...(httpStatus ? { httpStatus } : {}) }));
+    result.failures += failed.length;
+    if (failed.length || (report.stoppedReason && report.stoppedReason !== 'time_budget_exhausted')) {
+      input.log({ event: 'relay_session_capture', workspaceId: input.workspaceId,
+        provider, stoppedReason: report.stoppedReason, failed });
+    }
+    if (report.stoppedReason === 'time_budget_exhausted') result.continueNow = true;
+    if (report.stoppedReason) break;
+  }
   return result;
 }
 

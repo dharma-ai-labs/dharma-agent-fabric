@@ -9799,6 +9799,7 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
   let nextSessionCaptureAt = 0;
   let sessionSegmentsSynced = 0;
   let sessionCaptureFailures = 0;
+  let sessionCaptureOverruns = 0;
   let stopping = signal.aborted;
   let stopPreparation: (() => void) | undefined;
   const stop = () => { stopping = true; stopPreparation?.(); };
@@ -10111,6 +10112,7 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
           });
           sessionSegmentsSynced += tick.segmentsSynced;
           sessionCaptureFailures += tick.failures;
+          sessionCaptureOverruns += tick.overruns;
           if (tick.continueNow) nextSessionCaptureAt = 0;
         } catch (error) {
           sessionCaptureFailures += 1;
@@ -10249,7 +10251,7 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
     ok: true, stopped: true, tasksCompleted, taskTrajectoriesRecovered,
     lastProviderFailureCategory,
     evidenceResponsesCompleted, trajectorySyncsCompleted,
-    ...(sessionCapture.enabled ? { sessionSegmentsSynced, sessionCaptureFailures } : {}),
+    ...(sessionCapture.enabled ? { sessionSegmentsSynced, sessionCaptureFailures, sessionCaptureOverruns } : {}),
     repositorySourceCandidates, repositorySourceFailures, repositorySourceState,
     skillPreparationsCompleted, skillPreparationFailures, skillActivationsCompleted, skillActivationFailures,
     skillActivationFailuresByProvider,
