@@ -682,3 +682,68 @@ test('real signed HTTP restoration carries scoped queries through blob reads and
   assert.deepEqual(await readFile(resolve(f.workspace, CATALOG)), f.initialCatalogBytes);
   await assert.rejects(readFile(resolve(f.workspace, 'docs/stable.md')), { code: 'ENOENT' });
 });
+
+// Every published generation was rolled back (one generation, automatic rollback, clear
+// bundle active): the server has no signed knowledge to restore and answers with a typed
+// reinitialize outcome instead of a dead-end conflict.
+const ROLLED_BACK_RELEASE = 'f24b5a90-3b7a-4a81-9503-c9f49be790c3';
+function reinitializationOutcome() {
+  return { schema: 'dharma.repository-knowledge-reinitialization/v1', outcome: 'reinitialize',
+    authority: 'local_initialization_only', rolledBackReleaseId: ROLLED_BACK_RELEASE,
+    rolledBackGeneration: 1, nextGeneration: 2 };
+}
+async function reinitializationFixture(t: TestContext) {
+  const f = await restorationFixture(t);
+  const signedRestoration = f.body.restoration;
+  (f.body as unknown as Record<string, unknown>).restoration = reinitializationOutcome();
+  return { ...f, signedRestoration };
+}
+
+test('a fully rolled-back repository yields a typed reinitialize outcome without knowledge bytes', async t => {
+  const f = await reinitializationFixture(t);
+  const result = await fetchRepositorySourceRestoration({ ...f.input, scope, authorization: f.auth });
+  assert.equal((result as { kind?: string }).kind, 'reinitialize');
+  assert.equal(result.releaseId, ROLLED_BACK_RELEASE);
+  assert.equal(result.generation, 1);
+  assert.equal(result.catalogBytes, null);
+  assert.equal(result.manifestBytes, null);
+  assert.equal(result.headCandidateId, f.body.source.candidateId);
+  assert.equal(result.sourceFingerprint, f.baseline.manifest.sourceFingerprint);
+  assert.deepEqual(await readFile(resolve(f.workspace, CATALOG)), f.initialCatalogBytes);
+});
+
+test('a reinitialize outcome with foreign or inconsistent fields is rejected', async t => {
+  const f = await reinitializationFixture(t), good = reinitializationOutcome();
+  for (const restoration of [{ ...good, nextGeneration: 3 }, { ...good, rolledBackGeneration: 0, nextGeneration: 1 },
+    { ...good, rolledBackReleaseId: 'not-a-release' }, { ...good, authority: 'activate' }, { ...good, outcome: 'restore' },
+    { ...good, catalogBase64: f.catalogBytes.toString('base64') }]) {
+    await assert.rejects(fetchRepositorySourceRestoration({ ...f.input, scope, authorization: f.auth,
+      transport: { signedGet: async () => ({ ...structuredClone(f.body), restoration }) } }), /restoration_reference_invalid/);
+  }
+});
+
+test('re-initialization collects a locally initialized update against the rolled-back source head', async t => {
+  const f = await reinitializationFixture(t);
+  await f.put('output/approved/reinitialization-report.md', '# Reviewed correction\n');
+  const result = await collectRepositorySourceRestoration(f.input);
+  assert.equal((result as { reinitialize?: boolean }).reinitialize, true);
+  assert.equal(result.snapshot.manifest.schema, 'dharma.repository-package/v2');
+  assert.equal(result.snapshot.manifest.knowledge?.authority, 'locally_initialized_unsigned');
+  assert.equal(result.snapshot.manifest.knowledge?.catalogHash, JSON.parse(f.initialCatalogBytes.toString('utf8')).catalogHash);
+  assert.equal(result.priorReleaseId, ROLLED_BACK_RELEASE);
+  assert.equal(result.priorGeneration, 1);
+  assert.equal(result.headCandidateId, f.body.source.candidateId);
+  assert.equal(result.expectedLatestSourceFingerprint, f.baseline.manifest.sourceFingerprint);
+  assert.ok(result.snapshot.manifest.files.some(file => file.path === 'output/approved/reinitialization-report.md'));
+  await result.assertCurrent();
+  assert.deepEqual(await readFile(resolve(f.workspace, CATALOG)), f.initialCatalogBytes);
+  // A signed prior appearing after the plan is a head change, never a silent switch of authority.
+  (f.body as unknown as Record<string, unknown>).restoration = f.signedRestoration;
+  await assert.rejects(result.assertHeadCurrent(), /restoration_head_changed/);
+});
+
+test('re-initialization refuses to relabel a delivered rolled-back catalog as a local initialization', async t => {
+  const f = await reinitializationFixture(t);
+  await f.put(CATALOG, f.catalogBytes); await f.put(MANIFEST, f.manifestBytes);
+  await assert.rejects(collectRepositorySourceRestoration(f.input), /repository_source_reinitialization_local_catalog_required/);
+});
