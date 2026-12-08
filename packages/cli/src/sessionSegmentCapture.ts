@@ -493,6 +493,56 @@ export function assertSessionSegmentUploadAvailable(available: boolean) {
 /** One relay capture tick holds the task lock for at most about this long. */
 export const RELAY_SESSION_CAPTURE_TICK_MS = 30_000;
 
+export interface RelaySessionCaptureTickInput {
+  workspaceId: string;
+  providers: Array<'claude' | 'codex'>;
+  /** The relay's process-wide work lock; every workspace's task poll takes it too. */
+  exclusive: <T>(operation: () => Promise<T>) => Promise<T>;
+  /** Sends segments an earlier tick left queued. */
+  syncPending: () => Promise<unknown>;
+  /** One provider's pass. `storeLock` wraps each vault and HQ store operation. */
+  capture: (provider: 'claude' | 'codex', deadline: number,
+    storeLock: <T>(operation: () => Promise<T>) => Promise<T>) => Promise<SessionSegmentCaptureReport>;
+  stopping: () => boolean;
+  /** One JSON log line for stderr. */
+  log: (line: Record<string, unknown>) => void;
+  now?: () => number;
+}
+
+export interface RelaySessionCaptureTickResult {
+  segmentsSynced: number;
+  failures: number;
+  /** The pass ran out of time; the next loop pass continues it. */
+  continueNow: boolean;
+}
+
+/** One relay capture tick for one workspace: queued segments first, then each provider. */
+export async function runRelaySessionCaptureTick(input: RelaySessionCaptureTickInput): Promise<RelaySessionCaptureTickResult> {
+  const now = input.now ?? Date.now;
+  const result: RelaySessionCaptureTickResult = { segmentsSynced: 0, failures: 0, continueNow: false };
+  // Capture holds the task lock, so one tick is bounded in time. A tick that
+  // runs out continues on the next loop pass, after a task poll.
+  const deadline = now() + RELAY_SESSION_CAPTURE_TICK_MS;
+  await input.exclusive(async () => {
+    await input.syncPending();
+    for (const provider of input.providers) {
+      if (input.stopping()) return;
+      const report = await input.capture(provider, deadline, (operation) => operation());
+      result.segmentsSynced += report.segments.filter((segment) => segment.outcome === 'synced').length;
+      const failed = report.sessions.filter((session) => session.failure)
+        .map(({ sessionId, failure, httpStatus }) => ({ sessionId, failure, ...(httpStatus ? { httpStatus } : {}) }));
+      result.failures += failed.length;
+      if (failed.length || (report.stoppedReason && report.stoppedReason !== 'time_budget_exhausted')) {
+        input.log({ event: 'relay_session_capture', workspaceId: input.workspaceId,
+          provider, stoppedReason: report.stoppedReason, failed });
+      }
+      if (report.stoppedReason === 'time_budget_exhausted') result.continueNow = true;
+      if (report.stoppedReason) return;
+    }
+  });
+  return result;
+}
+
 export type RelaySessionCaptureSettings = { enabled: false } | {
   enabled: true; intervalMs: number; lookbackHours: number; idleMinutes: number; providers: Array<'claude' | 'codex'>;
   sessionIdsFile: string | null;
