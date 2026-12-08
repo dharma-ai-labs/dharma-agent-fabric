@@ -8891,9 +8891,38 @@ export async function activateAgyPlugin(input: {
   const manifest = resolve(root, 'plugin.json');
   try { await access(manifest); }
   catch { await writeFile(manifest, `${JSON.stringify({ name: 'dharma-agent-fabric' }, null, 2)}\n`, { mode: 0o600 }); }
+  await repairAgyPluginMcpServers(root);
   await execute('agy', ['plugin', 'validate', root], options);
   await execute('agy', ['plugin', 'install', root], options);
   await execute('agy', ['plugin', 'enable', 'dharma-agent-fabric'], options);
+}
+
+// Agy reads plugin MCP servers from mcp_config.json. Some Agy releases reject a server
+// that has neither `command` (stdio) nor `serverUrl` (HTTP), so a Claude-style `url`
+// fails `agy plugin validate` and with it the whole activation.
+async function repairAgyPluginMcpServers(root: string) {
+  const path = resolve(root, 'mcp_config.json');
+  if (!await pathExists(path)) return;
+  let config: unknown;
+  try { config = JSON.parse(await readFile(path, 'utf8')); }
+  catch { throw new Error('Agy plugin mcp_config.json is not valid JSON.'); }
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    throw new Error('Agy plugin mcp_config.json must be a JSON object.');
+  }
+  const servers = (config as { mcpServers?: unknown }).mcpServers;
+  if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return;
+  let changed = false;
+  const repaired = Object.fromEntries(Object.entries(servers).map(([name, server]) => {
+    if (!server || typeof server !== 'object' || Array.isArray(server)) return [name, server];
+    const { url, ...rest } = server as Record<string, unknown>;
+    if (typeof url !== 'string' || 'command' in rest || 'serverUrl' in rest) return [name, server];
+    changed = true;
+    return [name, { ...rest, serverUrl: url }];
+  }));
+  if (!changed) return;
+  const temporary = resolve(root, `.mcp_config.${randomUUID()}.tmp`);
+  await writeFile(temporary, `${JSON.stringify({ ...config, mcpServers: repaired }, null, 2)}\n`, { mode: 0o600 });
+  await rename(temporary, path);
 }
 
 const AGY_ATTESTATION_PERMISSION = 'command(git status)';
