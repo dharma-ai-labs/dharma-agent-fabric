@@ -94,13 +94,14 @@ interface SegmentLedger {
 }
 
 /**
- * The reader state after a unit that ends inside a turn: the part it is in and
- * its Codex turn id. A run resumed there reads the same parts and turns as one
- * that went on.
+ * The state after a unit that ends inside a turn: the part it is in, its Codex
+ * turn id, and the end of a tool exchange being captured record by record. A
+ * run resumed there yields the same units as one that went on.
  */
 interface UnitResume {
   partStartOffset: number;
   turnId: string | null;
+  singlesUntil?: number;
 }
 
 interface Unit {
@@ -160,7 +161,8 @@ function validResume(resume: unknown, nextOffset: number): boolean {
   if (resume === undefined || resume === null) return true;
   const value = resume as Partial<UnitResume>;
   return typeof value === 'object' && Number.isSafeInteger(value.partStartOffset) && value.partStartOffset! >= 0
-    && value.partStartOffset! <= nextOffset && (value.turnId === null || typeof value.turnId === 'string');
+    && value.partStartOffset! <= nextOffset && (value.turnId === null || typeof value.turnId === 'string')
+    && (value.singlesUntil === undefined || (Number.isSafeInteger(value.singlesUntil) && value.singlesUntil > nextOffset));
 }
 
 async function writeLedger(path: string, ledger: SegmentLedger) {
@@ -251,11 +253,13 @@ function toolExchangeSteps(unit: Unit, inside: UnitResume): Unit[] {
   return steps;
 }
 
-// The records of one step that cannot be sized whole.
+// The records of one step that cannot be sized whole. A run cut between them
+// resumes record by record until the step's end: regrouped, the rest of the
+// step would be sized differently and could end its pieces elsewhere.
 function singleRecords(unit: Unit, inside: UnitResume): Unit[] {
   const records = unit.records.map((record, index): Unit => ({
     records: [record], coverage: unit.coverage, startOffset: index === 0 ? unit.startOffset : record.line, endOffset: 0,
-    after: inside,
+    after: { ...inside, singlesUntil: unit.endOffset },
   }));
   records.forEach((step, index) => { step.endOffset = records[index + 1]?.startOffset ?? unit.endOffset; });
   if (records.length) records.at(-1)!.after = unit.after;
@@ -442,8 +446,8 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
     // is closed; the last piece of a turn still being written waits like any
     // open tail. Steps are sized one at a time and a piece is emitted as soon as
     // the next step would not fit, so a very long turn makes progress within one
-    // run.
-    const emitPieces = async (turn: SessionTurn, atEndOfFile: boolean): Promise<boolean> => {
+    // run. `singlesUntil` resumes a step that was being captured record by record.
+    const emitPieces = async (turn: SessionTurn, atEndOfFile: boolean, singlesUntil?: number): Promise<boolean> => {
       const inside: UnitResume = { partStartOffset: turn.partStartOffset, turnId: turn.turnId };
       const unit = turnUnit(turn);
       let piece: Sized[] = [];
@@ -461,7 +465,16 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
           await add(single);
         }
       };
-      for (const step of toolExchangeSteps(unit, inside)) {
+      let rest = unit;
+      if (singlesUntil !== undefined) {
+        const head = unit.records.filter((record) => record.line < singlesUntil);
+        rest = { ...unit, records: unit.records.slice(head.length), startOffset: singlesUntil };
+        if (head.length) {
+          await addRecords({ records: head, coverage: unit.coverage, startOffset: unit.startOffset, endOffset: singlesUntil,
+            after: rest.records.length ? inside : unit.after });
+        }
+      }
+      for (const step of rest.records.length ? toolExchangeSteps(rest, inside) : []) {
         const fitted = await sizedWithin(step);
         if (fitted) await add(fitted);
         else await addRecords(step);
@@ -503,7 +516,7 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
         if (!unit) {
           if (current.length) await emit(current);
           current = [];
-          if (await emitPieces(turn, turn.atEndOfFile)) summary.held = true;
+          if (await emitPieces(turn, turn.atEndOfFile, resumedInsidePart ? ledger.resume?.singlesUntil : undefined)) summary.held = true;
           continue;
         }
         if (current.length && overflows(current, unit)) {

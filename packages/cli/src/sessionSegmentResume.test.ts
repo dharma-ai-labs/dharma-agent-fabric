@@ -117,7 +117,8 @@ type CaptureRun = (ledgerRoot: string, store: NonNullable<SessionSegmentCaptureI
 async function assertSameSegmentsHoweverCut(root: string, capture: CaptureRun, minimumSegments: number) {
   const whole = vaultStore();
   const uncutRoot = join(root, 'ledger-uncut');
-  const uncut = await capture(uncutRoot, whole.store, {});
+  // A minute ahead, so a file written this millisecond is already idle.
+  const uncut = await capture(uncutRoot, whole.store, { now: () => new Date(Date.now() + 60_000) });
   assert.equal(uncut.stoppedReason, null);
   assert.equal(uncut.sessions[0]!.failure, null);
   const uncutLedger = await ledgerOf(uncutRoot);
@@ -130,7 +131,7 @@ async function assertSameSegmentsHoweverCut(root: string, capture: CaptureRun, m
     const report = await capture(cutRoot, cut.store, {
       deadline: Date.now() + 3_600_000,
       // The clock passes the deadline as soon as this run has written its segment.
-      now: () => new Date(Date.now() + (cut.commits() > before ? 7_200_000 : 0)),
+      now: () => new Date(Date.now() + 60_000 + (cut.commits() > before ? 7_200_000 : 0)),
     });
     assert.equal(report.sessions[0]!.failure, null, `run ${run} failed`);
     if (report.segments.length === 0) break;
@@ -154,36 +155,39 @@ test('a turn longer than one reader part becomes the same segments however the r
   assert.equal(ledger.nextOffset, (await stat(base.source)).size, 'the uncut run covers the whole file');
 });
 
-test('a tool exchange captured record by record becomes the same segments however the runs are cut', async () => {
+test('a tool exchange captured record by record becomes the same segments however the runs are cut between its records', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dharma-segment-resume-records-'));
   const workspace = join(root, 'repo');
   await mkdir(workspace);
   const cwd = await realpath(workspace);
+  // Records without a working directory, so their sizes, and where segments end, do not depend on the temp path.
   const lines: string[] = [];
   let second = 0;
-  let seed = 600;
+  // A seed whose runs are cut between the records of such an exchange.
+  let seed = 5;
   const random = (limit: number) => { seed = (seed * 1_103_515_245 + 12_345) & 0x7fffffff; return seed % limit; };
   for (let turn = 0; turn < 40; turn += 1) {
-    lines.push(JSON.stringify({ cwd, type: 'user', timestamp: at(second++), message: { role: 'user', content: `question ${turn}` } }));
+    lines.push(JSON.stringify({ type: 'user', timestamp: at(second++), message: { role: 'user', content: `question ${turn}` } }));
     // Parallel calls, one record each as Claude writes them: together with their results
     // they are larger than a capsule, so the exchange is captured record by record.
     const ids = Array.from({ length: 2 + random(4) }, (_, call) => `toolu_${turn}_${call}`);
     for (const [call, id] of ids.entries()) {
-      lines.push(JSON.stringify({ cwd, type: 'assistant', timestamp: at(second++), message: { role: 'assistant', content: [
+      lines.push(JSON.stringify({ type: 'assistant', timestamp: at(second++), message: { role: 'assistant', content: [
         { type: 'tool_use', id, name: 'Write', input: { file_path: `src/${turn}-${call}.ts`, content: 'code '.repeat(400 + random(2_600)) } },
       ] } }));
     }
     for (const id of ids) {
-      lines.push(JSON.stringify({ cwd, type: 'user', timestamp: at(second++), message: { role: 'user',
+      lines.push(JSON.stringify({ type: 'user', timestamp: at(second++), message: { role: 'user',
         content: [{ type: 'tool_result', tool_use_id: id, content: `${id} ${'data '.repeat(20 + random(1_500))}` }] } }));
     }
-    lines.push(JSON.stringify({ cwd, type: 'assistant', timestamp: at(second++), message: { role: 'assistant', content: [{ type: 'text', text: `answer ${turn}` }] } }));
+    lines.push(JSON.stringify({ type: 'assistant', timestamp: at(second++), message: { role: 'assistant', content: [{ type: 'text', text: `answer ${turn}` }] } }));
   }
   const source = join(root, 'session.jsonl');
   await writeFile(source, `${lines.join('\n')}\n`);
   const policy = contentPolicy(30_000);
-  await assertSameSegmentsHoweverCut(root, (ledgerRoot, store, extra) => captureSessionSegments({
+  const ledger = await assertSameSegmentsHoweverCut(root, (ledgerRoot, store, extra) => captureSessionSegments({
     organizationId: ORGANIZATION, deviceId: DEVICE, workspaceId: WORKSPACE_ID, workspacePath: cwd,
     provider: 'claude', sources: [source], policy, ledgerRoot, idleMinutes: 0, store, ...extra,
   }), 20);
+  assert.equal(ledger.nextOffset, (await stat(source)).size, 'the uncut run covers the whole file');
 });
