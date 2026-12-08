@@ -765,3 +765,61 @@ test('a joined workspace that never published re-initializes against another mem
   await f.put(CATALOG, f.catalogBytes); await f.put(MANIFEST, f.manifestBytes);
   await assert.rejects(collectRepositorySourceRestoration(input), /repository_source_reinitialization_local_catalog_required/);
 });
+
+// The rolled-back generation 1 was collected from older source. This workspace joined at
+// generation 0 (its join-time local baseline differs from both) and its approved source has
+// since drifted on many shared paths, gained files and lost files. Re-initialization submits
+// exactly the current approved local source: no three-way merge with the rolled-back head, no
+// source conflict, no rolled-back bytes downloaded, and knowledge from the local initialization.
+test('re-initialization submits the current approved local source, never a merge with the rolled-back head', async t => {
+  const f = await reinitializationFixture(t);
+  const sourceInput = { ...scope, workspace: f.workspace, sourceAuthorization: f.auth };
+  const shared = ['docs/a.md', 'docs/b.md', 'docs/c.md', 'docs/d.md', 'docs/e.md', 'output/approved/report.md'];
+  const write = async (state: string, paths: string[]) => { for (const path of paths) await f.put(path, `# ${path} (${state})\n`); };
+  await write('generation 1', [...shared, 'docs/head-only.md', 'docs/removed-locally.md']);
+  const head = await inventoryRepositoryPackage(sourceInput);
+  const headFiles = head.manifest.files.filter(file => file.role !== 'knowledge');
+  f.body.source = { ...f.body.source, workspaceId: 'a9b5a90c-3b7a-4a81-9503-c9f49be790c3',
+    sourceSnapshotHash: head.manifest.snapshotHash, sourceManifestHash: digest(canonicalize(head.manifest)),
+    sourceFingerprint: head.manifest.sourceFingerprint, files: headFiles, skills: head.manifest.skills };
+  await unlink(resolve(f.workspace, 'docs/head-only.md'));
+  await write('joined', [...shared, 'docs/joined-only.md']);
+  const joined = await inventoryRepositoryPackage(sourceInput);
+  await write('current', shared);
+  await write('added', ['docs/added-locally.md', 'output/approved/added.md']);
+  await unlink(resolve(f.workspace, 'docs/removed-locally.md'));
+  await unlink(resolve(f.workspace, 'docs/joined-only.md'));
+  const current = await inventoryRepositoryPackage(sourceInput);
+  // Serve the rolled-back blobs so any merge with the head would be observable.
+  const headBlobs = new Map(head.blobs.map(blob => [blob.sha256, blob.contentBase64]));
+  const downloaded: string[] = [];
+  const transport = { signedGet: async (route: string): Promise<Record<string, unknown>> => {
+    const blob = /\/blobs\/([^?]+)\?/.exec(route);
+    if (!blob) return f.transport.signedGet(route);
+    const sha256 = decodeURIComponent(blob[1]!), file = headFiles.find(item => item.sha256 === sha256)!;
+    downloaded.push(file.path);
+    return { ok: true, organizationId: scope.organizationId, repositoryBindingId: scope.repositoryBindingId,
+      repositoryAgentId: scope.repositoryAgentId, candidateId: f.body.source.candidateId,
+      sourceSnapshotHash: f.body.source.sourceSnapshotHash, sourceFingerprint: f.body.source.sourceFingerprint,
+      path: file.path, sha256, role: file.role, sizeBytes: file.sizeBytes, contentBase64: headBlobs.get(sha256) };
+  } };
+  for (const baseline of [joined, null]) {
+    const result = await collectRepositorySourceRestoration({ ...f.input, transport,
+      loadPublishedLocalBaseline: async () => baseline });
+    assert.equal(result.reinitialize, true);
+    assert.equal(result.snapshot.manifest.snapshotHash, current.manifest.snapshotHash);
+    assert.equal(result.snapshot.manifest.sourceFingerprint, current.manifest.sourceFingerprint);
+    const paths = result.snapshot.manifest.files.filter(file => file.role !== 'knowledge').map(file => file.path);
+    assert.deepEqual(paths, current.manifest.files.filter(file => file.role !== 'knowledge').map(file => file.path));
+    for (const path of ['docs/head-only.md', 'docs/removed-locally.md', 'docs/joined-only.md']) assert.ok(!paths.includes(path), path);
+    const blobs = new Map(result.snapshot.blobs.map(blob => [blob.sha256, Buffer.from(blob.contentBase64, 'base64').toString('utf8')]));
+    for (const path of shared) {
+      assert.equal(blobs.get(result.snapshot.manifest.files.find(file => file.path === path)!.sha256), `# ${path} (current)\n`);
+    }
+    assert.equal(result.snapshot.manifest.knowledge?.authority, 'locally_initialized_unsigned');
+    assert.equal(result.expectedLatestSourceFingerprint, head.manifest.sourceFingerprint);
+    assert.equal(result.priorReleaseId, ROLLED_BACK_RELEASE);
+    assert.deepEqual(downloaded, []);
+    await result.assertCurrent();
+  }
+});
