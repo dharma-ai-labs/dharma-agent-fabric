@@ -30,6 +30,7 @@ import {
   type AgentFabricManagedEvaluationContract,
   type AgentFabricManagedEvaluationTaskPackage,
 } from '@dharma-ai-labs/agent-fabric-sdk';
+import { reanchorFirstInstallReceipt } from './skillEndpointAncestor.js';
 import { contentHash, getActiveSkillBundleAuthorization, getExpiredSkillBundleAuthorizationForReplacement, getLegacySkillBundleIdForUpgrade, installSkillBundle, readVerifiedRepositoryKnowledge, rollbackUnconfirmedSkillBundle, verifySkillBundle, type SkillBundle } from '@dharma-ai-labs/agent-fabric-skill-manager';
 import {
   executeTask,
@@ -6537,8 +6538,9 @@ async function activeSkillAuthorization(
   workspaceId: string,
   organizationAgentId: string,
   config: DeviceConfig,
+  nativeRoot?: string,
 ) {
-  const root = await nativeSkillDirectoryForWorkspace({ provider, workspaceId });
+  const root = nativeRoot ?? await nativeSkillDirectoryForWorkspace({ provider, workspaceId });
   const pointer = resolve(root, '.dharma-managed', 'workspaces', workspaceId, 'ACTIVE_BUNDLE');
   if (!await pathExistsOrThrow(pointer)) return null;
   if (!organizationAgentId) throw new Error('Workspace is not bound to a repository agent. Run dharma workspace sync.');
@@ -6588,8 +6590,9 @@ async function expiredSkillAuthorizationForReplacement(
   workspaceId: string,
   organizationAgentId: string,
   config: DeviceConfig,
+  nativeRoot?: string,
 ) {
-  const root = await nativeSkillDirectoryForWorkspace({ provider, workspaceId });
+  const root = nativeRoot ?? await nativeSkillDirectoryForWorkspace({ provider, workspaceId });
   if (!organizationAgentId) throw new Error('Workspace is not bound to a repository agent. Run dharma workspace sync.');
   const [identity, enrollment, active] = await Promise.all([
     enrolledDeviceIdentity(config),
@@ -8263,6 +8266,132 @@ async function signedActiveSkillFile(active: string, required: { skillId: string
   }
 }
 
+function projectNativeSkillDirectory(provider: ProviderId, workspace: string) {
+  return provider === 'codex' ? resolve(workspace, '.agents', 'skills')
+    : provider === 'claude' ? resolve(workspace, '.claude', 'skills') : null;
+}
+
+async function assertProjectSkillPathHasNoLinks(projectRoot: string) {
+  for (const path of [dirname(projectRoot), projectRoot, resolve(projectRoot, 'dharma-agent-fabric')]) {
+    try {
+      const metadata = await lstat(path);
+      if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
+        throw new Error('Repository-native skill path must not contain a link or non-directory.');
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+}
+
+function activeBundlePointerPath(root: string, workspaceId: string) {
+  return resolve(root, '.dharma-managed', 'workspaces', workspaceId, 'ACTIVE_BUNDLE');
+}
+
+async function activeBundleIsClearBaseline(root: string, workspaceId: string) {
+  try {
+    const manifest = JSON.parse(await readFile(resolve(root, '.dharma-managed', 'workspaces', workspaceId,
+      'active', 'BUNDLE.json'), 'utf8')) as { skillIds?: unknown };
+    return Array.isArray(manifest.skillIds) && manifest.skillIds.length === 0;
+  } catch (error) {
+    if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+const escapeGitExcludePattern = (value: string) => value.replace(/[*?[\\]/g, '\\$&');
+
+// A project skill root sits inside the repository's working tree. The installed skill folders and the
+// managed state, which holds signed receipts with organization, device and workspace identifiers, are
+// kept out of commits through the repository's local exclude file. Git never commits or shares that
+// file, and it leaves skills the repository already tracks in the same folder untouched.
+export async function excludeProjectSkillStateFromGit(input: {
+  workspace: string;
+  nativeSkillDirectory: string;
+  skillIds: readonly string[];
+}) {
+  const excludePath = await gitValue(input.workspace, ['rev-parse', '--git-path', 'info/exclude']);
+  if (!excludePath) return;
+  const prefix = await gitValue(input.workspace, ['rev-parse', '--show-prefix']) ?? '';
+  const root = posix.join('/', escapeGitExcludePattern(prefix),
+    escapeGitExcludePattern(relative(input.workspace, input.nativeSkillDirectory).split(/[\\/]/).join('/')));
+  const entries = [`${root}/.dharma-managed/`, `${root}/.dharma-activation-*`,
+    ...input.skillIds.map(skillId => `${root}/${escapeGitExcludePattern(skillId)}/`)];
+  const path = resolve(input.workspace, excludePath);
+  let existing = '';
+  try { existing = await readFile(path, 'utf8'); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  const present = new Set(existing.split(/\r?\n/).map(line => line.trim()));
+  const missing = [...new Set(entries)].filter(entry => !present.has(entry));
+  if (!missing.length) return;
+  const header = '# Dharma Agent Fabric managed skill state';
+  const lines = [...(present.has(header) ? [] : [header]), ...missing];
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, `${existing && !existing.endsWith('\n') ? '\n' : ''}${lines.join('\n')}\n`, { flag: 'a' });
+}
+
+// `skills sync --install-scope project` installs into the workspace's own skill root, so the skill
+// is visible only to sessions in that workspace. Later syncs and the relay find it there through the
+// protected anchor. The user root must not keep active skills for the workspace, or the server would
+// record them as replaced while they stay visible to every session.
+export async function projectSkillInstallDirectory(input: {
+  provider: ProviderId;
+  workspaceId: string;
+  workspace: string;
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+}) {
+  const projectRoot = projectNativeSkillDirectory(input.provider, input.workspace);
+  if (!projectRoot) throw new Error('The project install scope supports only codex and claude.');
+  await assertProjectSkillPathHasNoLinks(projectRoot);
+  const userRoot = nativeSkillDirectory(input.provider, input.env, input.home);
+  if (resolve(userRoot) !== resolve(projectRoot)
+    && await pathExistsOrThrow(activeBundlePointerPath(userRoot, input.workspaceId))
+    && !await activeBundleIsClearBaseline(userRoot, input.workspaceId)) {
+    throw new Error('The user skill root still holds active skills for this workspace. Roll the workspace back to a clear bundle before a project install.');
+  }
+  return projectRoot;
+}
+
+// The server checks a receipt's previous bundle against the bundle it last accepted for this
+// endpoint. A skill root with no active pointer has no local ancestor, so the protected anchor names
+// it. It is named only when a visible user or project root holds the anchored bundle and receipt and
+// that root is a clear baseline; otherwise the server would record skills as replaced while they stay
+// active somewhere, so this fails closed. With no anchor, the endpoint has no known previous bundle
+// only if no other native root is active for the workspace; otherwise this also fails closed.
+export async function endpointAncestorBundleId(input: {
+  provider: ProviderId;
+  workspaceId: string;
+  workspace?: string;
+  destination: string;
+  anchor: { bundleId: string; receiptHash: string } | null;
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+}): Promise<string | null> {
+  if (await pathExistsOrThrow(activeBundlePointerPath(input.destination, input.workspaceId))) return null;
+  const roots = [nativeSkillDirectory(input.provider, input.env, input.home),
+    input.workspace ? projectNativeSkillDirectory(input.provider, input.workspace) : null]
+    .filter((root): root is string => root !== null && resolve(root) !== resolve(input.destination));
+  if (input.anchor) {
+    const anchored = await nativeSkillRootMatchingAuthorization({ roots, workspaceId: input.workspaceId,
+      bundleId: input.anchor.bundleId, receiptHash: input.anchor.receiptHash });
+    if (!anchored) {
+      throw new Error('The endpoint anchored previous bundle is not active in a visible skill root. Use supported skill recovery.');
+    }
+    if (!await activeBundleIsClearBaseline(anchored, input.workspaceId)) {
+      throw new Error('The endpoint anchored previous bundle still holds active skills in another skill root. Roll the workspace back to a clear bundle first.');
+    }
+    return input.anchor.bundleId;
+  }
+  for (const root of roots) {
+    if (await pathExistsOrThrow(activeBundlePointerPath(root, input.workspaceId))) {
+      throw new Error('The skill root holds no active bundle and the endpoint previous bundle is not anchored in secure storage. Use supported skill recovery.');
+    }
+  }
+  return null;
+}
+
 export async function nativeSkillDirectoryForWorkspace(input: {
   provider: ProviderId;
   workspaceId: string;
@@ -8276,19 +8405,9 @@ export async function nativeSkillDirectoryForWorkspace(input: {
   const registered = (await registry()).find((item) => item.workspaceId === input.workspaceId);
   const workspace = input.workspace || registered?.path;
   if (!workspace) return globalRoot;
-  const projectRoot = input.provider === 'codex' ? resolve(workspace, '.agents', 'skills')
-    : input.provider === 'claude' ? resolve(workspace, '.claude', 'skills') : null;
+  const projectRoot = projectNativeSkillDirectory(input.provider, workspace);
   if (projectRoot) {
-    for (const path of [dirname(projectRoot), projectRoot, resolve(projectRoot, 'dharma-agent-fabric')]) {
-      try {
-        const metadata = await lstat(path);
-        if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
-          throw new Error('Repository-native skill path must not contain a link or non-directory.');
-        }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      }
-    }
+    await assertProjectSkillPathHasNoLinks(projectRoot);
     const projectPointer = resolve(projectRoot, '.dharma-managed', 'workspaces', input.workspaceId, 'ACTIVE_BUNDLE');
     const projectActive = await pathExists(projectPointer);
     if (globalActive && projectActive && registered?.repositoryAgentId) {
@@ -9079,6 +9198,7 @@ export async function prepareSkillUpdate(input: {
   workspaceId: string; provider: ProviderId; policyPath: string;
   fabric?: AgentFabricClient; store?: SecureSecretStore;
   automatic?: boolean; assertRunning?: () => void;
+  installScope?: 'project';
 }) {
   const { workspaceId, provider, policyPath } = input;
   const assertRunning = input.assertRunning || (() => {});
@@ -9086,9 +9206,9 @@ export async function prepareSkillUpdate(input: {
   const context = await loadSkillSynchronizationPolicy(policyPath, workspaceId, input.store);
   const { workspace, policy, config } = context;
   assertRunning();
-  const destination = await nativeSkillDirectoryForWorkspace({
-    provider, workspaceId, workspace: workspace.path,
-  });
+  const destination = input.installScope === 'project'
+    ? await projectSkillInstallDirectory({ provider, workspaceId, workspace: workspace.path })
+    : await nativeSkillDirectoryForWorkspace({ provider, workspaceId, workspace: workspace.path });
   const fabric = input.fabric || await client();
   assertRunning();
   let activeBundleId: string | null;
@@ -9101,12 +9221,12 @@ export async function prepareSkillUpdate(input: {
   } else {
   try {
     activeBundleId = (await activeSkillAuthorization(
-      provider, workspaceId, String(workspace.repositoryAgentId || ''), config,
+      provider, workspaceId, String(workspace.repositoryAgentId || ''), config, destination,
     ))?.bundleId ?? null;
   } catch (error) {
     if (error instanceof Error && error.message === 'Skill bundle has expired.') {
       activeBundleId = (await expiredSkillAuthorizationForReplacement(
-        provider, workspaceId, String(workspace.repositoryAgentId || ''), config,
+        provider, workspaceId, String(workspace.repositoryAgentId || ''), config, destination,
       ))?.bundleId ?? null;
     } else {
       activeBundleId = await installedBundleIdForSkillPollAfterAuthorizationFailure({
@@ -9116,6 +9236,13 @@ export async function prepareSkillUpdate(input: {
       });
       legacyBaselineMigrationRequested = true;
     }
+  }
+  if (activeBundleId === null) {
+    const anchor = await loadActiveSkillAuthorizationAnchor({ config, workspaceId,
+      organizationAgentId: String(workspace.repositoryAgentId || ''), provider, store: input.store, fresh: true,
+      hostScope: currentBootstrapHostScope() });
+    activeBundleId = await endpointAncestorBundleId({ provider, workspaceId, workspace: workspace.path, destination,
+      anchor });
   }
   }
   const pollRequest = {
@@ -9223,6 +9350,12 @@ export async function prepareSkillUpdate(input: {
   const current = await loadSkillSynchronizationPolicy(policyPath, workspaceId, input.store);
   assertCurrent();
   if (canonicalize(current) !== canonicalize(context)) throw new Error('Skill preparation scope or policy changed; retry with current authorization.');
+  const projectRoot = projectNativeSkillDirectory(provider, workspace.path);
+  if (projectRoot && resolve(projectRoot) === resolve(destination)) {
+    await excludeProjectSkillStateFromGit({ workspace: workspace.path, nativeSkillDirectory: destination,
+      skillIds: bundle.skills.map(skill => skill.skillId) });
+    assertCurrent();
+  }
   return { workspace, policy, config, destination, fabric, rollout, bundle, sourceRoot, repositoryDelivery, assertCurrent };
   } catch (error) {
     await rm(sourceRoot, { recursive: true, force: true });
@@ -9253,7 +9386,10 @@ async function activatePreparedSkillUpdate(input: {
       provider,
       hostScope: currentBootstrapHostScope(),
     });
+    const endpointPreviousBundleId = await endpointAncestorBundleId({ provider, workspaceId, workspace: workspace.path,
+      destination, anchor: previousAnchor });
     const identity = await enrolledDeviceIdentity(config);
+    const devicePrivateKey = createPrivateKey({ key: identity.privateJwk, format: 'jwk' });
     repositoryDelivery?.assertCurrent();
     const current = await loadSkillSynchronizationPolicy(policyPath, workspaceId);
     if (canonicalize(current.policy) !== canonicalize(policy)
@@ -9270,7 +9406,7 @@ async function activatePreparedSkillUpdate(input: {
       // A smoke check runs through a launcher that gives it the explicit command environment.
       policy: smokeCommandId ? smokeCommandPolicy(policy, smokeCommandId) : policy,
       serverPublicKey: createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: config.serverPublicKeyEd25519 }, format: 'jwk' }),
-      devicePrivateKey: createPrivateKey({ key: identity.privateJwk, format: 'jwk' }),
+      devicePrivateKey,
       deviceId: config.deviceId,
       organizationAgentId: String(workspace.repositoryAgentId || ''),
       workspaceId,
@@ -9330,16 +9466,22 @@ async function activatePreparedSkillUpdate(input: {
       }
       throw error;
     };
+    // The posted and anchored receipt names the endpoint's ancestor; local restore keeps `receipt`.
+    let signedReceipt = receipt;
     try {
-      if (receipt.status === 'active') {
+      const reanchor = () => reanchorFirstInstallReceipt({ receipt, endpointPreviousBundleId,
+        nativeSkillDirectory: destination, workspaceId, devicePrivateKey });
+      const hostScope = currentBootstrapHostScope();
+      signedReceipt = hostScope ? await hostScope.step(reanchor) : await reanchor();
+      if (signedReceipt.status === 'active') {
         await saveActiveSkillAuthorizationAnchor({
           config,
           workspaceId,
           organizationAgentId: String(workspace.repositoryAgentId || ''),
           provider,
-          bundleId: receipt.bundleId,
-          receiptHash: receipt.receiptHash,
-          activatedAt: receipt.completedAt,
+          bundleId: signedReceipt.bundleId,
+          receiptHash: signedReceipt.receiptHash,
+          activatedAt: signedReceipt.completedAt,
           expiresAt: bundle.expiresAt ?? null,
           hostScope: currentBootstrapHostScope(),
         });
@@ -9348,7 +9490,7 @@ async function activatePreparedSkillUpdate(input: {
       await recoverLocalInstallation(error);
     }
     try {
-      await fabric.postInstallReceipt(bundle.bundleId, rollout.id, receipt);
+      await fabric.postInstallReceipt(bundle.bundleId, rollout.id, signedReceipt);
     } catch (error) {
       if (isDefinitiveAgentFabricRejection(error)) await recoverLocalInstallation(error);
       throw error;
@@ -9359,6 +9501,13 @@ async function activatePreparedSkillUpdate(input: {
   }
 }
 
+function skillInstallScope(flags: Map<string, string | boolean>, provider: ProviderId): 'project' | undefined {
+  if (!flags.has('install-scope')) return undefined;
+  if (flags.get('install-scope') !== 'project') throw new Error('Skill install scope must be project.');
+  if (!projectNativeSkillDirectory(provider, '.')) throw new Error('The project install scope supports only codex and claude.');
+  return 'project';
+}
+
 export async function skillSync(flags: Map<string, string | boolean>, dryRunStore?: SecureSecretStore): Promise<Output> {
   if (flags.has('dry-run') && flags.has('apply')) {
     throw new Error('Skill sync cannot combine --dry-run and --apply.');
@@ -9367,6 +9516,7 @@ export async function skillSync(flags: Map<string, string | boolean>, dryRunStor
   const providerValue = required(flags, 'provider');
   if (!isLocalProviderId(providerValue)) throw new Error('Skill provider must be codex, claude, agy, or hermes.');
   const provider = providerValue as ProviderId;
+  const installScope = skillInstallScope(flags, provider);
   if (flags.has('dry-run')) {
     await loadSkillSynchronizationPolicy(required(flags, 'policy'), workspaceId, dryRunStore);
     return { ok: true, dryRun: true, changed: false, workspaceId, provider,
@@ -9374,7 +9524,7 @@ export async function skillSync(flags: Map<string, string | boolean>, dryRunStor
   }
   return withWorkspaceSkillActivationLock(workspaceId, provider, async () => {
     const policyPath = required(flags, 'policy');
-    const prepared = await prepareSkillUpdate({ workspaceId, provider, policyPath });
+    const prepared = await prepareSkillUpdate({ workspaceId, provider, policyPath, installScope });
     if (!prepared) return { ok: true, rollout: null, changed: false };
     return activatePreparedSkillUpdate({ prepared, workspaceId, provider, policyPath, flags });
   });
