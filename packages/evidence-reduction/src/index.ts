@@ -257,8 +257,10 @@ function globPattern(pattern: string): RegExp {
 type CandidateSegment = { folded: string; dotLine: boolean };
 type CompiledExclude = (segments: CandidateSegment[], candidate: string) => boolean;
 
-// The `i` flag compares characters case-insensitively; folding both sides matches at least as much.
-const foldCase = (value: string) => value.toUpperCase().toLowerCase();
+// The `i` flag compares the upper-case form of each character. Upper-casing both
+// sides matches at least as much: it has no context rules, unlike lower-casing,
+// which turns a sigma into a final sigma depending on the letters after it.
+const foldCase = (value: string) => value.toUpperCase();
 // `**` becomes `.*`, which crosses only text without a line terminator.
 const DOT_LINE = /^.*$/;
 
