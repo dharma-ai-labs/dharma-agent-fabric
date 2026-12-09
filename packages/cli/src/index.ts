@@ -6422,11 +6422,16 @@ async function registerWorkspaceBeforeRepositoryBind(
   // Repository connect is fenced by a server-side workspace, provider capability,
   // and signed device-session record. Register those facts before requesting the
   // permanent repository binding and control branch.
-  const providers = await providerCapabilitiesForWorkspacePolicy(providerIds ?? await connectedProviderScope(item.workspaceId));
+  const selection = providerIds ?? await connectedProviderScope(item.workspaceId);
+  const providers = await providerCapabilitiesForWorkspacePolicy(selection);
   const synchronized = await syncWorkspacePolicy(fabric, item, policyRevision, true, providerIds, providers);
-  // HQ binds the repository endpoint only to a registered provider that can take tasks. Without one the connect
-  // fails after the binding and branch exist, so stop before it. The workspace stays registered for a resume.
-  if (!providers.some(provider => provider.taskExecution !== 'unavailable')) {
+  // HQ binds the repository endpoint to every task-capable provider registered on the workspace and keeps an
+  // endpoint already bound to the repository agent. Only when this run probed and registered every provider, none
+  // can take tasks, and the workspace is not bound yet does the connect certainly fail after the binding and branch
+  // exist, so stop before it; the workspace stays registered for a resume. In every other case HQ decides, and
+  // answers repository_connect_endpoint_required when nothing binds.
+  if (selection === null && !item.repositoryBindingId && !item.endpointId
+    && !providers.some(provider => provider.taskExecution !== 'unavailable')) {
     const names = providers.map(provider => provider.provider).join(', ') || 'no provider';
     throw new Error(`repository_connect_provider_unavailable: ${names} cannot take tasks on this device; its executable `
       + 'was not found on PATH or failed the PATH protection check. The workspace is registered and no repository was '
