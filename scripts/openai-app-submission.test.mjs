@@ -782,3 +782,27 @@ test('DATA_AND_SECURITY.md and the control-agent skill state the list_sessions r
     assert.match(flat, /organization owners and admins see every conversation in the organization/, name);
   }
 });
+
+// The control-agent skill ships in the Claude Code and Codex plugins too, and
+// those plugins expose the conversation tools that the ChatGPT profile leaves
+// out. The skill must not send a Claude Code or Codex user to the portal for
+// something the plugin can do; only ChatGPT lacks the tools.
+test('the control-agent skill keeps the conversation tools for Claude Code and Codex and limits the portal route to ChatGPT', () => {
+  const flat = skillText(CONTROL_AGENT_SKILL).replace(/\s+/g, ' ');
+  for (const name of ['fabric_control_agent_create_session', 'fabric_control_agent_send_message', 'fabric_control_agent_list_events']) {
+    assert.ok(catalogByName.has(name), `${name} is a catalog tool`);
+    assert.equal(catalogByName.get(name).chatgptProfile, false, `${name} is outside the ChatGPT profile`);
+    assert.match(flat, new RegExp(`In Claude Code and Codex[^.]*\`${name}\``), `the skill names ${name} for Claude Code and Codex`);
+  }
+  assert.doesNotMatch(flat, /(?:^|\. )Use the control agent from the Dharma portal or the Agent Fabric CLI\./,
+    'the portal or CLI route is not given as the only route');
+  assert.match(flat, /In ChatGPT, use the control agent from the Dharma portal or the Agent Fabric CLI\./);
+});
+
+// The package About text describes agents across different model providers,
+// so the checklist must not say the listing claims Codex support only.
+test('the checklist does not limit the listing to Codex support', () => {
+  const about = JSON.parse(readFileSync(resolve(appDir, 'package/plugin.json'), 'utf8')).extensions['com.openai'].interface.longDescription;
+  assert.match(about, /different model providers/);
+  assert.doesNotMatch(checklist.replace(/\s+/g, ' '), /initial listing[^.]*claim Codex support only/);
+});
