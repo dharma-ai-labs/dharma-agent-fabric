@@ -904,7 +904,7 @@ test('repository onboarding never binds when signed workspace registration fails
 test('repository onboarding does not connect when no registered provider can take tasks', async () => {
   const calls: string[] = [];
   const registered: unknown[] = [];
-  const workspace = { workspaceId: 'workspace_fixture' };
+  const workspace = { workspaceId: 'workspace_fixture', organizationId: 'org_fixture' };
   await assert.rejects(async () => (await caller('registerWorkspaceBeforeRepositoryBind', {
     registry: async () => [workspace],
     reconcileWorkspaceRegistration: () => workspace,
@@ -917,9 +917,13 @@ test('repository onboarding does not connect when no registered provider can tak
       return { ok: true, workspace: { id: 'workspace_fixture' } };
     },
     bindRepositoryAgent: async () => { calls.push('bind_repository'); return {}; },
-  }))({}, workspace, 'policy_fixture', ['codex']), (error: Error) => {
+  }))({ config: { hqUrl: 'https://portal.invalid' } }, workspace, 'policy_fixture', ['codex']), (error: Error) => {
     assert.match(error.message, /^repository_connect_provider_unavailable: /);
-    assert.match(error.message, /codex/);
+    assert.match(error.message, /\bcodex\b/);
+    // A one-prompt setup resumes through bootstrap, which also installs the launcher and autostart; onboard does not.
+    assert.ok(error.message.includes('dharma bootstrap --resume --complete --portal-url https://portal.invalid '
+      + '--organization-id org_fixture --workspace . --policy-revision policy_fixture'), error.message);
+    assert.ok(!error.message.includes('onboard --resume'), error.message);
     return true;
   });
   // The workspace is still registered, with the probed capabilities, so a resume finds it; only the connect is held.
