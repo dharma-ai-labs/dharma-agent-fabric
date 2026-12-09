@@ -150,6 +150,66 @@ test('a fresh marker of a live PID is waited for without asking the OS for a sta
   assert.deepEqual(await fs.readdir(f.root), ['anchor.lock.recovery']);
 });
 
+// A process this user can open, alive in another program, that took a dead primary owner's PID.
+function liveProcess(t: {after(fn: () => Promise<void>): void}, ownRuntime = false) {
+  const [file, args]: [string, string[]] = ownRuntime ? [process.execPath, ['-e', 'setTimeout(() => {}, 120000)']]
+    : process.platform === 'win32' ? ['ping', ['-n', '120', '127.0.0.1']] : ['sleep', ['120']];
+  const child = spawn(file, args, {windowsHide: true, stdio: 'ignore'});
+  t.after(async () => {child.kill();});
+  assert.ok(child.pid);
+  return child.pid;
+}
+
+async function deadPrimaryOf(path: string, pid: number) {
+  await fs.writeFile(path, `${pid}\n`);
+  const dayAgo = new Date(Date.now() - 86_400_000);
+  await fs.utimes(path, dayAgo, dayAgo);
+}
+
+test('a primary lock whose PID now names a later process of another program is taken over and recorded', async t => {
+  const f = await fixture(t);
+  const pid = liveProcess(t);
+  await deadPrimaryOf(f.path, pid);
+  const events: AnchorLockReclaim[] = [];
+  // The OS is asked for real; the lock's link is new, so the reuse check is not held back 30 s.
+  const release = await acquireEnrollmentAnchorLock(f.path, undefined, 20_000,
+    {reuseCheckAgeMs: 0, onReclaim: event => {events.push(event);}});
+  try {assert.equal(await fs.readFile(f.path, 'utf8'), `${process.pid}\n`);}
+  finally {await release();}
+  assert.deepEqual(await fs.readdir(f.root), []);
+  assert.equal(events.length, 1);
+  assert.equal(events[0]!.marker, 'primary');
+  assert.equal(events[0]!.reason, 'owner_pid_reused');
+  assert.equal(events[0]!.ownerPid, pid);
+  assert.equal(events[0]!.trigger, 'start');
+});
+
+test('a primary lock whose PID names a process of this runtime is waited for, as a live relay of ours', async t => {
+  const f = await fixture(t);
+  const pid = liveProcess(t, true);
+  await deadPrimaryOf(f.path, pid);
+  await assert.rejects(acquireEnrollmentAnchorLock(f.path, undefined, 5000, {reuseCheckAgeMs: 0}),
+    /connection_anchor_busy/);
+  assert.equal(await fs.readFile(f.path, 'utf8'), `${pid}\n`);
+  assert.deepEqual(await fs.readdir(f.root), ['anchor.lock']);
+});
+
+test('a primary lock of a live PID stays when its start time is unknown or not later than the lock', async t => {
+  const f = await fixture(t);
+  const pid = liveProcess(t);
+  await deadPrimaryOf(f.path, pid);
+  const written = (await fs.stat(f.path)).mtimeMs;
+  for (const answer of [null, written, written + 1000]) {
+    let asked = 0;
+    await assert.rejects(acquireEnrollmentAnchorLock(f.path, undefined, 300, {reuseCheckAgeMs: 0,
+      processStartedAt: async asking => {assert.equal(asking, pid); asked++; return answer;}}),
+    /connection_anchor_busy/, String(answer));
+    assert.equal(asked, 1, String(answer));
+    assert.equal(await fs.readFile(f.path, 'utf8'), `${pid}\n`);
+    assert.deepEqual(await fs.readdir(f.root), ['anchor.lock']);
+  }
+});
+
 test('a reclaim waits for a live guard, removes a guard whose owner is gone, and keeps one it cannot read', async t => {
   for (const [guardOwner, expected] of [[String(process.pid), /connection_anchor_busy/],
     ['not-a-pid', /connection_anchor_recovery_required/]] as const) {
