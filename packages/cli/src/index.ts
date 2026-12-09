@@ -176,7 +176,7 @@ import {inspectNamedCodexRecoveryToolDeclaration} from './codexSigningRecoveryTo
 import {captureCredentialEnvironment, credentialVariable, relayChildEnvironment} from './credentialEnvironment.js';
 import {smokeCommandPolicy} from './smokeCommandEnvironment.js';
 
-const VERSION = '0.2.237';
+const VERSION = '0.2.238';
 const USAGE = CLI_USAGE;
 const execFileAsync = promisify(execFile);
 const LOCAL_PROVIDER_IDS = ['codex', 'claude', 'agy', 'hermes'] as const;
@@ -6194,8 +6194,10 @@ async function syncWorkspacePolicy(
   policyRevision: string,
   apply = true,
   providerIds: ProviderId[] | null = null,
+  probed: ProviderCapability[] | null = null,
 ) {
-  const providers = await providerCapabilitiesForWorkspacePolicy(providerIds ?? await connectedProviderScope(item.workspaceId));
+  const providers = probed
+    ?? await providerCapabilitiesForWorkspacePolicy(providerIds ?? await connectedProviderScope(item.workspaceId));
   const telemetry = await relayAutostartReport();
   return withWorkspacePolicySyncOrder(fabric, item.workspaceId,
     () => syncWorkspacePolicyHoldingRefreshLock(fabric, item, policyRevision, apply, providers, telemetry));
@@ -6338,10 +6340,34 @@ async function registerWorkspaceBeforeRepositoryBind(
   // Repository connect is fenced by a server-side workspace, provider capability,
   // and signed device-session record. Register those facts before requesting the
   // permanent repository binding and control branch.
-  const synchronized = await syncWorkspacePolicy(fabric, item, policyRevision, true, providerIds);
+  const selection = providerIds ?? await connectedProviderScope(item.workspaceId);
+  const providers = await providerCapabilitiesForWorkspacePolicy(selection);
+  const synchronized = await syncWorkspacePolicy(fabric, item, policyRevision, true, providerIds, providers);
   const canonical = reconcileWorkspaceRegistration(await registry(), item, synchronized);
-  const registered = await bindRepositoryAgent(fabric, canonical);
-  return { registered, synchronized };
+  const providerUnavailable = () => new Error(`repository_connect_provider_unavailable: `
+    + `${providers.map(provider => provider.provider).join(', ') || 'no provider'} cannot take tasks on this device; `
+    + 'its executable was not found on PATH or failed the PATH protection check. The workspace is registered and no '
+    + 'repository was connected. After the provider is reachable, a portal setup resumes with `dharma bootstrap '
+    + `--resume --complete --portal-url ${fabric.config.hqUrl} --organization-id ${canonical.organizationId} `
+    + `--workspace . --policy-revision ${policyRevision}\`; any other connect reruns its own command.`);
+  // HQ binds the repository endpoint to every task-capable provider registered on the workspace and keeps an
+  // endpoint already bound to the repository agent. Only when this run probed and registered every provider, none
+  // can take tasks, and the workspace is not bound yet does the connect certainly fail after the binding and branch
+  // exist, so stop before it; the workspace stays registered for a resume. In every other case HQ decides, and
+  // answers repository_connect_endpoint_required when nothing binds, which gets the same message.
+  if (selection === null && !canonical.repositoryBindingId && !canonical.endpointId
+    && !providers.some(provider => provider.taskExecution !== 'unavailable')) {
+    throw providerUnavailable();
+  }
+  try {
+    const registered = await bindRepositoryAgent(fabric, canonical);
+    return { registered, synchronized };
+  } catch (error) {
+    if ((error as { serverCode?: unknown } | null)?.serverCode === 'repository_connect_endpoint_required') {
+      throw providerUnavailable();
+    }
+    throw error;
+  }
 }
 
 async function joinExistingRepository(flags: Map<string, string | boolean>, bindingId: string,

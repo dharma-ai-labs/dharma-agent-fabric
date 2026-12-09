@@ -279,3 +279,17 @@ test('CLI pins provider-adapters, evidence-reduction, task-runner and local-vaul
   assert.equal(lifecycle.dependencies[evidence.name], evidence.version);
   for (const runtime of [provider, evidence, runner, vault]) assert.equal(cli.dependencies[runtime.name], runtime.version);
 });
+
+test('CLI pins provider-adapters published with the Codex npm-bin fallback for login shells', async () => {
+  const manifest = async workspace => JSON.parse(await readFile(resolve(sourceRoot, 'packages', workspace, 'package.json'), 'utf8'));
+  const [cli, provider, evidence, runner] = await Promise.all(
+    ['cli', 'provider-adapters', 'evidence-reduction', 'task-runner'].map(manifest));
+  const atLeast = (version, floor) => version.localeCompare(floor, undefined, {numeric: true}) >= 0;
+  // provider-adapters 0.1.46 is on npm without the CODEX_MANAGED_PACKAGE_ROOT fallback, so a setup run through a
+  // login shell that resets PATH finds no codex and registers it without task execution. 0.1.47 adds the fallback;
+  // evidence-reduction and task-runner pin it and the CLI pins it.
+  assert.ok(atLeast(provider.version, '0.1.47'), `provider-adapters ${provider.version} lacks the Codex npm-bin fallback`);
+  assert.equal(evidence.dependencies[provider.name], provider.version);
+  assert.equal(runner.dependencies[provider.name], provider.version);
+  assert.equal(cli.dependencies[provider.name], provider.version);
+});
