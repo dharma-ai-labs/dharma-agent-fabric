@@ -995,6 +995,52 @@ test('setup removes an unfinished earlier Linux registration that its user manag
   assert.equal(await readFile(unit, 'utf8'), `${before[0]}# local change\n`);
 });
 
+test('resume cleanup keeps each registration it cannot prove that a failed setup left', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dharma-resume-cleanup-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  let home = 0;
+  for (const [name, change] of [
+    ['a failed setup left it', {removed: true}],
+    ['the same version wrote it', {version: '0.2.238'}],
+    ['it serves Demo repositories only', {policy: null}],
+    ['another platform', {platform: 'darwin' as const}],
+    ['its manager answers', {reachable: true}],
+    ['a relay ran under it', {record: ['repositories', 'fixture', 'last-session-open.json']}],
+    // Releases up to 0.2.119 wrote only this record.
+    ['a relay of an older release ran under it', {record: ['last-successful-poll.json']}],
+  ] as [string, {removed?: boolean; version?: string; policy?: null; platform?: NodeJS.Platform; reachable?: boolean;
+    record?: string[]}][]) {
+    const userHome = join(root, String(home++));
+    let reachable = true;
+    const options = {
+      platform: 'linux' as const, home: join(userHome, 'dharma'), userHome, workspace: '/fixtures/repo',
+      launcher: '/fixtures/repo/.dharma/bin/dharma',
+      policy: change.policy === null ? null : '/fixtures/repo/.dharma/approved-policy.json',
+      version: '0.2.238', wslHost: {context: async () => null},
+      run: async (_file: string, args: string[]) => {
+        if (!reachable) throw new Error('Failed to connect to bus');
+        return {stdout: args.includes('is-enabled') ? 'enabled
+' : ''};
+      },
+    };
+    await enableRelayAutostart(options);
+    const paths = [join(userHome, '.config', 'systemd', 'user', 'dharma-agent-fabric.service'),
+      join(options.home, 'relay', 'autostart.json')];
+    const files = () => Promise.all(paths.map(path => readFile(path, 'utf8').catch(() => null)));
+    const before = await files();
+    if (change.record) {
+      const record = join(options.home, 'relay', ...change.record);
+      await mkdir(join(record, '..'), {recursive: true});
+      await writeFile(record, '{}');
+    }
+    reachable = change.reachable === true;
+    const discarded = await startup.discardUnfinishedRelayStartup({...options,
+      platform: change.platform ?? 'linux', version: change.version ?? '0.2.239'});
+    assert.equal(discarded, change.removed === true, name);
+    assert.deepEqual(await files(), change.removed ? [null, null] : before, name);
+  }
+});
+
 test('registration refuses to replace an unmanaged user startup entry', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dharma-autostart-conflict-'));
   const unit = join(root, '.config', 'systemd', 'user', 'dharma-agent-fabric.service');
