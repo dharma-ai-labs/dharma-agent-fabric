@@ -35,6 +35,7 @@ test('POSIX directory ownership, mode and symlink faults fail closed before publ
     let writes = 0;
     const acquire = runInNewContext(compiled + '\nacquireEnrollmentAnchorLock', {
       dirname, randomUUID, Date, setTimeout, process: {...process, platform: 'linux', getuid: () => 1234},
+      heldPrimaryLocks: new Set<string>(),
       mkdir: async () => undefined,
       lstat: async () => ({isDirectory: () => true, isFile: () => true,
         isSymbolicLink: () => kind === 'symlink', uid: kind === 'foreign-owner' ? 5678n : 1234n,
