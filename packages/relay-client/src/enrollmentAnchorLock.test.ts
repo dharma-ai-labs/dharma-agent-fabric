@@ -232,6 +232,7 @@ test('a replacement process cannot publish during stale primary inspection and r
     // gets the next turn after mutex release. Both children run the real helper;
     // the preservation assertion below remains at the held-mutex boundary.
     const acquire = runInNewContext(compiled + '\nacquireEnrollmentAnchorLock', {...fs, dirname, randomUUID,
+      heldPrimaryLocks: new Set<string>(),
       // The inspector expires after the controlled replacement barrier, not
       // because unrelated test/compiler load consumed its wall-clock budget.
       process, Date: {now: () => inspectionTime}, setTimeout: (callback: () => void, delay: number) => {

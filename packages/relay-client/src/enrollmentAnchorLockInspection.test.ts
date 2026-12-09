@@ -27,7 +27,8 @@ async function inspectionFixture(input: {
   const source = await fs.readFile(fileURLToPath(new URL('../src/enrollmentAnchorLock.ts', import.meta.url)), 'utf8');
   const ast = ts.createSourceFile('lock.ts', source, ts.ScriptTarget.Latest, true);
   // acquire and the module helpers its reclaim paths call; every other module name stays undefined in the context.
-  const names = ['acquireEnrollmentAnchorLock', 'ownerPidReused', 'recordReclaim', 'reclaimEvent', 'START_AFTER_MARKER_MS'];
+  const names = ['acquireEnrollmentAnchorLock', 'ownerPidReused', 'recordReclaim', 'reclaimEvent', 'START_AFTER_MARKER_MS',
+    'heldPrimaryLocks'];
   const declarations = ast.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? '')
     || ts.isVariableStatement(node) && node.declarationList.declarations
       .some(item => ts.isIdentifier(item.name) && names.includes(item.name.text)));

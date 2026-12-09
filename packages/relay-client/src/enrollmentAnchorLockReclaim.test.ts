@@ -8,7 +8,8 @@ import {resolve} from 'node:path';
 import test from 'node:test';
 import {Ajv2020} from 'ajv/dist/2020.js';
 import type {FormatsPlugin} from 'ajv-formats';
-import {acquireEnrollmentAnchorLock, parseLinuxProcessStart, parseMacProcessStart, parseWindowsProcessRecord,
+import {acquireEnrollmentAnchorLock, isOwnRuntimeProgram, parseLinuxProcessStart, parseMacProcessStart,
+  parseWindowsProcessRecord,
   parseWindowsProcessStart,
   processStartedAt, reclaimStoppedOwnerMarkers, type AnchorLockReclaim} from './enrollmentAnchorLock.js';
 
@@ -308,13 +309,53 @@ test('each OS start-time answer is parsed exactly, and anything else is no answe
     assert.equal(parseWindowsProcessStart(text), null, text);
   }
   // Asked to (the primary-lock check), a process running this runtime gets no start time; otherwise it does.
-  assert.equal(parseWindowsProcessRecord('svchost.exe|20261209071057.123456-300\r\n', 'node.exe'),
+  assert.equal(parseWindowsProcessRecord('svchost.exe|20261209071057.123456-300\r\n', true),
     Date.UTC(2026, 11, 9, 12, 10, 57, 123));
   assert.equal(parseWindowsProcessRecord('node.exe|20261209071057.123456-300'), Date.UTC(2026, 11, 9, 12, 10, 57, 123));
   for (const text of ['node.exe|20261209071057.123456-300', 'NODE.EXE|20261209071057.123456-300', '',
     '20261209071057.123456-300', '|20261209071057.123456-300', 'a.exe|b|20261209071057.123456-300']) {
-    assert.equal(parseWindowsProcessRecord(text, 'node.exe'), null, text);
+    assert.equal(parseWindowsProcessRecord(text, true), null, text);
   }
+});
+
+test('every Node build counts as our own runtime, whatever its name', () => {
+  for (const program of ['node', 'node.exe', 'NODE.EXE', 'nodejs', 'node-22', 'node22', 'node@20.11.1', 'node22.exe',
+    '/usr/bin/node-22', '/usr/local/bin/node (deleted)', process.execPath]) {
+    assert.equal(isOwnRuntimeProgram(program), true, program);
+  }
+  for (const program of ['sleep', '/bin/sleep', 'PING.EXE', 'svchost.exe', 'nodemon', 'node-red', 'mynode', '']) {
+    assert.equal(isOwnRuntimeProgram(program), false, program);
+  }
+});
+
+test('a primary lock naming this process that this process does not hold is taken over without asking the OS', async t => {
+  const f = await fixture(t);
+  // Left by an earlier process that had this PID, as after a restart that hands out the same PID.
+  await deadPrimaryOf(f.path, process.pid);
+  const events: AnchorLockReclaim[] = [];
+  const release = await acquireEnrollmentAnchorLock(f.path, undefined, 2000, {reuseCheckAgeMs: 0,
+    processStartedAt: () => assert.fail('this process knows which locks it holds'),
+    onReclaim: event => {events.push(event);}});
+  try {await release.assertHeld();}
+  finally {await release();}
+  assert.deepEqual(await fs.readdir(f.root), []);
+  assert.equal(events.length, 1);
+  assert.equal(events[0]!.marker, 'primary');
+  assert.equal(events[0]!.ownerPid, process.pid);
+});
+
+test('a primary lock this process holds is waited for by another acquire in this process, however old', async t => {
+  const f = await fixture(t);
+  const held = await acquireEnrollmentAnchorLock(f.path, undefined, 2000);
+  try {
+    const dayAgo = new Date(Date.now() - 86_400_000);
+    await fs.utimes(f.path, dayAgo, dayAgo);
+    await assert.rejects(acquireEnrollmentAnchorLock(f.path, undefined, 300, {reuseCheckAgeMs: 0,
+      processStartedAt: () => assert.fail('this process knows which locks it holds')}), /connection_anchor_busy/);
+    await held.assertHeld();
+  } finally {await held();}
+  // Released, the same file is no longer this process's: a later acquire takes it over.
+  assert.deepEqual(await fs.readdir(f.root), []);
 });
 
 test('the reclaim record matches its schema and holds no path', async t => {

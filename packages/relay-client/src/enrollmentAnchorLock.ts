@@ -40,6 +40,10 @@ export interface EnrollmentAnchorLockRelease {
 // - Windows: Node cannot open a folder handle to flush, so nothing is flushed;
 //   NTFS records the metadata change in its own journal.
 // The folder is flushed only after the recovery mutex is gone, for the reason above.
+// The primary locks (device:inode) this process holds now, so a primary that names this process's own PID but is
+// not among them is known to be left by an earlier process that had the PID.
+const heldPrimaryLocks = new Set<string>();
+
 export async function acquireEnrollmentAnchorLock(
   lockPath: string, scope?: HostOperationFence, timeoutMs = 10_000, options: AnchorLockReclaimOptions = {},
 ): Promise<EnrollmentAnchorLockRelease> {
@@ -143,13 +147,16 @@ export async function acquireEnrollmentAnchorLock(
   // looked up, so nothing is spawned there.
   const reusedPrimary = new Map<string, boolean>();
   const primaryKey = (identity: Owned) => `${identity.dev}:${identity.ino}:${identity.mtimeNs}`;
+  const heldKey = (identity: Owned) => `${identity.dev}:${identity.ino}`;
   const primaryPidReused = async (holder: {identity: Owned; pid?: number}) => {
     if (holder.pid === undefined) return false;
     const key = primaryKey(holder.identity);
     if (!reusedPrimary.has(key)) {
       if (Date.now() - holder.identity.changedAt! < reuseCheckAgeMs) return false;
-      reusedPrimary.set(key, await step(() => ownerPidReused(holder.pid!, holder.identity.writtenAt!, options,
-        {ownRuntimeUnverifiable: true})));
+      // This process's own PID: it wrote the lock only if it holds it now, so no clock or OS answer is needed.
+      reusedPrimary.set(key, holder.pid === process.pid ? !heldPrimaryLocks.has(heldKey(holder.identity))
+        : await step(() => ownerPidReused(holder.pid!, holder.identity.writtenAt!, options,
+          {ownRuntimeUnverifiable: true})));
     }
     return reusedPrimary.get(key)!;
   };
@@ -210,7 +217,8 @@ export async function acquireEnrollmentAnchorLock(
           }
           const current = published ? undefined : await inspect(lockPath);
           const reused = current?.alive === true && current.pid !== undefined
-            && reusedPrimary.get(primaryKey(current.identity)) === true;
+            && reusedPrimary.get(primaryKey(current.identity)) === true
+            && !(current.pid === process.pid && heldPrimaryLocks.has(heldKey(current.identity)));
           if (current && (!current.alive || reused)) {
             const quarantine = `${lockPath}.dead.${randomUUID()}`;
             try {
@@ -233,7 +241,10 @@ export async function acquireEnrollmentAnchorLock(
         if (published) {
           await flushFolder();
           let released: Promise<void> | undefined;
-          return Object.assign(() => released ??= cleanup(lockPath), {assertHeld: async () => {
+          const held = heldKey(owned.get(lockPath)!);
+          heldPrimaryLocks.add(held);
+          const release = () => released ??= cleanup(lockPath).finally(() => {heldPrimaryLocks.delete(held);});
+          return Object.assign(release, {assertHeld: async () => {
             if (released) throw Error('connection_anchor_lock_invalid');
             await step(assertNamespace);
             const expected = owned.get(lockPath), actual = await step(() => metadata(lockPath));
@@ -325,9 +336,9 @@ export function parseWindowsProcessStart(text: string): number | null {
 }
 
 /** Windows: "<image name>|<CreationDate>". Given a runtime, a process running that image gets no start time. */
-export function parseWindowsProcessRecord(text: string, runtime?: string): number | null {
+export function parseWindowsProcessRecord(text: string, excludeOwnRuntime = false): number | null {
   const [name, created, ...rest] = text.trim().split('|');
-  if (!name || created === undefined || rest.length || name.toLowerCase() === runtime?.toLowerCase()) return null;
+  if (!name || created === undefined || rest.length || excludeOwnRuntime && isOwnRuntimeProgram(name)) return null;
   return parseWindowsProcessStart(created);
 }
 
@@ -338,8 +349,12 @@ function output(file: string, args: string[], env?: Record<string, string>) {
 }
 
 // Whether a program path or image name is this process's own runtime (Linux marks a replaced binary " (deleted)").
-const ownRuntime = (program: string) =>
-  basename(program.trim().replace(/ \(deleted\)$/, '')).toLowerCase() === basename(process.execPath).toLowerCase();
+// Any Node build counts, whatever its name (node, nodejs, node-22, node22.exe), as does this process's own binary.
+export function isOwnRuntimeProgram(program: string) {
+  const name = basename(program.trim().replace(/ \(deleted\)$/, ''));
+  return /^node(js)?([-@._]?[0-9]+(\.[0-9]+)*)?(\.exe)?$/i.test(name)
+    || name.toLowerCase() === basename(process.execPath).toLowerCase();
+}
 
 /** When the process that now has this PID started, in ms since the epoch, or null when the OS does not say. */
 export async function processStartedAt(pid: number, check: ProcessStartCheck = {}): Promise<number | null> {
@@ -347,14 +362,14 @@ export async function processStartedAt(pid: number, check: ProcessStartCheck = {
   try {
     // A program that cannot be read throws, so the process gets no start time.
     if (process.platform === 'linux') {
-      if (check.ownRuntimeUnverifiable && ownRuntime(await readlink(`/proc/${pid}/exe`))) return null;
+      if (check.ownRuntimeUnverifiable && isOwnRuntimeProgram(await readlink(`/proc/${pid}/exe`))) return null;
       return parseLinuxProcessStart(await readFile(`/proc/${pid}/stat`, 'utf8'), await readFile('/proc/stat', 'utf8'));
     }
     // Tools by absolute path: the current folder may be a cloned repository.
     if (process.platform === 'darwin') {
       if (check.ownRuntimeUnverifiable) {
         const program = (await output('/bin/ps', ['-o', 'comm=', '-p', String(pid)], {LC_ALL: 'C'})).trim();
-        if (!program || ownRuntime(program)) return null;
+        if (!program || isOwnRuntimeProgram(program)) return null;
       }
       return parseMacProcessStart(await output('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], {LC_ALL: 'C', TZ: 'UTC'}));
     }
@@ -363,7 +378,7 @@ export async function processStartedAt(pid: number, check: ProcessStartCheck = {
       const shell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
       return parseWindowsProcessRecord(await output(shell, ['-NoProfile', '-NonInteractive', '-Command',
         `$p = Get-WmiObject Win32_Process -Filter 'ProcessId=${pid}' -Property Name,CreationDate; `
-        + `if ($p) {$p.Name + '|' + $p.CreationDate}`]), check.ownRuntimeUnverifiable ? basename(process.execPath) : undefined);
+        + `if ($p) {$p.Name + '|' + $p.CreationDate}`]), check.ownRuntimeUnverifiable === true);
     }
   } catch {}
   return null;
