@@ -534,6 +534,7 @@ for (const disposition of ['complete', 'package-pending', 'foreign-recipient', '
       withOnboardingStage: async (_stage: string, _workspace: string, _command: string, operation: () => Promise<unknown>) => operation(),
       withRelayStartupMutation: async (operation: () => Promise<unknown>) => operation(),
       relayAutostartStatus: async () => ({state: 'disabled', backend: null}),
+      discardUnfinishedRelayStartup: async () => false,
       enableRelayAutostart: async () => effect('startup', {state: 'enabled', backend: 'systemd-user'}),
       verifyAgentFabricSkillInstallation: async () => effect('skill', {ready: true}),
       startRelayDaemon: async () => effect('relay', {state: 'running', probe: {connected: true}}),

@@ -98,6 +98,7 @@ function bootstrapDependencies(onboarding: Onboarding) {
     dharmaHome: () => '/fixture-home',
     VERSION: '0.2.102',
     relayAutostartStatus: async () => ({ state: 'disabled', backend: null }),
+    discardUnfinishedRelayStartup: async () => false,
     enableRelayAutostart: async () => { await record('autostart'); return { state: 'enabled', backend: 'systemd-user' }; },
     withRelayStartupMutation: async (operation: () => Promise<unknown>) => {
       await record('startup_lock'); return operation();
@@ -801,8 +802,6 @@ async function resumeOverRegistration(t: test.TestContext, seeded: {version: str
     launcher: '/fixtures/repo/.dharma/bin/dharma', policy: resolve(workspace, '.dharma', 'approved-policy.json')});
   manager.answers = seeded.manager; commands.length = 0;
   const f = await resumeFixture();
-  const discard = Reflect.get(startup, 'discardUnfinishedRelayStartup') as
-    ((options: RelayAutostartOptions & {version: string}) => Promise<boolean>) | undefined;
   const messages: string[] = [];
   Object.assign(f.dependencies, {
     VERSION: '0.2.239', dharmaHome: () => home,
@@ -810,7 +809,8 @@ async function resumeOverRegistration(t: test.TestContext, seeded: {version: str
     relayAutostartStatus: async (options: RelayAutostartOptions) => startup.relayAutostartStatus({...options, ...isolated}),
     inspectOwnedRelayAutostart: async (options: RelayAutostartOptions, inspection: {allowLegacy?: boolean}) =>
       startup.inspectOwnedRelayAutostart({...options, ...isolated}, inspection),
-    discardUnfinishedRelayStartup: discard && (async (options: RelayAutostartOptions & {version: string}) => discard({...options, ...isolated})),
+    discardUnfinishedRelayStartup: async (options: RelayAutostartOptions & {version: string}) =>
+      startup.discardUnfinishedRelayStartup({...options, ...isolated}),
     enableRelayAutostart: async (options: Parameters<typeof startup.enableRelayAutostart>[0]) => {
       f.calls.push('autostart'); return startup.enableRelayAutostart({...options, ...isolated});
     },

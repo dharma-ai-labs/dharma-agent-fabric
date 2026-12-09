@@ -99,6 +99,7 @@ async function fixture(options: {host?: boolean; sourceClaim?: boolean; noRelay?
       if (options.previousVersion) return {state: 'enabled', backend: 'systemd-user', version: options.previousVersion};
       return {state: 'disabled', backend: null};
     },
+    discardUnfinishedRelayStartup: async () => false,
     inspectOwnedRelayAutostart: async () => ({workspace, policy: policyPath, version: options.previousVersion}),
     readDeviceConfig: async () => ({organizationId: 'org_demo', deviceId: 'device'}),
     registry: async () => [{workspaceId: 'workspace', organizationId: 'org_demo', path: workspace}],
