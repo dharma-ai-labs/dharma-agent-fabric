@@ -13,6 +13,15 @@ test('help preserves named-session, signing and transport recovery command surfa
   }
 });
 
+test('help lists handoffs dispatch and says repository questions need another device', () => {
+  assert.ok(CLI_USAGE.includes('|handoffs dispatch|'));
+  const note = CLI_USAGE.split('\n\n').find(section => section.startsWith('Asking another agent:'));
+  assert.ok(note);
+  assert.match(note, /repositories ask reaches only an endpoint on another device/);
+  assert.match(note, /role-discover --workspace-id <workspace> without --category/);
+  assert.match(note, /same device, use handoffs dispatch --confirm --body-file <handoff\.json>/);
+});
+
 test('shipped CLI instructions describe the bounded exact-work audit', async () => {
   const readme = await readFile(new URL('../README.md', import.meta.url), 'utf8');
   assert.match(readme, /sessions audit --name NAME --workspace-id WORKSPACE_UUID --work-id WORK_UUID/);
