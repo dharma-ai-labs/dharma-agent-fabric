@@ -515,9 +515,11 @@ export async function discardUnfinishedRelayStartup(options: RelayAutostartOptio
   if (registration?.backend !== 'systemd-user' || registration.policy === null || registration.version === options.version) return false;
   const stat = await lstat(unitPath(options.userHome || homedir())).catch(() => null);
   if (!stat?.isFile() || stat.isSymbolicLink() || stat.size > 32_768 || !await ownsStartupFile(options, registration, true)) return false;
-  // Only a running relay writes here.
-  if (await lstat(join(options.home, 'relay', 'repositories'))
-    .then(() => true, (error: NodeJS.ErrnoException) => error.code !== 'ENOENT')) return false;
+  // Only a running relay writes these; releases up to 0.2.119 wrote just the second one.
+  for (const record of ['repositories', 'last-successful-poll.json']) {
+    if (await lstat(join(options.home, 'relay', record))
+      .then(() => true, (error: NodeJS.ErrnoException) => error.code !== 'ENOENT')) return false;
+  }
   return discardUnfinishedLinuxRegistration(options);
 }
 
