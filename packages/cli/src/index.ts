@@ -6429,8 +6429,10 @@ async function registerWorkspaceBeforeRepositoryBind(
   if (!providers.some(provider => provider.taskExecution !== 'unavailable')) {
     const names = providers.map(provider => provider.provider).join(', ') || 'no provider';
     throw new Error(`repository_connect_provider_unavailable: ${names} cannot take tasks on this device; its executable `
-      + 'was not found on PATH or failed the PATH protection check. Run `dharma status` in a terminal where the '
-      + 'coding agent runs, fix what it reports, then run `dharma onboard --resume` with the same options.');
+      + 'was not found on PATH or failed the PATH protection check. The workspace is registered and no repository was '
+      + 'connected. After the provider is reachable, a portal setup resumes with `dharma bootstrap --resume --complete '
+      + `--portal-url ${fabric.config.hqUrl} --organization-id ${item.organizationId} --workspace . `
+      + `--policy-revision ${policyRevision}\`; any other connect reruns its own command.`);
   }
   const canonical = reconcileWorkspaceRegistration(await registry(), item, synchronized);
   const registered = await bindRepositoryAgent(fabric, canonical);

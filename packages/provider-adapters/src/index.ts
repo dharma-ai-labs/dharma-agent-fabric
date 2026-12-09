@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
+import { existsSync, realpathSync } from 'node:fs';
 import { access, mkdtemp, open, readFile, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -166,7 +167,16 @@ function codexNpmBinDirectory(packageRoot: string | undefined): string | null {
   const scope = dirname(packageRoot), modules = dirname(scope), lib = dirname(modules);
   if (basename(packageRoot) !== 'codex' || basename(scope) !== '@openai' || basename(modules) !== 'node_modules'
     || basename(lib) !== 'lib') return null;
-  return join(dirname(lib), 'bin');
+  const bin = join(dirname(lib), 'bin');
+  // An nvm, fnm or asdf prefix holds its own node, which runs that codex. The Linux launcher accepts a codex only
+  // beside the node that runs the CLI, so such a prefix is used only when its node is this process's node.
+  const prefixNode = join(bin, 'node');
+  try {
+    if (existsSync(prefixNode) && realpathSync(prefixNode) !== realpathSync(process.execPath)) return null;
+  } catch {
+    return null;
+  }
+  return bin;
 }
 
 export function providerProcessEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
