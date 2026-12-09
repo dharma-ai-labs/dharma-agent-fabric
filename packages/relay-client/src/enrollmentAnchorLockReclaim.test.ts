@@ -149,9 +149,9 @@ test('a fresh marker of a live PID is waited for without asking the OS for a sta
   assert.deepEqual(await fs.readdir(f.root), ['anchor.lock.recovery']);
 });
 
-test('a reclaim waits for another live reclaim and reports a guard left by a stopped one', async t => {
+test('a reclaim waits for a live guard, removes a guard whose owner is gone, and keeps one it cannot read', async t => {
   for (const [guardOwner, expected] of [[String(process.pid), /connection_anchor_busy/],
-    ['2147483647', /connection_anchor_recovery_required/]] as const) {
+    ['not-a-pid', /connection_anchor_recovery_required/]] as const) {
     const f = await fixture(t);
     await fs.writeFile(f.path + '.recovery', '2147483647\n');
     await fs.writeFile(f.path + '.reclaim', guardOwner + '\n');
@@ -164,6 +164,16 @@ test('a reclaim waits for another live reclaim and reports a guard left by a sto
     assert.equal(await fs.readFile(f.path + '.reclaim', 'utf8'), guardOwner + '\n');
     assert.deepEqual((await fs.readdir(f.root)).sort(), ['anchor.lock.reclaim', 'anchor.lock.recovery']);
   }
+  // A guard left by a process that crashed mid-reclaim: removed, then the mutex is reclaimed and the lock taken.
+  const f = await fixture(t);
+  await fs.writeFile(f.path + '.recovery', '2147483647\n');
+  await fs.writeFile(f.path + '.reclaim', '2147483646\n');
+  const events: AnchorLockReclaim[] = [];
+  const release = await acquireEnrollmentAnchorLock(f.path, undefined, 2000, {onReclaim: event => {events.push(event);}});
+  await release();
+  assert.deepEqual(events.map(event => [event.marker, event.reason, event.ownerPid, event.trigger]), [
+    ['guard', 'owner_not_running', 2147483646, 'start'], ['recovery', 'owner_not_running', 2147483647, 'start']]);
+  assert.deepEqual(await fs.readdir(f.root), []);
 });
 
 test('relay stop reclaims only the recovery mutexes and reclaim guards of the processes it stopped', async t => {
@@ -255,7 +265,7 @@ test('the reclaim record matches its schema and holds no path', async t => {
   for (const leak of [f.root, tmpdir(), '/', '\\']) assert.ok(!line.includes(leak), leak);
   // A path, error text or extra field is refused.
   for (const override of [{lock: f.path}, {lock: '../anchor.lock'}, {error: 'EACCES: permission denied'},
-    {marker: 'guard', trigger: 'start'}, {ownerPid: 0}]) {
+    {marker: 'guard'}, {ownerPid: 0}]) {
     assert.equal(validate({...record, ...override}), false, JSON.stringify(override));
   }
 });

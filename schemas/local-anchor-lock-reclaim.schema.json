@@ -20,5 +20,5 @@
     "candidates": {"type": "integer", "minimum": 1}
   },
   "if": {"properties": {"marker": {"const": "guard"}}},
-  "then": {"properties": {"trigger": {"const": "stop"}, "candidates": false}}
+  "then": {"properties": {"candidates": false}}
 }

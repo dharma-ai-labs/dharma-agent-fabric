@@ -236,7 +236,7 @@ export interface AnchorLockReclaim {
   at: string;
   /** The lock's file name only. */
   lock: string;
-  /** recovery: <lock>.recovery. guard: <lock>.reclaim, removed only by `relay stop` for a process it stopped. */
+  /** recovery: the mutex <lock>.recovery. guard: <lock>.reclaim, held while a recovery mutex is reclaimed. */
   marker: 'recovery' | 'guard';
   reason: AnchorLockReclaimReason;
   ownerPid: number;
@@ -363,8 +363,9 @@ const reclaimEvent = (lockPath: string, marker: 'recovery' | 'guard', reason: An
 // Every remover of a recovery mutex other than its own owner holds <lock>.reclaim, a hard link of a flushed file
 // that holds the remover's PID. Under the guard the mutex must still be the same file (device, inode, mtime) with
 // the same PID, so the file renamed away is the one proven dead. Changes nothing and returns undefined when the
-// mutex is gone or replaced, or another live reclaim holds the guard. A guard whose owner is gone is preserved
-// and reported as connection_anchor_recovery_required; `relay stop` removes one left by a process it stopped.
+// mutex is gone or replaced, or another live reclaim holds the guard. A guard whose owner is gone (not running,
+// or a reused PID once the guard is old) is removed instead, and that is recorded too; a guard whose contents
+// cannot be a PID is preserved and reported as connection_anchor_recovery_required.
 async function reclaimRecoveryMarker(input: {
   lockPath: string; guardSource: string; marker: Marker;
   reason: AnchorLockReclaimReason; trigger: 'start' | 'stop'; step: Step; options: AnchorLockReclaimOptions;
@@ -377,14 +378,22 @@ async function reclaimRecoveryMarker(input: {
     try {await step(async () => {await link(input.guardSource, guard); linked = true;});}
     catch (error) {
       if (linked || (error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      let holder: Awaited<ReturnType<typeof fileMarker>>;
-      try {holder = await step(() => fileMarker(guard));}
-      catch (readError) {if (missing(readError)) return undefined; throw readError;}
+      const holder = await step(() => fileMarker(guard))
+        .catch(readError => {if (missing(readError)) return undefined; throw readError;});
+      if (!holder) return undefined;
       const pid = pidText(holder.text);
-      // A live reclaim holds the guard for a few file operations: wait for it.
-      if (pid !== undefined && !notRunning(pid) && (Date.now() - holder.changedAt < (input.options.reuseCheckAgeMs ?? REUSE_CHECK_AGE_MS)
-        || !await step(() => ownerPidReused(pid, holder.writtenAt, input.options)))) return undefined;
-      throw Error('connection_anchor_recovery_required');
+      // Contents that cannot be a PID were not written by a reclaim: leave them for the owner.
+      if (pid === undefined) throw Error('connection_anchor_recovery_required');
+      const stale: AnchorLockReclaimReason | undefined = notRunning(pid) ? 'owner_not_running'
+        : Date.now() - holder.changedAt >= (input.options.reuseCheckAgeMs ?? REUSE_CHECK_AGE_MS)
+          && await step(() => ownerPidReused(pid, holder.writtenAt, input.options)) ? 'owner_pid_reused' : undefined;
+      // A live reclaim holds the guard for a few file operations: wait for it. A guard whose owner is gone is
+      // removed, and the caller tries again after its pause.
+      if (stale && await step(() => reclaimDeadGuard(lockPath, holder))) {
+        await recordReclaim(directory, reclaimEvent(lockPath, 'guard', stale, {pid, writtenAt: holder.writtenAt},
+          input.trigger), input.options);
+      }
+      return undefined;
     }
     let current: Awaited<ReturnType<typeof fileMarker>>;
     try {current = await step(() => fileMarker(recovery));}
@@ -426,9 +435,9 @@ async function reclaimRecoveryMarker(input: {
   return event;
 }
 
-// Removes a <lock>.reclaim guard left by a stopped process. Renamed first, then checked, so a guard taken by a
-// live reclaim in between is put back rather than removed.
-async function reclaimStoppedGuard(lockPath: string, guard: Identity & {mtimeNs: bigint}) {
+// Removes a <lock>.reclaim guard whose owner is gone. Renamed first, then checked, so a guard taken by a live
+// reclaim in between is put back rather than removed.
+async function reclaimDeadGuard(lockPath: string, guard: Identity & {mtimeNs: bigint}) {
   const quarantine = `${lockPath}.reclaim.dead.${randomUUID()}`;
   try {await rename(lockPath + '.reclaim', quarantine);}
   catch (error) {if (missing(error)) return false; throw error;}
@@ -479,7 +488,7 @@ export async function reclaimStoppedOwnerMarkers(directories: string[], pids: nu
         const reason = await gone(pid, file.writtenAt);
         if (!reason) continue;
         if (kind === 'guard') {
-          if (!await reclaimStoppedGuard(lockPath, file)) continue;
+          if (!await reclaimDeadGuard(lockPath, file)) continue;
           const event = reclaimEvent(lockPath, 'guard', reason, {pid, writtenAt: file.writtenAt}, 'stop');
           await recordReclaim(directory, event, options);
           reclaims.push(event);
