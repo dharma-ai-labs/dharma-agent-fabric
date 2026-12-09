@@ -66,7 +66,8 @@ export function relayOpenFailureRemedy(code: unknown, platform: NodeJS.Platform 
     case 'connection_anchor_lock_unavailable':
       return 'The device enrollment lock cannot be checked. Close other Dharma relays for this user; the relay retries on its own.';
     // An ownerless primary lock is quarantined on its own (#417). These stops are a lock that is not a regular file, a lock
-    // folder that is not private, or an abandoned recovery mutex: the relay never reclaims them, so this asks for the owner
+    // folder that is not private, or a recovery mutex whose owner cannot be proven stopped (one that can is reclaimed
+    // on its own): the relay never reclaims these, so this asks for the owner
     // and grants no destructive step.
     case 'connection_anchor_lock_invalid':
     case 'connection_anchor_recovery_required': return LOCK_RECONCILIATION_REMEDY;

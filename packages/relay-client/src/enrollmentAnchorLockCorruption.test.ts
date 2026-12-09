@@ -52,7 +52,7 @@ async function compiledAcquire(context: Record<string, unknown>) {
     compilerOptions: {target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.None},
   }).outputText;
   return runInNewContext(compiled + '\nacquireEnrollmentAnchorLock',
-    {...fs, dirname, randomUUID, process, Date, setTimeout, Error, ...context}) as typeof acquireEnrollmentAnchorLock;
+    {...fs, dirname, randomUUID, process, Date, setTimeout, Error, heldPrimaryLocks: new Set<string>(), ...context}) as typeof acquireEnrollmentAnchorLock;
 }
 // A holder that proves at release time that nothing evicted it.
 const holderScript = `import {acquireEnrollmentAnchorLock} from ${JSON.stringify(moduleUrl)};

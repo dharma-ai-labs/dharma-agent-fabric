@@ -23,6 +23,7 @@ import {
   isDefinitiveAgentFabricRejection, recoverDeviceEnrollmentConsistency,
   loadOrganizationApiToken, redeemBootstrapGrant, claimSetupReference, setupClaimSourceRegistration, setupClaimFailureMessage, saveDeviceConfig, saveDeviceEnrollmentAnchor,
   saveOrganizationApiToken, saveDeviceConnectionPreference, type DeviceConfig, type DeviceTelemetryOptions, type SecureSecretStore,
+  reclaimStoppedRelayLockMarkers,
 } from '@dharma-ai-labs/agent-fabric-relay-client';
 import {
   AgentFabricClient as AgentFabricApiClient,
@@ -2774,6 +2775,18 @@ async function qualifyCodexSetupChildRequest(request: Readonly<LocalCodexSetupSe
   } catch {return false;}
 }
 
+// Each reclaim is recorded by the lock module (stderr and the lock folder's reclaims.log). A failure here does not
+// undo the stop: the next start reclaims any marker whose owner it can prove gone.
+async function reclaimStoppedRelayMarkers(pids: number[]) {
+  if (!pids.length) return;
+  try { await reclaimStoppedRelayLockMarkers(pids); }
+  catch (error) {
+    const code = error instanceof Error && /^connection_[a-z_]+$/.test(error.message) ? error.message
+      : (error as NodeJS.ErrnoException)?.code ?? 'unknown';
+    process.stderr.write(`${JSON.stringify({ event: 'anchor_lock_stop_reclaim_failed', code })}\n`);
+  }
+}
+
 async function relayStop(): Promise<Output> {
   const home = dharmaHome();
   const supervisor = await relaySupervisorProcessState(home);
@@ -2781,10 +2794,19 @@ async function relayStop(): Promise<Output> {
   if (supervisor === 'unknown' || relay === 'unknown') {
     throw new Error('Relay process state is unknown; refusing to signal an unverified process.');
   }
+  // On Windows SIGTERM ends a process at once, so a relay can stop inside its lock's recovery-mutex window.
+  // Once both processes are confirmed stopped, the markers they left are reclaimed here, not at the next start.
+  const stoppedPids: number[] = [];
+  for (const [name, state] of [['supervisor', supervisor], ['relay', relay]] as const) {
+    if (state !== 'running') continue;
+    const pid = Number((await readFile(resolve(home, 'relay', `${name}.pid`), 'utf8').catch(() => '')).trim());
+    if (Number.isSafeInteger(pid) && pid > 0) stoppedPids.push(pid);
+  }
   const signalProcess = async (name: 'supervisor' | 'relay') => {
     const pidPath = resolve(home, 'relay', `${name}.pid`);
     const pid = Number((await readFile(pidPath, 'utf8')).trim());
     if (!Number.isSafeInteger(pid) || pid < 1) throw new Error('Relay process identifier is invalid.');
+    if (!stoppedPids.includes(pid)) stoppedPids.push(pid);
     try { process.kill(pid, 'SIGTERM'); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
   };
@@ -2805,6 +2827,7 @@ async function relayStop(): Promise<Output> {
       receiverSignaled = true;
     }
     if (currentSupervisor === 'stopped' && currentRelay === 'stopped') {
+      await reclaimStoppedRelayMarkers(stoppedPids);
       return { ok: true, stopped: true, vaultPreserved: true };
     }
     if (attempt < 119) await new Promise(resolveWait => setTimeout(resolveWait, 1_000));
