@@ -265,7 +265,10 @@ test('the reclaim record matches its schema and holds no path', async t => {
   for (const leak of [f.root, tmpdir(), '/', '\\']) assert.ok(!line.includes(leak), leak);
   // A path, error text or extra field is refused.
   for (const override of [{lock: f.path}, {lock: '../anchor.lock'}, {error: 'EACCES: permission denied'},
-    {marker: 'guard'}, {ownerPid: 0}]) {
+    {marker: 'guard'}, {marker: 'primary'}, {ownerPid: 0}]) {
     assert.equal(validate({...record, ...override}), false, JSON.stringify(override));
   }
+  // A primary lock taken over from a reused PID carries no candidates.
+  const {candidates: _candidates, ...withoutCandidates} = record;
+  assert.ok(validate({...withoutCandidates, marker: 'primary', reason: 'owner_pid_reused'}), JSON.stringify(validate.errors));
 });

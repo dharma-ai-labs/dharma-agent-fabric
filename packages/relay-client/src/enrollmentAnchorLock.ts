@@ -17,6 +17,8 @@ export interface EnrollmentAnchorLockRelease {
 // so two reclaimers never act on one mutex (see reclaimRecoveryMarker). A mutex
 // whose contents are not a PID, or whose owner may still be running, is preserved
 // for explicit recovery.
+// On Windows a primary lock whose PID this user cannot open counts as dead only when
+// that process started after the lock was written (see primaryPidReused).
 // Owner contents are flushed before publication, so a live owner's file always
 // holds its PID. Contents that cannot be a PID have no owner and count as dead,
 // so they are quarantined under the mutex like any dead owner (#417), including
@@ -99,8 +101,9 @@ export async function acquireEnrollmentAnchorLock(
     await link(candidate, path);
     owned.set(path, owned.get(candidate)!);
   });
-  // recovery: on Windows a PID this user cannot open (EPERM) still has a process, which may be a reused PID.
-  const owner = async (path: string, recovery = false) => {
+  // On Windows a PID this user cannot open (EPERM) still has a process, which may have taken the PID after the
+  // owner died: alive, but unopenable, so the caller may check its start time.
+  const owner = async (path: string) => {
     let identity: Owned, text: string;
     try {
       identity = await step(() => metadata(path));
@@ -112,27 +115,42 @@ export async function acquireEnrollmentAnchorLock(
       throw error;
     }
     // process.kill refuses anything above this range, so no such owner can be checked.
-    if (!/^[1-9][0-9]*$/.test(text) || Number(text) > 0x7fffffff) return {identity, alive: false, pid: undefined};
-    let alive = true;
+    if (!/^[1-9][0-9]*$/.test(text) || Number(text) > 0x7fffffff) {
+      return {identity, alive: false, pid: undefined, unopenable: false};
+    }
+    let alive = true, unopenable = false;
     try {await step(async () => {process.kill(Number(text), 0);});}
     catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (!(recovery && process.platform === 'win32' && code === 'EPERM')) {
-        if (code !== 'ESRCH') throw error;
-        alive = false;
-      }
+      if (process.platform === 'win32' && code === 'EPERM') unopenable = true;
+      else if (code === 'ESRCH') alive = false;
+      else throw error;
     }
-    return {identity, alive, pid: Number(text)};
+    return {identity, alive, pid: Number(text), unopenable};
   };
   // undefined means the path is absent. null still means ownership is unknown.
-  const inspect = async (path: string, recovery = false) => {
-    try {return await owner(path, recovery);}
+  const inspect = async (path: string) => {
+    try {return await owner(path);}
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       return undefined;
     }
   };
   const pause = () => step(() => new Promise<void>(accept => setTimeout(accept, 25)));
+  // A primary whose PID this user cannot open counts as dead only when that process started after the lock was
+  // written. The start time is read before the mutex, once per lock file, and only for a lock old enough that its
+  // owner would have finished with it; under the mutex only this verdict is looked up, so nothing is spawned there.
+  const reusedPrimary = new Map<string, boolean>();
+  const primaryKey = (identity: Owned) => `${identity.dev}:${identity.ino}:${identity.mtimeNs}`;
+  const primaryPidReused = async (holder: {identity: Owned; pid?: number; unopenable: boolean}) => {
+    if (!holder.unopenable || holder.pid === undefined) return false;
+    const key = primaryKey(holder.identity);
+    if (!reusedPrimary.has(key)) {
+      if (Date.now() - holder.identity.changedAt! < reuseCheckAgeMs) return false;
+      reusedPrimary.set(key, await step(() => ownerPidReused(holder.pid!, holder.identity.writtenAt!, options)));
+    }
+    return reusedPrimary.get(key)!;
+  };
   const flushFolder = () => step(async () => {
     if (process.platform === 'win32') return;
     try {
@@ -154,7 +172,7 @@ export async function acquireEnrollmentAnchorLock(
       // stale answer costs one more retry, and the owner is inspected again under
       // the mutex before anything is published or quarantined.
       const holder = await inspect(lockPath);
-      if (holder === null || holder?.alive) {await pause(); continue;}
+      if (holder === null || holder?.alive && !await primaryPidReused(holder)) {await pause(); continue;}
       // Every primary publication participates in this mutex. An exiting owner
       // may release its primary during inspection, but no replacement can publish
       // until the inspector releases the mutex.
@@ -163,7 +181,7 @@ export async function acquireEnrollmentAnchorLock(
       try {await publish(candidate, recovery); recovering = true;}
       catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        const current = await inspect(recovery, true);
+        const current = await inspect(recovery);
         if (current?.pid !== undefined) {
           let reason: AnchorLockReclaimReason | undefined = current.alive ? undefined : 'owner_not_running';
           const key = `${current.identity.dev}:${current.identity.ino}`;
@@ -179,7 +197,7 @@ export async function acquireEnrollmentAnchorLock(
         } else if (current && !current.alive) throw Error('connection_anchor_recovery_required');
       }
       if (recovering) {
-        let published = false;
+        let published = false, reclaimed: AnchorLockReclaim | undefined;
         try {
           try {
             await publish(candidate, lockPath);
@@ -189,19 +207,27 @@ export async function acquireEnrollmentAnchorLock(
             if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
           }
           const current = published ? undefined : await inspect(lockPath);
-          if (current && !current.alive) {
+          const reused = current?.alive === true && current.unopenable && current.pid !== undefined
+            && reusedPrimary.get(primaryKey(current.identity)) === true;
+          if (current && (!current.alive || reused)) {
             const quarantine = `${lockPath}.dead.${randomUUID()}`;
             try {
               await step(async () => {
                 await rename(lockPath, quarantine);
                 owned.set(quarantine, current.identity);
               });
+              if (reused) reclaimed = reclaimEvent(lockPath, 'primary', 'owner_pid_reused',
+                {pid: current.pid!, writtenAt: current.identity.writtenAt!}, 'start');
               await cleanup(quarantine);
             } catch (error) {
               if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
             }
           }
-        } finally {await cleanup(recovery);}
+        } finally {
+          // Recorded once the mutex cleanup has run, and also when a cleanup failed: the lock was already moved away.
+          try {await cleanup(recovery);}
+          finally {if (reclaimed) await recordReclaim(directory, reclaimed, options);}
+        }
         if (published) {
           await flushFolder();
           let released: Promise<void> | undefined;
@@ -236,8 +262,9 @@ export interface AnchorLockReclaim {
   at: string;
   /** The lock's file name only. */
   lock: string;
-  /** recovery: the mutex <lock>.recovery. guard: <lock>.reclaim, held while a recovery mutex is reclaimed. */
-  marker: 'recovery' | 'guard';
+  /** recovery: the mutex <lock>.recovery. guard: <lock>.reclaim, held while a recovery mutex is reclaimed.
+   * primary: the lock itself, when its PID now names a process this user cannot open that started after it. */
+  marker: 'recovery' | 'guard' | 'primary';
   reason: AnchorLockReclaimReason;
   ownerPid: number;
   markerWrittenAt: string;
@@ -353,7 +380,7 @@ const notRunning = (pid: number) => {
   try {process.kill(pid, 0); return false;}
   catch (error) {return (error as NodeJS.ErrnoException).code === 'ESRCH';}
 };
-const reclaimEvent = (lockPath: string, marker: 'recovery' | 'guard', reason: AnchorLockReclaimReason,
+const reclaimEvent = (lockPath: string, marker: AnchorLockReclaim['marker'], reason: AnchorLockReclaimReason,
   owner: {pid: number; writtenAt: number}, trigger: 'start' | 'stop'): AnchorLockReclaim => ({
   schema: 'dharma.local-anchor-lock-reclaim/v1', event: 'anchor_lock_marker_reclaimed', at: new Date().toISOString(),
   lock: basename(lockPath), marker, reason, ownerPid: owner.pid, markerWrittenAt: new Date(owner.writtenAt).toISOString(),
