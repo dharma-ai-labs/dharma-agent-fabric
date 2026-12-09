@@ -8,7 +8,8 @@ import {resolve} from 'node:path';
 import test from 'node:test';
 import {Ajv2020} from 'ajv/dist/2020.js';
 import type {FormatsPlugin} from 'ajv-formats';
-import {acquireEnrollmentAnchorLock, parseLinuxProcessStart, parseMacProcessStart, parseWindowsProcessStart,
+import {acquireEnrollmentAnchorLock, parseLinuxProcessStart, parseMacProcessStart, parseWindowsProcessRecord,
+  parseWindowsProcessStart,
   processStartedAt, reclaimStoppedOwnerMarkers, type AnchorLockReclaim} from './enrollmentAnchorLock.js';
 
 async function fixture(t: {after(fn: () => Promise<void>): void}) {
@@ -245,6 +246,13 @@ test('each OS start-time answer is parsed exactly, and anything else is no answe
   assert.equal(parseWindowsProcessStart('20261209071057.123456-300'), Date.UTC(2026, 11, 9, 12, 10, 57, 123));
   for (const text of ['', '20261209071057+000', '2026-12-09T07:10:57Z', '20261209071057.123456+0000']) {
     assert.equal(parseWindowsProcessStart(text), null, text);
+  }
+  // A process running this runtime, such as an elevated owner of ours this user cannot open, gets no start time.
+  assert.equal(parseWindowsProcessRecord('svchost.exe|20261209071057.123456-300\r\n', 'node.exe'),
+    Date.UTC(2026, 11, 9, 12, 10, 57, 123));
+  for (const text of ['node.exe|20261209071057.123456-300', 'NODE.EXE|20261209071057.123456-300', '',
+    '20261209071057.123456-300', '|20261209071057.123456-300', 'a.exe|b|20261209071057.123456-300']) {
+    assert.equal(parseWindowsProcessRecord(text, 'node.exe'), null, text);
   }
 });
 

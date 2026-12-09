@@ -316,6 +316,14 @@ export function parseWindowsProcessStart(text: string): number | null {
   return local - (match[8] === '-' ? -1 : 1) * Number(match[9]) * 60_000;
 }
 
+/** Windows: "<image name>|<CreationDate>". A process running this same runtime gets no start time here: an
+ * unopenable one is more likely an owner of ours running elevated than a process that took a dead owner's PID. */
+export function parseWindowsProcessRecord(text: string, runtime: string): number | null {
+  const [name, created, ...rest] = text.trim().split('|');
+  if (!name || created === undefined || rest.length || name.toLowerCase() === runtime.toLowerCase()) return null;
+  return parseWindowsProcessStart(created);
+}
+
 function output(file: string, args: string[], env?: Record<string, string>) {
   return new Promise<string>((accept, reject) => execFile(file, args,
     {timeout: 10_000, windowsHide: true, env: env ? {...process.env, ...env} : process.env},
@@ -336,8 +344,9 @@ export async function processStartedAt(pid: number): Promise<number | null> {
     if (process.platform === 'win32') {
       // WMI answers for processes this user cannot open, and its datetime carries the offset, so no DST guess.
       const shell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-      return parseWindowsProcessStart(await output(shell, ['-NoProfile', '-NonInteractive', '-Command',
-        `(Get-WmiObject Win32_Process -Filter 'ProcessId=${pid}' -Property CreationDate).CreationDate`]));
+      return parseWindowsProcessRecord(await output(shell, ['-NoProfile', '-NonInteractive', '-Command',
+        `$p = Get-WmiObject Win32_Process -Filter 'ProcessId=${pid}' -Property Name,CreationDate; `
+        + `if ($p) {$p.Name + '|' + $p.CreationDate}`]), basename(process.execPath));
     }
   } catch {}
   return null;
