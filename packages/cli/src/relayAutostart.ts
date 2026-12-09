@@ -380,7 +380,8 @@ export async function assertRelayStartupOwnership(options: RelayAutostartOptions
     || !registration || !await ownsStartupFile(options, registration, true)) {
     throw new Error('autostart_conflict: the user startup entry is not owned by this enrollment.');
   }
-  if (options.version && registration.policy !== null && registration.version !== options.version) {
+  if (options.version && registration.policy !== null && registration.version !== options.version
+    && !await discardUnfinishedLinuxRegistration(options)) {
     throw new Error('relay_runtime_upgrade_required: upgrade the existing startup anchor before connecting another repository.');
   }
   await assertWslHostPreflight(options);
@@ -478,12 +479,30 @@ export async function relayAutostartStatus(options: RelayAutostartOptions): Prom
   }
 }
 
-/** Read-only: the same manager call daemon-reload needs. Its output is never kept. */
+/** Read-only: the same manager call daemon-reload needs. Its output and error text are never kept. */
 async function assertSystemdUserManager(run: Runner) {
   try { await run('systemctl', ['--user', 'show-environment']); }
   catch {
-    throw new Error('systemd_user_unavailable: the systemd user manager did not answer; no startup entry was written.');
+    throw new Error('systemd_user_unavailable: the systemd user manager did not answer; no startup entry was written.',
+      {cause: new Error('setup_runtime_startup_unconfirmed')});
   }
+}
+
+// Releases before this check wrote the unit and receipt, then ran daemon-reload. Where no
+// user manager answered, that failed before `systemctl --user enable`, so the owned unit was
+// never linked and can never run, yet it blocks every later setup. Remove exactly those two
+// files. An enabled unit is kept: its manager may answer in another session (su, sudo).
+async function discardUnfinishedLinuxRegistration(options: RelayAutostartOptions): Promise<boolean> {
+  const userHome = options.userHome || homedir();
+  const wanted = join(userHome, '.config', 'systemd', 'user', 'default.target.wants', UNIT_NAME);
+  if (await lstat(wanted).then(() => true, (error: NodeJS.ErrnoException) => error.code !== 'ENOENT')) return false;
+  try {
+    await assertSystemdUserManager(options.run || defaultRunner);
+    return false;
+  } catch { /* No manager answers: the unit was never loaded. */ }
+  await rm(unitPath(userHome), { force: true });
+  await rm(registrationPath(options.home), { force: true });
+  return true;
 }
 
 export async function enableRelayAutostart(options: RelayAutostartOptions & {
