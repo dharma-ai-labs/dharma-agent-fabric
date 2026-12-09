@@ -53,15 +53,18 @@ export async function askRepositoryRoleQuestion(input: {
   const observed = await discoverRepositoryRoleMetadata(input.transport, input.scope, input.category);
   const discovery = observed.discovery as { peers: Array<{ endpointId: string; workspaceId: string; provider: string }> } | null;
   requireFact(discovery);
-  const peers = discovery.peers.filter(peer => peer.endpointId !== input.scope.endpointId);
+  // Every endpoint of this workspace is on this device, and HQ refuses a question to the sending device.
+  const isLocal = (peer: { endpointId: string; workspaceId: string }) => peer.endpointId === input.scope.endpointId
+    || peer.workspaceId === input.scope.workspaceId;
+  const peers = discovery.peers.filter(peer => !isLocal(peer));
   const target = input.targetEndpointId
     ? peers.find(peer => peer.endpointId === input.targetEndpointId)
     : peers.sort((left, right) => left.endpointId.localeCompare(right.endpointId))[0];
   if (!target) {
-    // A workspace acts as its one recorded endpoint, whichever local agent runs the command.
     const otherDevice = 'Repository questions go to an endpoint on another device; `dharma --help` names the route to another agent on this device.';
-    if (input.targetEndpointId === input.scope.endpointId) {
-      notSent(`the target is this workspace's own registered endpoint. ${otherDevice}`);
+    if (input.targetEndpointId === input.scope.endpointId
+      || discovery.peers.some(peer => peer.endpointId === input.targetEndpointId && isLocal(peer))) {
+      notSent(`the target endpoint is in this workspace. ${otherDevice}`);
     }
     notSent(`${input.targetEndpointId ? 'the target endpoint does not list' : 'no other endpoint on this repository lists'} `
       + `category "${input.category}". Run \`dharma repositories role-discover --workspace-id ${input.scope.workspaceId}\` `
