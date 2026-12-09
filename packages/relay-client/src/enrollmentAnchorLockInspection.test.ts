@@ -170,7 +170,8 @@ test('a Windows primary owner this user cannot open is taken over only when its 
       const options = {reuseCheckAgeMs: 0, onReclaim: (event: AnchorLockReclaim) => {events.push(event);},
         processStartedAt: async (pid: number, check?: {ownRuntimeUnverifiable?: boolean}) => {
           // An owner of ours running elevated is also one this user cannot open, so our runtime is no proof.
-          assert.deepEqual(check, {ownRuntimeUnverifiable: true});
+          // The flag object comes from the module's own vm context, so only its field is compared.
+          assert.equal(check?.ownRuntimeUnverifiable, true);
           asked.push(pid); return item.startedAt(written);
         }};
       if (item.takenOver) {
