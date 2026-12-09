@@ -900,8 +900,8 @@ test('repository onboarding never binds when signed workspace registration fails
 // A one-prompt setup that Codex ran through `bash -lc` registered codex with taskExecution unavailable, because the
 // login shell had dropped codex's npm prefix from PATH. HQ binds the repository endpoint only for a provider that can
 // take tasks, so the connect stopped with fabric_repository_connect_endpoint_required after the binding and branch
-// were made. When this run probed every provider for an unbound workspace and none can take tasks, HQ has nothing to
-// bind either, so the connect is not sent, and the error names the providers.
+// were made. When a connect with no provider selection probed every provider for an unbound workspace and none can
+// take tasks, HQ has nothing to bind either, so the connect is not sent, and the error names the providers.
 const EVERY_PROVIDER = ['codex', 'claude', 'agy', 'hermes'];
 const unavailable = (providerIds: string[] | null) =>
   (providerIds ?? EVERY_PROVIDER).map(provider => ({ provider, version: null, taskExecution: 'unavailable' }));
@@ -944,6 +944,7 @@ for (const [label, providerIds, recorded, binding] of [
   ['a recorded connect selection', null, ['codex'], {}],
   ['a workspace already bound to its repository', null, null,
     { repositoryBindingId: 'binding_fixture', endpointId: 'endpoint_fixture' }],
+  ['a workspace with a repository binding but no endpoint', null, null, { repositoryBindingId: 'binding_fixture' }],
 ] as const) {
   test(`repository onboarding still connects after ${label} when no probed provider can take tasks`, async () => {
     const calls: string[] = [];
@@ -966,6 +967,52 @@ for (const [label, providerIds, recorded, binding] of [
     assert.deepEqual(probedFor, [providerIds ? [...providerIds] : recorded ? [...recorded] : null]);
   });
 }
+
+// HQ may return the identity of an existing workspace for this device's route. The gate reads the binding of the
+// record the connect will actually bind, not the requested one.
+test('repository onboarding reads the binding from the reconciled workspace record before the gate', async () => {
+  const calls: string[] = [];
+  const requested = { workspaceId: 'workspace_requested', organizationId: 'org_fixture' };
+  const canonical = { workspaceId: 'workspace_canonical', organizationId: 'org_fixture',
+    repositoryBindingId: 'binding_fixture', endpointId: 'endpoint_fixture' };
+  await (await caller('registerWorkspaceBeforeRepositoryBind', {
+    registry: async () => [requested, canonical],
+    reconcileWorkspaceRegistration: () => canonical,
+    providerCapabilitiesForWorkspacePolicy: async (selected: string[] | null) => unavailable(selected),
+    syncWorkspacePolicy: async () => { calls.push('register_workspace'); return { ok: true }; },
+    bindRepositoryAgent: async (_fabric: unknown, item: unknown) => {
+      calls.push('bind_repository');
+      assert.equal(item, canonical);
+      return { ...canonical };
+    },
+  }))({ config: { hqUrl: 'https://portal.invalid' } }, requested, 'policy_fixture', null);
+  assert.deepEqual(calls, ['register_workspace', 'bind_repository']);
+});
+
+// When the connect goes ahead and nothing binds, HQ answers repository_connect_endpoint_required (422). A one-prompt
+// setup always selects its provider, so this is where it learns that the provider cannot take tasks: the CLI gives
+// the same provider-unavailable message and resume command as the gate, and passes every other error through.
+test('repository onboarding turns HQ repository_connect_endpoint_required into the provider-unavailable message', async () => {
+  const workspace = { workspaceId: 'workspace_fixture', organizationId: 'org_fixture' };
+  const run = async (failure: { serverCode: string; status: number; message: string }) =>
+    (await caller('registerWorkspaceBeforeRepositoryBind', {
+      registry: async () => [workspace],
+      reconcileWorkspaceRegistration: () => workspace,
+      providerCapabilitiesForWorkspacePolicy: async (selected: string[] | null) => unavailable(selected),
+      syncWorkspacePolicy: async () => ({ ok: true }),
+      bindRepositoryAgent: async () => { throw Object.assign(new Error(failure.message), failure); },
+    }))({ config: { hqUrl: 'https://portal.invalid' } }, workspace, 'policy_fixture', ['codex']);
+  await assert.rejects(run({ serverCode: 'repository_connect_endpoint_required', status: 422,
+    message: 'No coding agent registered on this device for this workspace can take tasks.' }), (error: Error) => {
+    assert.match(error.message, /^repository_connect_provider_unavailable: /);
+    assert.match(error.message, /\bcodex\b/);
+    assert.ok(error.message.includes('dharma bootstrap --resume --complete --portal-url https://portal.invalid '
+      + '--organization-id org_fixture --workspace . --policy-revision policy_fixture'), error.message);
+    return true;
+  });
+  await assert.rejects(run({ serverCode: 'repository_connect_busy', status: 409, message: 'busy' }),
+    (error: Error & { serverCode?: string }) => error.serverCode === 'repository_connect_busy' && error.message === 'busy');
+});
 
 test('repository onboarding registers the capabilities it probed once and connects when one provider can take tasks', async () => {
   const calls: string[] = [];
