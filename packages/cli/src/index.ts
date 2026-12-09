@@ -55,7 +55,7 @@ import { currentRepositoryRelayFailure, repositoryRelayObservationReady, runRegi
   appendRepositoryRelayFailureHistory, currentRepositoryRelayFailureHistory, recentRepositoryRelayFailure,
   isolateRelayEvidenceStage, type RepositoryRelayFailureHistory, type RepositoryRelayObservation } from './repositoryRelaySupervisor.js';
 import { relayOpenFailureRemedyForHost } from './relayOpenFailure.js';
-import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, enableRelayAutostart, inspectOwnedRelayAutostart, relayAutostartStatus, relayAutostartTelemetry, startRelayAutostart, startupPreflightFailure, stopRelayAutostart } from './relayAutostart.js';
+import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, enableRelayAutostart, inspectOwnedRelayAutostart, relayAutostartStatus, relayAutostartTelemetry, startRelayAutostart, startupPreflightFailure, stopRelayAutostart, type RelayAutostartState } from './relayAutostart.js';
 import { runOwnedContainerEntrypoint, inspectOwnedContainerStartup, readContainerProcessIdentity } from './containerRelayLifecycle.js';
 import { readWorkspaceRegistry } from './workspaceRegistry.js';
 import { appendRecoveredWorkspace, applyRegistryRecoveryFile, inspectRegistryRecoveryFile,
@@ -3898,12 +3898,26 @@ async function bootstrap(flags: Map<string, string | boolean>, hostScope?: Boots
       repository: onboarded,
     };
   }
+  const autostartResumeCommand = `dharma bootstrap --resume --complete --portal-url ${hqUrl} --organization-id ${organizationId} --workspace . --policy-revision ${policyRevision}`
+    + (joinedBindingId ? ` --join-repository-binding-id ${joinedBindingId} --join-source-fingerprint ${joinedFingerprint}` : '');
+  // Linux without a systemd user manager that answers (WSL without systemd, a container,
+  // a su or sudo shell, a private session bus): enableRelayAutostart wrote nothing, so
+  // the relay starts detached below and the receipt says autostart was skipped.
+  const skipUnavailableAutostart = (error: unknown): RelayAutostartState & {skipped: true; enableCommand: string; message: string} => {
+    if (hostScope || process.platform !== 'linux'
+      || !/^systemd_user_unavailable:/.test(String((error as {message?: unknown} | null)?.message ?? ''))) throw error;
+    const message = 'Autostart was skipped: this user\'s systemd user manager did not answer, so the relay runs now '
+      + 'without autostart and will not start again by itself after it stops or the machine restarts. To enable autostart '
+      + 'later, run this in the repository from a session where systemctl --user works (on WSL, turn on systemd in '
+      + `/etc/wsl.conf; elsewhere, sign in directly rather than through su or sudo): ${autostartResumeCommand}`;
+    process.stderr.write(`${message}\n`);
+    return {state: 'unavailable', backend: 'systemd-user', reason: 'systemd_user_unavailable',
+      skipped: true, enableCommand: autostartResumeCommand, message};
+  };
   const {launcher, autostart} = flags.has('no-relay-daemon')
     ? {launcher: await step(() => installStableRepositoryLauncher(workspace, [provider])),
       autostart: {state: 'disabled' as const, backend: null}}
-    : await step(() => withOnboardingStage('autostart', String(onboarded.workspaceId || ''),
-      `dharma bootstrap --resume --complete --portal-url ${hqUrl} --organization-id ${organizationId} --workspace . --policy-revision ${policyRevision}`
-        + (joinedBindingId ? ` --join-repository-binding-id ${joinedBindingId} --join-source-fingerprint ${joinedFingerprint}` : ''),
+    : await step(() => withOnboardingStage('autostart', String(onboarded.workspaceId || ''), autostartResumeCommand,
       () => withRelayStartupMutation(async () => {
         const home = dharmaHome();
         await assertBootstrapStartupAnchor(organizationId, config.deviceId, step);
@@ -3913,7 +3927,8 @@ async function bootstrap(flags: Map<string, string | boolean>, hostScope?: Boots
         const autostart = await step(() => enableRelayAutostart({ home, workspace, policy: resolve(workspace, '.dharma', 'approved-policy.json'),
           launcher: resolve(workspace, process.platform === 'win32' ? launcher.windows : launcher.shell),
           version: VERSION, preserveStandardAnchor: true,
-          codexHome: process.platform === 'linux' && provider === 'codex' ? process.env.CODEX_HOME : undefined }));
+          codexHome: process.platform === 'linux' && provider === 'codex' ? process.env.CODEX_HOME : undefined })
+          .catch(skipUnavailableAutostart));
         return {launcher, autostart};
       })));
   let sharedRepositoryReady = onboarded.sharedRepositoryReady === true;

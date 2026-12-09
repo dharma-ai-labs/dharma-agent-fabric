@@ -478,6 +478,14 @@ export async function relayAutostartStatus(options: RelayAutostartOptions): Prom
   }
 }
 
+/** Read-only: the same manager call daemon-reload needs. Its output is never kept. */
+async function assertSystemdUserManager(run: Runner) {
+  try { await run('systemctl', ['--user', 'show-environment']); }
+  catch {
+    throw new Error('systemd_user_unavailable: the systemd user manager did not answer; no startup entry was written.');
+  }
+}
+
 export async function enableRelayAutostart(options: RelayAutostartOptions & {
   workspace: string; launcher: string; policy: string | null; version: string;
   preserveStandardAnchor?: boolean;
@@ -582,9 +590,14 @@ export async function enableRelayAutostart(options: RelayAutostartOptions & {
     if (loaded && !previous) throw new Error('autostart_conflict: LaunchAgent exists without an ownership receipt.');
     if (loaded) await run('/bin/launchctl', ['bootout', `${macDomain(options)}/${MAC_LABEL}`]);
   }
+  const contents = startupContents(options, registration);
+  // A first Linux registration needs a systemd user manager that answers. WSL without
+  // systemd, containers, su or sudo shells and private session buses have none, and
+  // daemon-reload then fails after the unit is written. Ask first and write nothing.
+  if (backend === 'systemd-user' && !previous) await assertSystemdUserManager(run);
   await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
   await mkdir(dirname(registrationPath(options.home)), { recursive: true, mode: 0o700 });
-  await writeFile(destination, startupContents(options, registration), { mode: 0o600 });
+  await writeFile(destination, contents, { mode: 0o600 });
   await writeFile(registrationPath(options.home), `${JSON.stringify(registration, null, 2)}\n`, { mode: 0o600 });
   // A rollback restores the task action that the restored release owns, for the
   // Windows task and for the WSL host task.
