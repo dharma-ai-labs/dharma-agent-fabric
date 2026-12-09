@@ -721,6 +721,54 @@ test('bootstrap cannot report complete without a registered role, running relay,
   assert.equal(startupResult.stage, 'autostart_pending');
 });
 
+test('Linux setup without a systemd user manager still serves the repository and reports the skipped autostart', async () => {
+  const f = bootstrapDependencies({ ok: true, stage: 'ready', localStage: 'ready',
+    sharedRepositoryReady: true, workspaceId: 'workspace_fixture' });
+  const messages: string[] = [];
+  f.dependencies.process = {platform: 'linux', env: {USER: 'fixture'},
+    stderr: {write: (message: string) => {messages.push(message); return true;}}};
+  f.dependencies.enableRelayAutostart = async () => {
+    f.calls.push('autostart');
+    throw new Error('systemd_user_unavailable: the systemd user manager did not answer; no startup entry was written.');
+  };
+  const actual = await (await caller('bootstrap', f.dependencies))(bootstrapFlags(true));
+  // The member is enrolled and serving: the relay started without autostart.
+  assert.equal(actual.sharedRepositoryReady, true);
+  assert.equal((actual.relay as Record<string, unknown>).state, 'running');
+  assert.ok(f.calls.indexOf('relay') > f.calls.indexOf('autostart'), 'the relay starts after the skipped registration');
+  // Autostart is never claimed: the receipt stays incomplete and names the skip and the command to finish it.
+  assert.equal(actual.ok, false);
+  assert.equal(actual.stage, 'autostart_pending');
+  const resume = 'dharma bootstrap --resume --complete --portal-url https://fixture.invalid --organization-id org_fixture '
+    + '--workspace . --policy-revision fixture-policy';
+  const autostart = actual.autostart as Record<string, unknown>;
+  assert.equal(autostart.state, 'unavailable');
+  assert.equal(autostart.backend, 'systemd-user');
+  assert.equal(autostart.reason, 'systemd_user_unavailable');
+  assert.equal(autostart.skipped, true);
+  assert.equal(autostart.enableCommand, resume);
+  assert.match(String(autostart.message), /^Autostart was skipped: /);
+  assert.ok(String(autostart.message).endsWith(resume));
+  assert.equal(messages.filter(message => message.startsWith('Autostart was skipped: ')).length, 1);
+});
+
+test('only the Linux unavailable user manager skips autostart; other startup failures still stop setup', async () => {
+  for (const [platform, failure] of [
+    ['linux', 'autostart_conflict: the user startup entry is not owned by this enrollment.'],
+    ['linux', 'Command failed: systemctl --user daemon-reload'],
+    ['win32', 'systemd_user_unavailable: the systemd user manager did not answer; no startup entry was written.'],
+    ['darwin', 'systemd_user_unavailable: the systemd user manager did not answer; no startup entry was written.'],
+  ] as const) {
+    const f = bootstrapDependencies({ ok: true, stage: 'ready', localStage: 'ready',
+      sharedRepositoryReady: true, workspaceId: 'workspace_fixture' });
+    f.dependencies.process = {platform, env: {USER: 'fixture'}, stderr: {write: () => true}};
+    f.dependencies.enableRelayAutostart = async () => { throw new Error(failure); };
+    await assert.rejects((await caller('bootstrap', f.dependencies))(bootstrapFlags(true)),
+      (error: Error) => error.message === failure);
+    assert.ok(!f.calls.includes('relay'), `${platform}: no relay starts after ${failure}`);
+  }
+});
+
 test('a failed named session cannot produce a complete bootstrap receipt', async () => {
   const f = bootstrapDependencies({ ok: true, stage: 'ready', localStage: 'ready',
     sharedRepositoryReady: true, workspaceId: 'workspace_fixture' });
