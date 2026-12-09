@@ -123,7 +123,6 @@ test('other permission and publication denials are not reclassified as Windows i
   for (const input of [
     {platform: 'linux', code: 'EPERM'}, {platform: 'win32', code: 'EACCES'},
     {platform: 'win32', code: 'EPERM', denyPublication: true},
-    {platform: 'win32', code: 'EPERM', denyLiveness: true},
   ]) {
     const f = await inspectionFixture({kind: 'recovery', ...input});
     try {
@@ -133,6 +132,20 @@ test('other permission and publication denials are not reclassified as Windows i
       assert.deepEqual(await fs.readdir(f.root), [basename(f.blocked)]);
     } finally {await f.cleanup();}
   }
+});
+
+// On Windows, EPERM from the liveness check means a process this user cannot open has the PID. For a recovery
+// mutex that may be a reused PID, so the waiter waits (and checks the start time once the mutex is old) instead of
+// failing; the start time is not asked for this fresh mutex.
+test('a Windows recovery owner this user cannot open is waited for, never reported or reclaimed', async () => {
+  const f = await inspectionFixture({kind: 'recovery', platform: 'win32', code: 'EPERM', denyLiveness: true});
+  try {
+    await assert.rejects(f.acquire(f.path, undefined, 100), /connection_anchor_busy/);
+    assert.equal(f.waits(), 4);
+    assert.equal(await fs.readFile(f.blocked, 'utf8'), '123
+');
+    assert.deepEqual(await fs.readdir(f.root), [basename(f.blocked)]);
+  } finally {await f.cleanup();}
 });
 
 test('host withdrawal during an uninspectable-owner wait admits only the removal of its own candidate', async () => {

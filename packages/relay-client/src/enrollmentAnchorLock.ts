@@ -42,7 +42,7 @@ export async function acquireEnrollmentAnchorLock(
   lockPath: string, scope?: HostOperationFence, timeoutMs = 10_000, options: AnchorLockReclaimOptions = {},
 ): Promise<EnrollmentAnchorLockRelease> {
   const step = <T>(operation: () => Promise<T>) => scope ? scope.step(operation) : operation();
-  type Owned = {dev: bigint; ino: bigint; writtenAt?: number};
+  type Owned = {dev: bigint; ino: bigint; mtimeNs?: bigint; writtenAt?: number; changedAt?: number};
   const owned = new Map<string, Owned | null>();
   const directory = dirname(lockPath);
   let namespace: Owned | undefined;
@@ -59,7 +59,8 @@ export async function acquireEnrollmentAnchorLock(
   const metadata = async (path: string): Promise<Owned> => {
     const value = await lstat(path, {bigint: true});
     if (!value.isFile() || value.isSymbolicLink()) throw Error('connection_anchor_lock_invalid');
-    return {dev: value.dev, ino: value.ino, writtenAt: Number(value.mtimeMs)};
+    return {dev: value.dev, ino: value.ino, mtimeNs: value.mtimeNs, writtenAt: Number(value.mtimeMs),
+      changedAt: Number(value.ctimeMs)};
   };
   const cleanup = async (path: string) => {
     if (!owned.has(path)) return;
@@ -98,7 +99,8 @@ export async function acquireEnrollmentAnchorLock(
     await link(candidate, path);
     owned.set(path, owned.get(candidate)!);
   });
-  const owner = async (path: string) => {
+  // recovery: on Windows a PID this user cannot open (EPERM) still has a process, which may be a reused PID.
+  const owner = async (path: string, recovery = false) => {
     let identity: Owned, text: string;
     try {
       identity = await step(() => metadata(path));
@@ -114,14 +116,17 @@ export async function acquireEnrollmentAnchorLock(
     let alive = true;
     try {await step(async () => {process.kill(Number(text), 0);});}
     catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
-      alive = false;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!(recovery && process.platform === 'win32' && code === 'EPERM')) {
+        if (code !== 'ESRCH') throw error;
+        alive = false;
+      }
     }
     return {identity, alive, pid: Number(text)};
   };
   // undefined means the path is absent. null still means ownership is unknown.
-  const inspect = async (path: string) => {
-    try {return await owner(path);}
+  const inspect = async (path: string, recovery = false) => {
+    try {return await owner(path, recovery);}
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       return undefined;
@@ -137,7 +142,7 @@ export async function acquireEnrollmentAnchorLock(
   });
   // A live owner holds the recovery mutex for a few file operations. Only a mutex at least this old is
   // checked for a reused PID, once per mutex, so a waiter does not ask the OS for a start time on every retry.
-  const reuseCheckAgeMs = 30_000, reuseChecked = new Set<string>();
+  const reuseCheckAgeMs = options.reuseCheckAgeMs ?? 30_000, reuseChecked = new Set<string>();
   try {
     await step(() => mkdir(directory, {recursive: true, mode: 0o700}));
     await step(assertNamespace);
@@ -158,18 +163,19 @@ export async function acquireEnrollmentAnchorLock(
       try {await publish(candidate, recovery); recovering = true;}
       catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        const current = await inspect(recovery);
+        const current = await inspect(recovery, true);
         if (current?.pid !== undefined) {
           let reason: AnchorLockReclaimReason | undefined = current.alive ? undefined : 'owner_not_running';
           const key = `${current.identity.dev}:${current.identity.ino}`;
-          if (!reason && Date.now() - current.identity.writtenAt! >= reuseCheckAgeMs && !reuseChecked.has(key)) {
+          // The age is from the link (ctime): a candidate may be written well before it becomes the mutex.
+          if (!reason && Date.now() - current.identity.changedAt! >= reuseCheckAgeMs && !reuseChecked.has(key)) {
             reuseChecked.add(key);
             if (await step(() => ownerPidReused(current.pid!, current.identity.writtenAt!, options))) reason = 'owner_pid_reused';
           }
           // Reclaimed: try again at once. Not reclaimed (another reclaim holds the guard, or the mutex changed): wait.
           if (reason && await reclaimRecoveryMarker({lockPath, guardSource: candidate, step, trigger: 'start', options,
-            marker: {dev: current.identity.dev, ino: current.identity.ino, pid: current.pid,
-              writtenAt: current.identity.writtenAt!}, reason}) !== undefined) continue;
+            marker: {dev: current.identity.dev, ino: current.identity.ino, mtimeNs: current.identity.mtimeNs!,
+              pid: current.pid, writtenAt: current.identity.writtenAt!}, reason}) !== undefined) continue;
         } else if (current && !current.alive) throw Error('connection_anchor_recovery_required');
       }
       if (recovering) {
@@ -223,12 +229,15 @@ export async function acquireEnrollmentAnchorLock(
 
 export type AnchorLockReclaimReason = 'owner_not_running' | 'owner_pid_reused';
 
-/** One reclaimed marker. It holds no path and no error text: only the lock's file name. */
+/** One reclaimed marker (schemas/local-anchor-lock-reclaim.schema.json). No path, no error text. */
 export interface AnchorLockReclaim {
+  schema: 'dharma.local-anchor-lock-reclaim/v1';
   event: 'anchor_lock_marker_reclaimed';
   at: string;
+  /** The lock's file name only. */
   lock: string;
-  marker: 'recovery' | 'candidate';
+  /** recovery: <lock>.recovery. guard: <lock>.reclaim, removed only by `relay stop` for a process it stopped. */
+  marker: 'recovery' | 'guard';
   reason: AnchorLockReclaimReason;
   ownerPid: number;
   markerWrittenAt: string;
@@ -241,6 +250,8 @@ export interface AnchorLockReclaim {
 export interface AnchorLockReclaimOptions {
   /** When the process that now has this PID started, in ms since the epoch; null when it cannot be read. */
   processStartedAt?: (pid: number) => Promise<number | null>;
+  /** How old (from its link) a mutex or guard whose PID is running must be before its start time is checked; 30 s. */
+  reuseCheckAgeMs?: number;
   /** Records each reclaim. By default one JSON line goes to stderr and to reclaims.log in the lock folder. */
   onReclaim?: (event: AnchorLockReclaim) => Promise<void> | void;
 }
@@ -248,7 +259,35 @@ export interface AnchorLockReclaimOptions {
 // A start time must be this much later than the marker before its PID counts as reused. It absorbs the
 // one-second precision of the Linux boot time and the macOS start time, and small clock steps.
 const START_AFTER_MARKER_MS = 5_000;
+// A live owner holds a mutex or guard for a few file operations; only one at least this old is checked for reuse.
+const REUSE_CHECK_AGE_MS = 30_000;
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** Linux: a process's start from /proc/<pid>/stat and the btime line of /proc/stat. */
+export function parseLinuxProcessStart(stat: string, procStat: string): number | null {
+  // Field 22, starttime, counted after the parenthesized command name, which may itself hold spaces or parentheses.
+  const ticks = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? '';
+  const boot = /^btime ([0-9]{1,12})$/m.exec(procStat);
+  // /proc reports start ticks at USER_HZ, which is 100 on every Linux architecture.
+  return boot && /^[0-9]{1,20}$/.test(ticks) ? Number(boot[1]) * 1000 + Number(ticks) * 10 : null;
+}
+
+/** macOS: `ps -o lstart=` run with LC_ALL=C and TZ=UTC, such as "Wed Dec  9 07:09:57 2026". */
+export function parseMacProcessStart(text: string): number | null {
+  const match = /^[A-Z][a-z]{2} ([A-Z][a-z]{2}) +([0-9]{1,2}) ([0-9]{2}):([0-9]{2}):([0-9]{2}) ([0-9]{4})$/.exec(text.trim());
+  const month = match ? MONTHS.indexOf(match[1]!) : -1;
+  return match && month >= 0
+    ? Date.UTC(Number(match[6]), month, Number(match[2]), Number(match[3]), Number(match[4]), Number(match[5])) : null;
+}
+
+/** Windows: the CIM datetime of Win32_Process.CreationDate, local time plus its UTC offset in minutes. */
+export function parseWindowsProcessStart(text: string): number | null {
+  const match = /^([0-9]{4})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})\.([0-9]{6})([+-])([0-9]{3})$/.exec(text.trim());
+  if (!match) return null;
+  const local = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), Number(match[4]), Number(match[5]),
+    Number(match[6]), Math.floor(Number(match[7]) / 1000));
+  return local - (match[8] === '-' ? -1 : 1) * Number(match[9]) * 60_000;
+}
 
 function output(file: string, args: string[], env?: Record<string, string>) {
   return new Promise<string>((accept, reject) => execFile(file, args,
@@ -258,27 +297,20 @@ function output(file: string, args: string[], env?: Record<string, string>) {
 
 /** When the process that now has this PID started, in ms since the epoch, or null when the OS does not say. */
 export async function processStartedAt(pid: number): Promise<number | null> {
-  if (!Number.isSafeInteger(pid) || pid < 1) return null;
+  if (!Number.isSafeInteger(pid) || pid < 1 || pid > 0x7fffffff) return null;
   try {
     if (process.platform === 'linux') {
-      const stat = await readFile(`/proc/${pid}/stat`, 'utf8');
-      // Field 22, starttime, counted after the parenthesized command name, which may itself hold spaces.
-      const ticks = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]);
-      const boot = /^btime (\d+)$/m.exec(await readFile('/proc/stat', 'utf8'));
-      // /proc reports start ticks at USER_HZ, which is 100 on every Linux architecture.
-      return boot && Number.isSafeInteger(ticks) && ticks >= 0 ? Number(boot[1]) * 1000 + ticks * 10 : null;
+      return parseLinuxProcessStart(await readFile(`/proc/${pid}/stat`, 'utf8'), await readFile('/proc/stat', 'utf8'));
     }
+    // Tools by absolute path: the current folder may be a cloned repository.
     if (process.platform === 'darwin') {
-      const text = (await output('ps', ['-o', 'lstart=', '-p', String(pid)], {LC_ALL: 'C', TZ: 'UTC'})).trim();
-      const match = /^[A-Z][a-z]{2} ([A-Z][a-z]{2}) +(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/.exec(text);
-      const month = match ? MONTHS.indexOf(match[1]!) : -1;
-      return match && month >= 0
-        ? Date.UTC(Number(match[6]), month, Number(match[2]), Number(match[3]), Number(match[4]), Number(match[5])) : null;
+      return parseMacProcessStart(await output('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], {LC_ALL: 'C', TZ: 'UTC'}));
     }
     if (process.platform === 'win32') {
-      const text = (await output('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-        `[DateTimeOffset]::new((Get-Process -Id ${pid} -ErrorAction Stop).StartTime).ToUnixTimeMilliseconds()`])).trim();
-      return /^[1-9][0-9]{0,15}$/.test(text) ? Number(text) : null;
+      // WMI answers for processes this user cannot open, and its datetime carries the offset, so no DST guess.
+      const shell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      return parseWindowsProcessStart(await output(shell, ['-NoProfile', '-NonInteractive', '-Command',
+        `(Get-WmiObject Win32_Process -Filter 'ProcessId=${pid}' -Property CreationDate).CreationDate`]));
     }
   } catch {}
   return null;
@@ -306,46 +338,61 @@ async function recordReclaim(directory: string, event: AnchorLockReclaim, option
 
 type Step = <T>(operation: () => Promise<T>) => Promise<T>;
 type Identity = {dev: bigint; ino: bigint};
+type Marker = Identity & {mtimeNs: bigint; pid: number; writtenAt: number};
 const sameFile = (left: Identity, right: Identity) => left.dev === right.dev && left.ino === right.ino;
-async function fileIdentity(path: string): Promise<Identity> {
+async function fileMarker(path: string) {
   const value = await lstat(path, {bigint: true});
   if (!value.isFile() || value.isSymbolicLink()) throw Error('connection_anchor_lock_invalid');
-  return {dev: value.dev, ino: value.ino};
+  return {dev: value.dev, ino: value.ino, mtimeNs: value.mtimeNs, writtenAt: Number(value.mtimeMs),
+    changedAt: Number(value.ctimeMs), text: (await readFile(path, 'utf8')).trim()};
 }
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
+const pidText = (text: string) => /^[1-9][0-9]*$/.test(text) && Number(text) <= 0x7fffffff ? Number(text) : undefined;
+// ESRCH only: on Windows EPERM means a process this user cannot open has the PID.
+const notRunning = (pid: number) => {
+  try {process.kill(pid, 0); return false;}
+  catch (error) {return (error as NodeJS.ErrnoException).code === 'ESRCH';}
+};
+const reclaimEvent = (lockPath: string, marker: 'recovery' | 'guard', reason: AnchorLockReclaimReason,
+  owner: {pid: number; writtenAt: number}, trigger: 'start' | 'stop'): AnchorLockReclaim => ({
+  schema: 'dharma.local-anchor-lock-reclaim/v1', event: 'anchor_lock_marker_reclaimed', at: new Date().toISOString(),
+  lock: basename(lockPath), marker, reason, ownerPid: owner.pid, markerWrittenAt: new Date(owner.writtenAt).toISOString(),
+  trigger, by: process.pid});
 
 // Removes <lock>.recovery whose owner the caller has proven gone, and that owner's candidate (the same file).
 // Every remover of a recovery mutex other than its own owner holds <lock>.reclaim, a hard link of a flushed file
-// that holds the remover's PID, so the mutex checked under the guard is still the one renamed away. Changes
-// nothing and returns undefined when the mutex is gone or replaced, or another live reclaim holds the guard. A
-// guard whose owner is not running is preserved and reported as connection_anchor_recovery_required.
+// that holds the remover's PID. Under the guard the mutex must still be the same file (device, inode, mtime) with
+// the same PID, so the file renamed away is the one proven dead. Changes nothing and returns undefined when the
+// mutex is gone or replaced, or another live reclaim holds the guard. A guard whose owner is gone is preserved
+// and reported as connection_anchor_recovery_required; `relay stop` removes one left by a process it stopped.
 async function reclaimRecoveryMarker(input: {
-  lockPath: string; guardSource: string; marker: Identity & {pid: number; writtenAt: number};
+  lockPath: string; guardSource: string; marker: Marker;
   reason: AnchorLockReclaimReason; trigger: 'start' | 'stop'; step: Step; options: AnchorLockReclaimOptions;
 }): Promise<AnchorLockReclaim | undefined> {
   const {lockPath, marker, step} = input, recovery = lockPath + '.recovery', guard = lockPath + '.reclaim';
   const directory = dirname(lockPath);
-  let linked = false, candidates = 0;
+  let linked = false, candidates = 0, removed = false;
+  let failure: unknown;
   try {
     try {await step(async () => {await link(input.guardSource, guard); linked = true;});}
     catch (error) {
       if (linked || (error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      let text: string;
-      try {text = (await step(() => readFile(guard, 'utf8'))).trim();}
+      let holder: Awaited<ReturnType<typeof fileMarker>>;
+      try {holder = await step(() => fileMarker(guard));}
       catch (readError) {if (missing(readError)) return undefined; throw readError;}
-      if (/^[1-9][0-9]*$/.test(text) && Number(text) <= 0x7fffffff) {
-        try {process.kill(Number(text), 0); return undefined;}
-        catch (killError) {if ((killError as NodeJS.ErrnoException).code !== 'ESRCH') return undefined;}
-      }
+      const pid = pidText(holder.text);
+      // A live reclaim holds the guard for a few file operations: wait for it.
+      if (pid !== undefined && !notRunning(pid) && (Date.now() - holder.changedAt < (input.options.reuseCheckAgeMs ?? REUSE_CHECK_AGE_MS)
+        || !await step(() => ownerPidReused(pid, holder.writtenAt, input.options)))) return undefined;
       throw Error('connection_anchor_recovery_required');
     }
-    let current: Identity;
-    try {current = await step(() => fileIdentity(recovery));}
+    let current: Awaited<ReturnType<typeof fileMarker>>;
+    try {current = await step(() => fileMarker(recovery));}
     catch (error) {if (missing(error)) return undefined; throw error;}
-    if (!sameFile(current, marker)) return undefined;
+    if (!sameFile(current, marker) || current.mtimeNs !== marker.mtimeNs || pidText(current.text) !== marker.pid) return undefined;
     const quarantine = `${recovery}.dead.${randomUUID()}`;
     await step(() => rename(recovery, quarantine));
-    if (!sameFile(await step(() => fileIdentity(quarantine)), marker)) {
+    if (!sameFile(await step(() => fileMarker(quarantine)), marker)) {
       // Only a guard holder renames a mutex it does not own, so this file was swapped by hand. Put it back.
       try {await link(quarantine, recovery); await unlink(quarantine);} catch {}
       throw Error('connection_anchor_recovery_required');
@@ -354,44 +401,60 @@ async function reclaimRecoveryMarker(input: {
     for (const name of await step(() => readdir(directory))) {
       if (!name.startsWith(prefix) || !name.endsWith('.candidate')) continue;
       const path = join(directory, name);
-      const value = await step(() => fileIdentity(path)).catch(error => {if (missing(error)) return undefined; throw error;});
-      if (value && sameFile(value, marker)) {await step(() => unlink(path)); candidates++;}
+      const value = await step(() => lstat(path, {bigint: true})).catch(error => {if (missing(error)) return undefined; throw error;});
+      if (value?.isFile() && sameFile(value, marker)) {await step(() => unlink(path)); candidates++;}
     }
     await step(() => unlink(quarantine));
+    removed = true;
   } finally {
     // Unfenced, like the lock's own cleanup: a withdrawn host scope still removes this process's guard.
     if (linked) {
       try {
-        if (!sameFile(await fileIdentity(guard), await fileIdentity(input.guardSource))) throw Error();
+        const [now, own] = [await lstat(guard, {bigint: true}), await lstat(input.guardSource, {bigint: true})];
+        if (!sameFile(now, own)) throw Error();
         await unlink(guard);
-      } catch {throw Error('connection_anchor_lock_cleanup_unconfirmed');}
+      } catch {failure = Error('connection_anchor_lock_cleanup_unconfirmed');}
     }
+    // Before a reclaim, this overrides an early return or another error; after one, it waits for the record below.
+    if (failure && !removed) throw failure;
   }
-  const event: AnchorLockReclaim = {event: 'anchor_lock_marker_reclaimed', at: new Date().toISOString(),
-    lock: basename(lockPath), marker: 'recovery', reason: input.reason, ownerPid: marker.pid,
-    markerWrittenAt: new Date(marker.writtenAt).toISOString(), trigger: input.trigger, by: process.pid,
-    ...(candidates ? {candidates} : {})};
-  await recordReclaim(directory, event, input.options);
+  // A reclaim is recorded even when its guard could not be confirmed removed.
+  const event = removed ? {...reclaimEvent(lockPath, 'recovery', input.reason, marker, input.trigger),
+    ...(candidates ? {candidates} : {})} : undefined;
+  if (event) await recordReclaim(directory, event, input.options);
+  if (failure) throw failure;
   return event;
 }
 
-const notRunning = (pid: number) => {
-  try {process.kill(pid, 0); return false;}
-  catch (error) {return (error as NodeJS.ErrnoException).code === 'ESRCH';}
-};
-const CANDIDATE = /^(.+\.lock)\.([1-9][0-9]{0,9})\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.candidate$/;
+// Removes a <lock>.reclaim guard left by a stopped process. Renamed first, then checked, so a guard taken by a
+// live reclaim in between is put back rather than removed.
+async function reclaimStoppedGuard(lockPath: string, guard: Identity & {mtimeNs: bigint}) {
+  const quarantine = `${lockPath}.reclaim.dead.${randomUUID()}`;
+  try {await rename(lockPath + '.reclaim', quarantine);}
+  catch (error) {if (missing(error)) return false; throw error;}
+  const moved = await lstat(quarantine, {bigint: true});
+  if (!sameFile(moved, guard) || moved.mtimeNs !== guard.mtimeNs) {
+    try {await link(quarantine, lockPath + '.reclaim'); await unlink(quarantine);} catch {}
+    return false;
+  }
+  await unlink(quarantine);
+  return true;
+}
 
 /**
- * After `dharma relay stop` has confirmed that these processes ended, removes the recovery markers and candidates
- * they left in these lock folders. Only markers that name one of these PIDs are touched, and each owner is proven
- * gone again first: its PID is not running, or now names a process that started after the marker was written.
- * Returns the reclaims, each also recorded like a reclaim at start.
+ * After `dharma relay stop` has confirmed that these processes ended, removes the recovery mutexes and reclaim
+ * guards they left in these lock folders. Only files that name one of these PIDs are touched, and each owner is
+ * proven gone again first: its PID is not running, or now names a process that started after the file was written.
+ * Every marker is tried even when another fails; the first failure is thrown after the rest are done.
  */
 export async function reclaimStoppedOwnerMarkers(directories: string[], pids: number[],
   options: AnchorLockReclaimOptions = {}): Promise<AnchorLockReclaim[]> {
   const stopped = new Set(pids.filter(pid => Number.isSafeInteger(pid) && pid > 0 && pid <= 0x7fffffff));
   const reclaims: AnchorLockReclaim[] = [];
+  const failures: unknown[] = [];
   const step: Step = operation => operation();
+  const gone = async (pid: number, writtenAt: number): Promise<AnchorLockReclaimReason | undefined> => notRunning(pid)
+    ? 'owner_not_running' : await ownerPidReused(pid, writtenAt, options) ? 'owner_pid_reused' : undefined;
   for (const directory of stopped.size ? directories : []) {
     let names: string[];
     try {
@@ -401,47 +464,39 @@ export async function reclaimStoppedOwnerMarkers(directories: string[], pids: nu
           || folder.uid !== BigInt(process.getuid()) || (folder.mode & 0o077n) !== 0n) throw Error('connection_anchor_lock_invalid');
       }
       names = await readdir(directory);
-    } catch (error) {if (missing(error)) continue; throw error;}
-    for (const name of names.filter(value => value.endsWith('.lock.recovery'))) {
-      const lockPath = join(directory, name.slice(0, -'.recovery'.length));
-      let marker: Identity & {pid: number; writtenAt: number}, text: string;
+    } catch (error) {if (!missing(error)) failures.push(error); continue;}
+    // Guards first: a stopped process's guard would make its recovery mutex unreclaimable.
+    for (const name of [...names.filter(value => value.endsWith('.lock.reclaim')),
+      ...names.filter(value => value.endsWith('.lock.recovery'))]) {
+      const kind = name.endsWith('.reclaim') ? 'guard' : 'recovery';
+      const lockPath = join(directory, name.slice(0, -(kind === 'guard' ? '.reclaim' : '.recovery').length));
       try {
-        const value = await lstat(lockPath + '.recovery', {bigint: true});
-        if (!value.isFile() || value.isSymbolicLink()) continue;
-        text = (await readFile(lockPath + '.recovery', 'utf8')).trim();
-        marker = {dev: value.dev, ino: value.ino, pid: Number(text), writtenAt: Number(value.mtimeMs)};
-      } catch (error) {if (missing(error)) continue; throw error;}
-      if (!/^[1-9][0-9]*$/.test(text) || !stopped.has(marker.pid)) continue;
-      const reason: AnchorLockReclaimReason | undefined = notRunning(marker.pid) ? 'owner_not_running'
-        : await ownerPidReused(marker.pid, marker.writtenAt, options) ? 'owner_pid_reused' : undefined;
-      if (!reason) continue;
-      // The guard source is a flushed file holding this PID, named like any candidate so a crash leaves a known name.
-      const source = `${lockPath}.${process.pid}.${randomUUID()}.candidate`;
-      try {
-        const file = await open(source, 'wx', 0o600);
-        try {await file.writeFile(`${process.pid}\n`); await file.sync();} finally {await file.close();}
-        const event = await reclaimRecoveryMarker({lockPath, guardSource: source, marker, reason, trigger: 'stop', step, options});
-        if (event) reclaims.push(event);
-      } finally {await unlink(source).catch(error => {if (!missing(error)) throw error;});}
-    }
-    // A candidate is only ever used by its own process, so a stopped PID's candidate is litter once that PID is not running.
-    for (const name of await readdir(directory)) {
-      const match = CANDIDATE.exec(name);
-      if (!match || !stopped.has(Number(match[2])) || !notRunning(Number(match[2]))) continue;
-      const path = join(directory, name);
-      let writtenAt: number;
-      try {
-        const value = await lstat(path, {bigint: true});
-        if (!value.isFile() || value.isSymbolicLink()) continue;
-        writtenAt = Number(value.mtimeMs);
-        await unlink(path);
-      } catch (error) {if (missing(error)) continue; throw error;}
-      const event: AnchorLockReclaim = {event: 'anchor_lock_marker_reclaimed', at: new Date().toISOString(),
-        lock: match[1]!, marker: 'candidate', reason: 'owner_not_running', ownerPid: Number(match[2]),
-        markerWrittenAt: new Date(writtenAt).toISOString(), trigger: 'stop', by: process.pid};
-      await recordReclaim(directory, event, options);
-      reclaims.push(event);
+        let file: Awaited<ReturnType<typeof fileMarker>>;
+        try {file = await fileMarker(join(directory, name));}
+        catch (error) {if (missing(error)) continue; throw error;}
+        const pid = pidText(file.text);
+        if (pid === undefined || !stopped.has(pid)) continue;
+        const reason = await gone(pid, file.writtenAt);
+        if (!reason) continue;
+        if (kind === 'guard') {
+          if (!await reclaimStoppedGuard(lockPath, file)) continue;
+          const event = reclaimEvent(lockPath, 'guard', reason, {pid, writtenAt: file.writtenAt}, 'stop');
+          await recordReclaim(directory, event, options);
+          reclaims.push(event);
+          continue;
+        }
+        // The guard source is a flushed file holding this PID, named like any candidate.
+        const source = `${lockPath}.${process.pid}.${randomUUID()}.candidate`;
+        try {
+          const handle = await open(source, 'wx', 0o600);
+          try {await handle.writeFile(`${process.pid}\n`); await handle.sync();} finally {await handle.close();}
+          const event = await reclaimRecoveryMarker({lockPath, guardSource: source, marker: {...file, pid}, reason,
+            trigger: 'stop', step, options});
+          if (event) reclaims.push(event);
+        } finally {await unlink(source).catch(error => {if (!missing(error)) throw error;});}
+      } catch (error) {failures.push(error);}
     }
   }
+  if (failures.length) throw failures[0];
   return reclaims;
 }

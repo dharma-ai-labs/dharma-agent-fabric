@@ -2,11 +2,14 @@ import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import * as fs from 'node:fs/promises';
+import {createRequire} from 'node:module';
 import {tmpdir} from 'node:os';
 import {resolve} from 'node:path';
 import test from 'node:test';
-import {acquireEnrollmentAnchorLock, processStartedAt, reclaimStoppedOwnerMarkers, type AnchorLockReclaim}
-  from './enrollmentAnchorLock.js';
+import {Ajv2020} from 'ajv/dist/2020.js';
+import type {FormatsPlugin} from 'ajv-formats';
+import {acquireEnrollmentAnchorLock, parseLinuxProcessStart, parseMacProcessStart, parseWindowsProcessStart,
+  processStartedAt, reclaimStoppedOwnerMarkers, type AnchorLockReclaim} from './enrollmentAnchorLock.js';
 
 async function fixture(t: {after(fn: () => Promise<void>): void}) {
   const root = await fs.realpath(await fs.mkdtemp(resolve(tmpdir(), 'fabric-anchor-reclaim-')));
@@ -81,7 +84,8 @@ test('a recovery marker whose PID now names a process started after the marker i
   await fs.link(candidate, f.path + '.recovery');
   const dayAgo = new Date(Date.now() - 86_400_000);
   await fs.utimes(candidate, dayAgo, dayAgo);
-  const release = await acquireEnrollmentAnchorLock(f.path, undefined, 20_000);
+  // The mutex was linked just now, so the reuse check is asked for at once rather than after 30 s.
+  const release = await acquireEnrollmentAnchorLock(f.path, undefined, 20_000, {reuseCheckAgeMs: 0});
   try {await release.assertHeld();}
   finally {await release();}
   assert.deepEqual(await fs.readdir(f.root), ['reclaims.log']);
@@ -124,7 +128,7 @@ test('a live PID is never reclaimed unless its process provably started after th
     const f = await fixture(t), marker = await oldLiveMarker(f.path);
     const before = await fs.stat(f.path + '.recovery', {bigint: true});
     let asked = 0;
-    await assert.rejects(acquireEnrollmentAnchorLock(f.path, undefined, 200, {
+    await assert.rejects(acquireEnrollmentAnchorLock(f.path, undefined, 200, {reuseCheckAgeMs: 0,
       processStartedAt: async pid => {assert.equal(pid, process.pid); asked++; return startedAt(marker.writtenAt);},
       onReclaim: () => assert.fail('nothing may be reclaimed'),
     }), /connection_anchor_busy/);
@@ -162,30 +166,45 @@ test('a reclaim waits for another live reclaim and reports a guard left by a sto
   }
 });
 
-test('relay stop reclaims only the markers and candidates of the processes it stopped', async t => {
+test('relay stop reclaims only the recovery mutexes and reclaim guards of the processes it stopped', async t => {
   const f = await fixture(t);
   const stopped = await markerFromStoppedProcess(f.path);
-  // The same stopped relay also waited on a second lock when it was stopped.
-  const waiting = resolve(f.root, 'second.lock') + `.${stopped.pid}.${randomUUID()}.candidate`;
-  await fs.writeFile(waiting, `${stopped.pid}\n`);
+  // The same stopped relay was also killed while it held the reclaim guard of a second lock.
+  const second = resolve(f.root, 'second.lock');
+  await fs.writeFile(second + '.reclaim', `${stopped.pid}\n`);
+  await fs.writeFile(second + '.recovery', '2147483647\n');
   // Not stopped by this call: a live owner's fresh mutex, and a dead owner this stop knows nothing about.
   await fs.writeFile(resolve(f.root, 'live.lock.recovery'), `${process.pid}\n`);
-  await fs.writeFile(resolve(f.root, 'other.lock.recovery'), '2147483647\n');
-  const other = resolve(f.root, 'other.lock') + `.2147483647.${randomUUID()}.candidate`;
-  await fs.writeFile(other, '2147483647\n');
+  await fs.writeFile(resolve(f.root, 'other.lock.reclaim'), '2147483647\n');
   const events: AnchorLockReclaim[] = [];
   const reclaimed = await reclaimStoppedOwnerMarkers([f.root, resolve(f.root, 'absent')], [stopped.pid, process.pid],
     {onReclaim: event => {events.push(event);}});
   assert.deepEqual(reclaimed, events);
   assert.deepEqual(events.map(event => [event.lock, event.marker, event.reason, event.ownerPid, event.trigger]), [
+    ['second.lock', 'guard', 'owner_not_running', stopped.pid, 'stop'],
     ['anchor.lock', 'recovery', 'owner_not_running', stopped.pid, 'stop'],
-    ['second.lock', 'candidate', 'owner_not_running', stopped.pid, 'stop'],
   ]);
-  assert.equal(events[0]!.candidates, 1);
+  assert.equal(events[1]!.candidates, 1);
+  // The second lock's mutex names no stopped PID: the next start reclaims it, now that its guard is gone.
   assert.deepEqual((await fs.readdir(f.root)).sort(),
-    ['live.lock.recovery', 'other.lock.recovery', other.slice(f.root.length + 1)].sort());
+    ['live.lock.recovery', 'other.lock.reclaim', 'second.lock.recovery']);
+  const release = await acquireEnrollmentAnchorLock(second, undefined, 2000, {onReclaim: () => undefined});
+  await release();
   // Nothing stopped, nothing touched.
   assert.deepEqual(await reclaimStoppedOwnerMarkers([f.root], []), []);
+});
+
+test('relay stop goes on past a marker it cannot handle and reports the first failure after the rest', async t => {
+  const f = await fixture(t), blocked = await fixture(t);
+  const stopped = await markerFromStoppedProcess(f.path);
+  // A recovery mutex that is a folder fails; the other folder is still swept.
+  await fs.mkdir(resolve(blocked.root, 'bad.lock.recovery'));
+  await fs.writeFile(resolve(blocked.root, 'bad.lock.recovery', 'owner'), `${stopped.pid}\n`);
+  const events: AnchorLockReclaim[] = [];
+  await assert.rejects(reclaimStoppedOwnerMarkers([blocked.root, f.root], [stopped.pid],
+    {onReclaim: event => {events.push(event);}}), /connection_anchor_lock_invalid/);
+  assert.deepEqual(events.map(event => event.lock), ['anchor.lock']);
+  assert.deepEqual(await fs.readdir(f.root), []);
 });
 
 test('the OS start time of this process matches its uptime, and an absent PID has none', async () => {
@@ -194,4 +213,49 @@ test('the OS start time of this process matches its uptime, and an absent PID ha
   assert.ok(Math.abs(started! - (Date.now() - process.uptime() * 1000)) < 5_000, `${started} vs uptime`);
   assert.equal(await processStartedAt(2147483647), null);
   assert.equal(await processStartedAt(0), null);
+});
+
+test('each OS start-time answer is parsed exactly, and anything else is no answer', () => {
+  // Linux: the command name may hold spaces and parentheses; starttime is field 22, in ticks of 10 ms.
+  const fields = ['S', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18',
+    '12345', '19', '20'];
+  const procStat = 'cpu  1 2 3\nbtime 1765263000\nprocesses 9\n';
+  assert.equal(parseLinuxProcessStart(`4242 (node (a) b) ${fields.join(' ')}`, procStat), 1765263000 * 1000 + 123450);
+  assert.equal(parseLinuxProcessStart('4242 (node) S 1', procStat), null);
+  assert.equal(parseLinuxProcessStart(`4242 (node) ${fields.join(' ')}`, 'cpu 1 2 3\n'), null);
+  // macOS: ps -o lstart= under TZ=UTC pads a one-digit day with a space.
+  assert.equal(parseMacProcessStart('Wed Dec  9 07:09:57 2026\n'), Date.UTC(2026, 11, 9, 7, 9, 57));
+  assert.equal(parseMacProcessStart('Sun Nov 29 23:59:01 2026'), Date.UTC(2026, 10, 29, 23, 59, 1));
+  for (const text of ['', 'Wed Foo  9 07:09:57 2026', '9 Dec 2026 07:09:57', 'Wed Dec  9 07:09:57 2026 extra']) {
+    assert.equal(parseMacProcessStart(text), null, text);
+  }
+  // Windows: the CIM datetime is local time plus its offset in minutes, so the repeated autumn hour is not ambiguous.
+  assert.equal(parseWindowsProcessStart('20261025023000.500000+120\r\n'), Date.UTC(2026, 9, 25, 0, 30, 0, 500));
+  assert.equal(parseWindowsProcessStart('20261025023000.500000+060'), Date.UTC(2026, 9, 25, 1, 30, 0, 500));
+  assert.equal(parseWindowsProcessStart('20261209071057.123456-300'), Date.UTC(2026, 11, 9, 12, 10, 57, 123));
+  for (const text of ['', '20261209071057+000', '2026-12-09T07:10:57Z', '20261209071057.123456+0000']) {
+    assert.equal(parseWindowsProcessStart(text), null, text);
+  }
+});
+
+test('the reclaim record matches its schema and holds no path', async t => {
+  const f = await fixture(t);
+  await markerFromStoppedProcess(f.path);
+  const release = await acquireEnrollmentAnchorLock(f.path, undefined, 2000);
+  await release();
+  const line = (await fs.readFile(resolve(f.root, 'reclaims.log'), 'utf8')).trim();
+  const record = JSON.parse(line) as Record<string, unknown>;
+  const ajv = new Ajv2020({strict: true, strictRequired: false});
+  (createRequire(import.meta.url)('ajv-formats') as FormatsPlugin)(ajv);
+  const validate = ajv.compile(JSON.parse(await fs.readFile(
+    new URL('../../../schemas/local-anchor-lock-reclaim.schema.json', import.meta.url), 'utf8')));
+  assert.ok(validate(record), JSON.stringify(validate.errors));
+  assert.deepEqual(Object.keys(record).sort(), ['at', 'by', 'candidates', 'event', 'lock', 'marker', 'markerWrittenAt',
+    'ownerPid', 'reason', 'schema', 'trigger']);
+  for (const leak of [f.root, tmpdir(), '/', '\\']) assert.ok(!line.includes(leak), leak);
+  // A path, error text or extra field is refused.
+  for (const override of [{lock: f.path}, {lock: '../anchor.lock'}, {error: 'EACCES: permission denied'},
+    {marker: 'guard', trigger: 'start'}, {ownerPid: 0}]) {
+    assert.equal(validate({...record, ...override}), false, JSON.stringify(override));
+  }
 });
