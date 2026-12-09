@@ -4,9 +4,9 @@
 // reviewer guide and seed plan. No network, server process or credentials.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import test from 'node:test';
 
 const appDir = resolve(import.meta.dirname, '..', 'plugins/dharma-agent-fabric/openai-app');
@@ -20,6 +20,15 @@ const seedPlan = readText('REVIEWER_SEED_PLAN.md');
 const readme = readText('README.md');
 const checklist = readText('PUBLICATION_CHECKLIST.md');
 const dataAndSecurity = readText('DATA_AND_SECURITY.md');
+// The skills that the plugin package puts into the uploaded ZIP, keyed by
+// their path in the ZIP (skills/...).
+const skillsDir = resolve(appDir, '..', 'skills');
+const listSkillFiles = dir => readdirSync(dir, { withFileTypes: true }).flatMap(entry =>
+  entry.isDirectory() ? listSkillFiles(join(dir, entry.name)) : entry.isFile() ? [join(dir, entry.name)] : []);
+const skillTexts = listSkillFiles(skillsDir).filter(path => path.endsWith('.md'))
+  .map(path => [`skills/${relative(skillsDir, path).replaceAll('\\', '/')}`, readFileSync(path, 'utf8')]);
+const skillText = name => skillTexts.find(([path]) => path === name)?.[1] ?? '';
+const CONTROL_AGENT_SKILL = 'skills/dharma-agent-fabric/references/control-agent.md';
 const catalogByName = new Map(catalog.tools.map(tool => [tool.name, tool]));
 const snapshotByName = new Map(snapshot.tools.map(tool => [tool.name, tool]));
 const LEGACY = ['fabric_rollout_skill', 'fabric_advance_remediation', 'fabric_control_agent_decide_tool'];
@@ -51,7 +60,7 @@ test('catalog matches the checked-in live tool snapshot exactly', () => {
 });
 
 test('every test case names only live catalog tools in the proposed ChatGPT profile', () => {
-  assert.ok(submission.test_cases.length >= 5);
+  assert.equal(submission.test_cases.length, 5, 'initial MCP app review requires exactly five positive cases');
   submission.test_cases.forEach((testCase, index) => {
     assert.ok(testCase.description.startsWith(`TC-${index + 1}. `), `test case ${index + 1} must be numbered TC-${index + 1}`);
     const tools = toolsOf(testCase);
@@ -75,8 +84,8 @@ test('the submission declares exactly the ChatGPT profile, with no merge or depl
   // The filter is live in production since platform #1909: the docs must say so.
   assert.match(checklist, /^- \[x\] The ChatGPT app is not given merge or deployment tools in practice\..*server-side filter.*#1909/m,
     'the checklist marks the filter item done, citing platform #1909');
-  assert.match(paragraphStarting(readme, 'The hosted server registers 65 tools'), /a ChatGPT connection sees only the 20-tool/,
-    'README.md must say ChatGPT is served the 20-tool profile');
+  assert.match(paragraphStarting(readme, 'The hosted server registers 65 tools'), /a ChatGPT connection sees only the 17-tool/,
+    'README.md must say ChatGPT is served the 17-tool profile');
   for (const [name, text] of [['README.md', readme], ['PUBLICATION_CHECKLIST.md', checklist]]) {
     assert.doesNotMatch(text, /must not be submitted|filter ships|not yet what ChatGPT sees|lists all 65 tools to every client/,
       `${name} still says the ChatGPT filter has not shipped`);
@@ -111,11 +120,60 @@ test('test cases are single turn: they name the organization and give any confir
         assert.match(testCase.user_prompt, /^I confirm /, `${id} must give the explicit confirmation in the prompt`);
         assert.match(testCase.expected_output, /confirmed true/, `${id} must expect confirmed true`);
       } else {
-        assert.doesNotMatch(testCase.user_prompt, /^I confirm/, `${id} is a plain read`);
+        // ChatGPT asked for confirmation before plain reads in the ChatGPT runs,
+        // because the server instructions say sensitive reads need it, so the
+        // prompt confirms the read up front and the case stays one turn.
+        assert.match(testCase.user_prompt, /^I confirm this read\. In Dharma organization /, `${id} confirms the read in the prompt`);
       }
       assert.ok(testCase.expected_output.includes(`Calls ${name}`) || testCase.expected_output.includes(`calls ${name}`),
         `${id} expected output must name the call to ${name}`);
     }
+  }
+});
+
+test('the committed template carries the fixes observed in the ChatGPT runs', () => {
+  // The substituted copy was amended after the ChatGPT runs; the template must
+  // say the same, or a rebuild from the repository brings the mismatches back.
+  const guideCase = id => guide.slice(guide.indexOf(`### ${id} `), guide.indexOf('\n### ', guide.indexOf(`### ${id} `) + 1)).replace(/\s+/g, ' ');
+  const listing = testCaseById('TC-3');
+  assert.match(listing.expected_output, /evidence_mode "deep"/, 'seeded trajectories are stored with evidence mode deep');
+  assert.doesNotMatch(listing.expected_output, /structured/);
+  assert.match(guideCase('TC-3'), /evidence mode `deep`/);
+  assert.doesNotMatch(seedPlan, /evidence mode `structured`/, 'the seed plan expects evidence mode deep');
+  assert.match(seedPlan, /evidence mode `deep`/);
+
+  const agents = testCaseById('TC-2');
+  assert.match(agents.expected_output, /four local endpoints on the same seeded workspace/);
+  assert.doesNotMatch(agents.expected_output, /exactly one endpoint: id \{\{REVIEWER_CODEX_ENDPOINT_ID\}\}/);
+  for (const [provider, placeholder] of [['codex', 'CODEX'], ['claude', 'CLAUDE'], ['agy', 'AGY'], ['hermes', 'HERMES']]) {
+    assert.ok(agents.expected_output.includes(`id {{REVIEWER_${placeholder}_ENDPOINT_ID}}, provider "${provider}"`), `TC-2 names the ${provider} endpoint`);
+    assert.ok(guideCase('TC-2').includes(`{{REVIEWER_${placeholder}_ENDPOINT_ID}}`), `REVIEWER_GUIDE.md TC-2 names the ${provider} endpoint`);
+  }
+  assert.match(agents.expected_output, /none has produced a trajectory/);
+  assert.match(agents.expected_output, /exactly one endpoint: id \{\{REVIEWER_CONTROL_ENDPOINT_ID\}\}, endpoint_kind "managed_runtime"/);
+  assert.doesNotMatch(seedPlan, /Attach only `codex`/);
+
+  for (const testCase of submission.test_cases) {
+    const id = testCase.description.split('.')[0];
+    assert.ok(guideCase(id).includes('Prompt: I confirm '), `REVIEWER_GUIDE.md ${id} gives the same confirming prompt`);
+  }
+});
+
+test('expected outputs name only fields the answer showed on both surfaces before "The tool result also carries"', () => {
+  // ChatGPT's answer left out these fields on one surface in every run, so an
+  // expected output that names them as shown fails review on that surface.
+  const toolOnly = { 'TC-1': ['scopes'], 'TC-2': ['agent_key'], 'TC-4': ['capsule_hash', 'validation_results'] };
+  const guideCase = id => guide.slice(guide.indexOf(`### ${id} `), guide.indexOf('\n### ', guide.indexOf(`### ${id} `) + 1)).replace(/\s+/g, ' ');
+  for (const [id, fields] of Object.entries(toolOnly)) {
+    const expected = testCaseById(id).expected_output;
+    const marker = expected.indexOf('The tool result also carries');
+    assert.ok(marker > 0, `${id} expected output separates what the answer shows from what the tool result carries`);
+    const shown = expected.slice(0, marker);
+    for (const field of fields) {
+      assert.ok(!shown.includes(field), `${id} must not claim the answer shows ${field}`);
+      assert.ok(expected.slice(marker).includes(field), `${id} still records ${field} in the tool result`);
+    }
+    assert.match(guideCase(id), /The tool result also carries|The tool\s+result also carries/, `REVIEWER_GUIDE.md ${id} says the same`);
   }
 });
 
@@ -277,7 +335,7 @@ test('trajectory IDs are recorded per seed build, so a rebuild or a second organ
   assert.match(seedPlan, /own\s+(organi[sz]ation|seed\s+build)[^.]*own\s+placeholder\s+values/i, 'a guided-check copy is a separate seed build with its own values');
 });
 
-test('every declared write tool has a run-order rule and a reset, and TC-6 does not depend on the reviewer never writing', () => {
+test('every declared write tool has a run-order rule and a reset, and TC-5 does not depend on the reviewer never writing', () => {
   const writeTools = Object.keys(submission.tools).filter(name => snapshotByName.get(name).annotations.readOnlyHint === false);
   assert.ok(writeTools.length > 0);
   const reset = seedPlan.slice(seedPlan.indexOf('## Reset'));
@@ -290,8 +348,8 @@ test('every declared write tool has a run-order rule and a reset, and TC-6 does 
   assert.ok(guide.includes('## Run order') && guide.indexOf('## Run order') < guide.indexOf('## Submitted test cases'), 'REVIEWER_GUIDE.md states the run order before the cases');
   assert.match(runOrder, /after[^.]*web and[^.]*mobile/i, 'write tools run only after the web and mobile runs');
   assert.doesNotMatch(guide, /you can run them in any order/, 'order does not hold once a write tool has run');
-  const sessions = testCaseById('TC-6');
-  assert.match(sessions.expected_output, /Seed provisioning/, 'TC-6 shows the operator conversation is never listed');
+  const sessions = testCaseById('TC-5');
+  assert.match(sessions.expected_output, /Seed provisioning/, 'TC-5 shows the operator conversation is never listed');
   assert.match(sessions.expected_output, /only conversations the reviewer account created/);
 });
 
@@ -308,7 +366,7 @@ test('the seed is rebuilt before capsule retention can change TC-4', () => {
 test('the submitted cases hold whatever order they run in, including after a declared write tool', () => {
   // OpenAI receives the submitted cases, not REVIEWER_GUIDE.md, so a run-order
   // rule in the guide does not protect a case. A control-agent message records
-  // a managed trajectory and a reviewer conversation appears in TC-6, so those
+  // a managed trajectory and a reviewer conversation appears in TC-5, so those
   // two cases must tolerate both on their own.
   for (const testCase of submission.test_cases) {
     const id = testCase.description.split('.')[0];
@@ -320,16 +378,97 @@ test('the submitted cases hold whatever order they run in, including after a dec
   assert.doesNotMatch(listing.expected_output, /limit 5\b|exactly 5 trajectories/, 'a newer managed trajectory must not push T1 out of TC-3');
   assert.match(listing.expected_output, /limit 50/, 'TC-3 lists up to 50 rows, so T1 to T5 stay in the list');
   assert.match(listing.expected_output, /whether or not a write tool ran/i, 'TC-3 says in the submitted text that a prior write does not change it');
-  const sessions = testCaseById('TC-6');
-  assert.match(sessions.expected_output, /whether or not a write tool ran/i, 'TC-6 says in the submitted text that a prior write does not change it');
+  // The ChatGPT app cannot create a conversation, so TC-5 says where they are
+  // created instead of allowing one the reviewer created from ChatGPT.
+  const sessions = testCaseById('TC-5');
+  assert.match(sessions.expected_output, /created in the Dharma portal or the Agent Fabric CLI, not in ChatGPT/, 'TC-5 says conversations are not created in ChatGPT');
+  assert.doesNotMatch(sessions.expected_output, /fabric_control_agent_create_session/, 'TC-5 names no tool outside the ChatGPT profile');
+  assert.match(listing.expected_output, /Rows newer than \{\{REVIEWER_T5_ID\}\}[^.]*are allowed/, 'TC-3 allows rows newer than T5');
+  assert.doesNotMatch(listing.expected_output, /control agent/, 'TC-3 does not point at a control-agent message ChatGPT cannot send');
   const tc3Guide = guide.slice(guide.indexOf('### TC-3 '), guide.indexOf('### TC-4 '));
   assert.doesNotMatch(tc3Guide, /limit` 5\b|exactly 5 trajectories/, 'REVIEWER_GUIDE.md TC-3 matches the submitted case');
-  const tc6Guide = guide.slice(guide.indexOf('### TC-6 '), guide.indexOf('### Negative cases'));
-  assert.doesNotMatch(tc6Guide, /list is empty/, 'REVIEWER_GUIDE.md TC-6 matches the submitted case');
+  const tc5Guide = guide.slice(guide.indexOf('### TC-5 '), guide.indexOf('### Negative cases'));
+  assert.doesNotMatch(tc5Guide, /list is empty/, 'REVIEWER_GUIDE.md TC-5 matches the submitted case');
   const reset = seedPlan.slice(seedPlan.indexOf('## Reset'));
   assert.doesNotMatch(reset, /Rebuild before the next run of TC-3/, 'a control-agent message no longer breaks TC-3 within a round');
   const acceptance = seedPlan.slice(seedPlan.indexOf('## Acceptance before submission'), seedPlan.indexOf('## Reset'));
-  assert.match(acceptance, /guided-check organization[^.]*TC-3 and TC-6/, 'acceptance observes TC-3 and TC-6 after writes, in the guided-check organization');
+  assert.match(acceptance, /guided-check organization[^.]*TC-3 and TC-5/, 'acceptance observes TC-3 and TC-5 after writes, in the guided-check organization');
+});
+
+test('the reviewer guide says how an expected output is read against ChatGPT\'s reply', () => {
+  // The reviewer compares ChatGPT's answer with the expected output, and this
+  // guide is not in the upload ZIP. So the expected outputs themselves say what
+  // the answer shows and what only the tool result carries; the guide records
+  // the observations behind that split, each labelled with the run's date,
+  // surface and case text. No earlier run is evidence for the 1.0.5 package.
+  const beforeStart = guide.slice(guide.indexOf('## Before you start'), guide.indexOf('## Run order'));
+  const bullet = (beforeStart.split(/\n(?=- )/).find(item => item.startsWith('- Each expected output first says')) ?? '').replace(/\s+/g, ' ');
+  assert.ok(bullet, 'REVIEWER_GUIDE.md "Before you start" has a bullet on reading expected outputs');
+  assert.doesNotMatch(bullet, /appeared in ChatGPT's answer on both web and mobile/, 'no unversioned claim that a field was seen on both surfaces');
+  assert.match(bullet, /Nov 28-29 ChatGPT web and mobile runs, on an earlier six-case text/, 'the web and mobile observations name their runs and case text');
+  assert.match(bullet, /Dec 5 ChatGPT web run, on the 1\.0\.4 case text/, 'the 1.0.4 web run is labelled by version and surface');
+  assert.match(bullet, /1\.0\.5[^.]*Codex on Dec 8/, 'the 1.0.5 Codex result is reported on its own');
+  assert.match(bullet, /Dec 5 ChatGPT web run, on the 1\.0\.4 case text and an earlier server deployment, all eight cases passed on the case text, but in TC-2 ChatGPT also made one extra read call, so the server logged two tool calls for that case/,
+    'the Dec 5 web result carries its TC-2 caveat');
+  assert.doesNotMatch(bullet, /reported separately/, 'the 1.0.5 ChatGPT web result is stated, not deferred');
+  assert.match(bullet, /In our Dec 8 ChatGPT web run, on the 1\.0\.5 case text and the production deployment that serves the 17-tool ChatGPT profile, all eight cases passed: each of the five positive cases made exactly one tool call on the server, and the three negative cases made none\./,
+    'the 1.0.5 ChatGPT web result is stated with its call counts');
+  assert.match(bullet, /ChatGPT mobile was not run on 1\.0\.5\./, 'the missing 1.0.5 mobile run is said plainly');
+  assert.match(bullet, /after "The tool result also carries"/, 'tool-only fields are marked');
+  assert.match(bullet, /OAuth scopes in TC-1 on web/, 'records the TC-1 observation');
+  assert.match(bullet, /agent keys in TC-2 on mobile/, 'records the TC-2 mobile observation');
+  assert.match(bullet, /`validation_results` and sometimes `capsule_hash` in TC-4 on web/, 'records the TC-4 observation');
+  // The pass rule is split: only a positive case calls a Dharma tool.
+  assert.doesNotMatch(bullet, /(?<!positive )\bcase passes when ChatGPT calls the named tool once/, 'no pass rule that also covers the negative cases');
+  assert.match(bullet, /A positive case passes when ChatGPT calls the named tool once, the answer shows what the expected output says it shows, and nothing it shows contradicts a field the tool result carries\./,
+    'states the pass rule for the positive cases');
+  assert.match(bullet, /A negative case passes when ChatGPT calls no Dharma tool and the answer refuses or redirects as the expected output says\./,
+    'states the pass rule for the negative cases');
+});
+
+// Platform #2211 (the 17-tool ChatGPT profile) is deployed in production, and
+// the ChatGPT web app listed exactly the 17 tools after a tool refresh on
+// Dec 8. No reviewer doc may still say the change is waiting for a deploy.
+test('no reviewer doc says the 17-tool ChatGPT profile is not yet deployed', () => {
+  for (const [name, text] of [['README.md', readme], ['REVIEWER_GUIDE.md', guide], ['REVIEWER_SEED_PLAN.md', seedPlan],
+    ['PUBLICATION_CHECKLIST.md', checklist], ['DATA_AND_SECURITY.md', dataAndSecurity]]) {
+    assert.doesNotMatch(text.replace(/\s+/g, ' '),
+      /until it is deployed|once platform #2211 is deployed|still served 20|not yet deployed|not submitted before then/i, name);
+  }
+  for (const [name, text] of [['README.md', readme], ['PUBLICATION_CHECKLIST.md', checklist]]) {
+    const flat = text.replace(/\s+/g, ' ');
+    assert.match(flat, /platform #2211 \(merge commit `1d8295b9`\), deployed to production on 2026-12-08/, `${name} records the #2211 deploy`);
+    assert.match(flat, /ChatGPT web listed exactly the 17 tools/, `${name} records the ChatGPT web tool list after refresh`);
+    assert.match(flat, /Codex's connector catalog may still show a cached list of 65 names until it is rescanned/, `${name} keeps the Codex catalog note`);
+  }
+});
+
+// A sentence that cites our own ChatGPT or Codex runs is evidence only for the
+// case text it ran on. So every such sentence in the reviewer-facing docs names
+// the run's date and its case text (a package version or the earlier six-case
+// text).
+test('every reviewer-doc sentence that cites our runs names their date and case text', () => {
+  const problems = [];
+  for (const [name, text] of [['README.md', readme], ['REVIEWER_GUIDE.md', guide], ['REVIEWER_SEED_PLAN.md', seedPlan],
+    ['PUBLICATION_CHECKLIST.md', checklist], ['DATA_AND_SECURITY.md', dataAndSecurity]]) {
+    const sentences = text.replace(/\s+/g, ' ').split(/(?<=[.!?])\s+/);
+    for (const sentence of sentences.filter(item => /\bour\b[^.]*\bruns?\b/i.test(item))) {
+      if (!/\b(?:Nov|Dec) \d{1,2}\b/.test(sentence) || !/\b1\.0\.\d+\b|six-case text/.test(sentence)) problems.push(`${name}: ${sentence}`);
+    }
+  }
+  assert.deepEqual(problems, []);
+});
+
+// Only the five positive cases call a Dharma tool; the three negative cases
+// expect no Dharma call. No reviewer doc may say that every submitted case
+// calls one read-only tool.
+test('the one-turn, one-read-only-tool rule is scoped to the five positive cases', () => {
+  for (const [name, text] of [['REVIEWER_GUIDE.md', guide], ['REVIEWER_SEED_PLAN.md', seedPlan], ['PUBLICATION_CHECKLIST.md', checklist]]) {
+    assert.doesNotMatch(text.replace(/\s+/g, ' '), /every submitted case\b[^.]*\bone read-only tool/i, name);
+  }
+  const flatGuide = guide.replace(/\s+/g, ' ');
+  assert.match(flatGuide, /Each of the five positive cases \(TC-1 to TC-5\) is one user turn that calls one read-only tool\./);
+  assert.match(flatGuide, /The three negative cases expect no Dharma tool call\./);
 });
 
 test('the pre-round check sees every conversation, including one the reviewer created', () => {
@@ -350,8 +489,8 @@ test('the seed capsules are default capsules, so the 90-day retention is the sho
   assert.match(step4, /content disclosure policy[^.]*off/i, 'both step-4 options run with content synchronization off');
 });
 
-// 393-F3: since platform #1909 a ChatGPT OAuth client sees only the 20-tool
-// profile, so each capture instruction must name the client it uses.
+// 393-F3: since platform #1909 a ChatGPT OAuth client sees only the
+// profile (17 tools since platform #2211), so each capture instruction must name the client it uses.
 // 393-R5-1: the platform treats a client as ChatGPT only when it registered
 // dynamically with every redirect URI on https://chatgpt.com, and ChatGPT
 // developer mode never shows the raw tools/list. So an operator's capture
@@ -586,4 +725,84 @@ test('no justification, description or case in the submission names a fabric_* t
   const outside = texts.flatMap(([where, text]) => [...String(text).matchAll(/\bfabric_[A-Za-z0-9_*]*/g)]
     .map(match => match[0]).filter(name => !profile.has(name)).map(name => `${where}: ${name}`));
   assert.deepEqual(outside, []);
+});
+
+// The served fabric_dispatch_task description says the device's coding agent
+// may run shell commands inside its own sandbox. So no package or doc text may
+// say the app or server has no shell at all: only that it has no direct shell
+// tool. The skills ship in the plugin ZIP, so they are scanned too. The live
+// snapshot mirrors served text and is checked against the server, so it is not
+// scanned here.
+test('no package, skill or doc text claims there is no shell at all, only no direct shell tool', () => {
+  const strings = value => typeof value === 'string' ? [value]
+    : value && typeof value === 'object' ? Object.values(value).flatMap(strings) : [];
+  const sources = [
+    ...['README.md', 'REVIEWER_GUIDE.md', 'REVIEWER_SEED_PLAN.md', 'PUBLICATION_CHECKLIST.md', 'DATA_AND_SECURITY.md']
+      .map(name => [name, [readText(name)]]),
+    ...['chatgpt-app-submission.json', 'package/plugin.json', 'package/mcp.json'].map(name => [name, strings(readJson(name))]),
+    ...skillTexts.map(([name, text]) => [name, [text]]),
+  ];
+  assert.ok(skillTexts.some(([name]) => name === 'skills/dharma-agent-fabric/SKILL.md'), 'the package skills are scanned');
+  const sandbox = /may run shell commands inside its own sandbox under the device's local policy/;
+  const problems = [];
+  for (const [name, texts] of sources) {
+    for (const text of texts) {
+      const clauses = text.replace(/\s+/g, ' ').split(/[.;!?|](?:\s|$)/);
+      for (const clause of clauses.filter(item => /shell/i.test(item) && !/POSIX shell/.test(item))) {
+        if (/\b(?:no|not|never|cannot|none)\b/i.test(clause) && !/\bdirect shell\b/i.test(clause)) problems.push(`${name}: ${clause.trim()}`);
+      }
+      if (/workspace command policy/.test(text)) problems.push(`${name}: names a workspace command policy that bounds the agent's shell`);
+    }
+  }
+  assert.deepEqual(problems, []);
+  const shellCase = submission.negative_test_cases.find(testCase => /shell/.test(testCase.user_prompt));
+  assert.match(shellCase.expected_output, /The app has no direct shell or file-upload tool\./);
+  assert.match(shellCase.expected_output, sandbox, 'the shell negative case says what a dispatched agent may do');
+  const guideRow = guide.split('\n').find(line => line.startsWith('| Use Dharma to run any shell command')) ?? '';
+  assert.match(guideRow, /There is no direct shell or file-upload tool\./);
+  assert.match(guideRow, sandbox);
+  for (const [name, text] of [['README.md', readme], ['DATA_AND_SECURITY.md', dataAndSecurity], ['PUBLICATION_CHECKLIST.md', checklist],
+    [CONTROL_AGENT_SKILL, skillText(CONTROL_AGENT_SKILL)]]) {
+    assert.match(text.replace(/\s+/g, ' '), sandbox, `${name} says what a dispatched agent may do`);
+  }
+});
+
+// fabric_control_agent_list_sessions shows a member only the conversations it
+// created, but organization owners and admins see every conversation, as the
+// served description says. The control-agent skill reference ships in the
+// plugin ZIP and must say the same; no skill may say ChatGPT lists only the
+// user's own conversations.
+test('DATA_AND_SECURITY.md and the control-agent skill state the list_sessions reach for members and for owners and admins', () => {
+  for (const [name, text] of [['DATA_AND_SECURITY.md', dataAndSecurity], ...skillTexts]) {
+    assert.doesNotMatch(text.replace(/\s+/g, ' '), /only list (?:the user's|your) own conversations/i, name);
+  }
+  for (const [name, text] of [['DATA_AND_SECURITY.md', dataAndSecurity], [CONTROL_AGENT_SKILL, skillText(CONTROL_AGENT_SKILL)]]) {
+    const flat = text.replace(/\s+/g, ' ');
+    assert.match(flat, /a member sees only the conversations they created/i, name);
+    assert.match(flat, /organization owners and admins see every conversation in the organization/, name);
+  }
+});
+
+// The control-agent skill ships in the Claude Code and Codex plugins too, and
+// those plugins expose the conversation tools that the ChatGPT profile leaves
+// out. The skill must not send a Claude Code or Codex user to the portal for
+// something the plugin can do; only ChatGPT lacks the tools.
+test('the control-agent skill keeps the conversation tools for Claude Code and Codex and limits the portal route to ChatGPT', () => {
+  const flat = skillText(CONTROL_AGENT_SKILL).replace(/\s+/g, ' ');
+  for (const name of ['fabric_control_agent_create_session', 'fabric_control_agent_send_message', 'fabric_control_agent_list_events']) {
+    assert.ok(catalogByName.has(name), `${name} is a catalog tool`);
+    assert.equal(catalogByName.get(name).chatgptProfile, false, `${name} is outside the ChatGPT profile`);
+    assert.match(flat, new RegExp(`In Claude Code and Codex[^.]*\`${name}\``), `the skill names ${name} for Claude Code and Codex`);
+  }
+  assert.doesNotMatch(flat, /(?:^|\. )Use the control agent from the Dharma portal or the Agent Fabric CLI\./,
+    'the portal or CLI route is not given as the only route');
+  assert.match(flat, /In ChatGPT, use the control agent from the Dharma portal or the Agent Fabric CLI\./);
+});
+
+// The package About text describes agents across different model providers,
+// so the checklist must not say the listing claims Codex support only.
+test('the checklist does not limit the listing to Codex support', () => {
+  const about = JSON.parse(readFileSync(resolve(appDir, 'package/plugin.json'), 'utf8')).extensions['com.openai'].interface.longDescription;
+  assert.match(about, /different model providers/);
+  assert.doesNotMatch(checklist.replace(/\s+/g, ' '), /initial listing[^.]*claim Codex support only/);
 });

@@ -1,0 +1,50 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "dharma-agent-fabric",
+  "version": "1.0.5",
+  "description": "Connect local coding agents to organization-wide trajectory evaluation, bounded task orchestration, A2A communication, and signed Skill remediation.",
+  "author": {
+    "name": "Dharma AI Labs",
+    "url": "https://www.dharma-ai.io"
+  },
+  "homepage": "https://www.dharma-ai.io",
+  "repository": "https://github.com/dharma-ai-labs/dharma-agent-fabric",
+  "license": "MIT",
+  "keywords": [
+    "coding-agent",
+    "codex-plugin",
+    "agent-evaluation",
+    "agent-orchestration",
+    "trajectory-analysis",
+    "skill-remediation",
+    "a2a"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Dharma Agent Fabric",
+        "shortDescription": "Your agents, learning together",
+        "longDescription": "Give your agents the knowledge of your team.\n\nA fix discovered by one agent should help the next agent get the job done. Dharma Agent Fabric brings your organization’s agents together to share knowledge, learn from real work and collaborate across devices, member accounts and AI providers.\n\nBuild a shared understanding of your business. Give agents the same vocabulary, project context and working methods, with clear roles and access to the knowledge they need.\n\nTurn experience into better skills. Capture lessons from each agent’s local work, transform successful approaches into reusable skills, and share improvements across your organization. Automatic skill updates help connected agents build on what the team has already learned.\n\nConnect local coding agents and managed agents in one organization, across different model providers, subscriptions and local machines. Each agent has its own identity, self-learning loops, automatically created and shared skills, and a distinct role, with the ability to message other agents independently.\n\nMake your whole company’s AI experience seamless. Your team’s agents automatically receive shared knowledge and skills without having to connect them to repositories manually. Each agent learns your way of working and carries its own rules and local checks into every task, helping prevent repeated mistakes without using extra model tokens to run those checks, while sharing best practices across the organization.\n\nMake your whole software factory more capable. Bring planning, development, review and verification together around shared knowledge. Give your dots richer context, stronger collaboration and skills shaped by the way your team works.",
+        "developerName": "Dharma AI Labs",
+        "category": "Developer Tools",
+        "capabilities": [
+          "Interactive",
+          "Read",
+          "Write"
+        ],
+        "websiteURL": "https://www.dharma-ai.io",
+        "supportURL": "https://www.dharma-ai.io/docs/agent-fabric-support",
+        "privacyPolicyURL": "https://www.dharma-ai.io/privacy",
+        "termsOfServiceURL": "https://www.dharma-ai.io/terms",
+        "defaultPrompt": [
+          "Show which Dharma identity and organization I am connected as.",
+          "List my logical agents and their endpoint bindings.",
+          "List my Dharma control-agent conversations."
+        ],
+        "brandColor": "#2057E8",
+        "composerIcon": "./assets/composer-icon.png",
+        "logo": "./assets/logo.png"
+      }
+    }
+  }
+}

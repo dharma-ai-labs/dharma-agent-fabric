@@ -21,7 +21,7 @@ The app authenticates the user to Dharma and exposes organization-level intent t
 ## Tool surface
 
 The hosted server registers 65 tools. Every authenticated client other than
-ChatGPT sees all 65; a ChatGPT connection sees only the 20-tool ChatGPT profile
+ChatGPT sees all 65; a ChatGPT connection sees only the 17-tool ChatGPT profile
 described below. `live-mcp-tools.snapshot.json` records them exactly as the server
 registers them: names, titles, descriptions, annotations, confirmation and
 required inputs. `mcp-tool-catalog.json` adds the backend scope, admin-only flag,
@@ -42,7 +42,10 @@ declares only the ChatGPT profile described below.
 
 What the server does not expose:
 
-- arbitrary shell, local file reads or unbounded evidence upload;
+- a direct shell tool, local file reads or unbounded evidence upload
+  (`fabric_dispatch_task` hands a bounded task to the device's coding agent,
+  which may run shell commands inside its own sandbox under the device's local
+  policy);
 - free-form agent chat outside a task or control-agent session;
 - a generic merge: `fabric_remediation_merge_pr` merges only the exact approved
   remediation pull request, for an organization admin, without bypassing a
@@ -61,15 +64,39 @@ hash, or rejects it with `fabric_control_reject_proposal`.
 ## ChatGPT tool profile
 
 `AGENTS.md` sets the security default "No direct merge or deployment
-authority". The ChatGPT app therefore declares a 20-tool profile, marked with
-`chatgptProfile: true` in the catalog: 17 reads, `fabric_dispatch_task`,
-`fabric_control_agent_create_session` and `fabric_control_agent_send_message`.
+authority". The ChatGPT app therefore declares a 17-tool profile, marked with
+`chatgptProfile: true` in the catalog: 16 reads and `fabric_dispatch_task`.
 It leaves out the remediation lifecycle (including `fabric_remediation_merge_pr`),
 skill release and every rollout tool (including `fabric_rollout_rollback`),
-learning-policy administration, control-agent execution, endpoint binding and
-evidence-request writes. `npm run mcp:catalog:verify` fails if the submission
-declares any other tool, or if the profile gains a merge, release or rollout
-tool. All submitted test cases use only read-only profile tools.
+learning-policy administration, endpoint binding, evidence-request writes and
+every control-agent tool except `fabric_control_agent_list_sessions`.
+`npm run mcp:catalog:verify` fails if the submission declares any other tool,
+or if the profile gains a merge, release or rollout tool. All submitted test
+cases use only read-only profile tools.
+
+Every model-callable operation in the ChatGPT app is a declared tool with its
+own description, input schema and annotations. The control-agent conversation
+tools (`fabric_control_agent_create_session`,
+`fabric_control_agent_send_message` and `fabric_control_agent_list_events`)
+are not in the profile: a control-agent message runs organization reads and
+records proposals that are not tools of the ChatGPT app. Conversations are
+created and messaged in the Dharma portal or the Agent Fabric CLI; ChatGPT
+only lists them with `fabric_control_agent_list_sessions`.
+`fabric_dispatch_task` itself calls no other MCP tool and no other Dharma
+operation: the server records and signs one task, and the selected device picks
+it up. The endpoint's local coding agent (for example Codex or Claude Code)
+works on it in a relay-owned Git worktree of that workspace, under the agent's
+own sandbox and tool limits and the device's local policy; depending on the
+agent, it may run shell commands inside its sandbox. Its `commandIds` can only
+name commands already registered in the workspace's local command policy; the
+device refuses any other ID before the agent starts. The submission's
+justifications for `fabric_dispatch_task` and
+`fabric_control_agent_list_sessions` are the server's descriptions of those
+tools, word for word.
+
+Release 1.0.5 of the plugin package: send_message, create_session and
+list_events are no longer in the ChatGPT app; every model-callable operation in
+this app is a declared tool with its own description, schema and annotations.
 
 Owner decision (Nick, 2026-10-31): ship a server-side filter keyed to the ChatGPT OAuth
 client in the HQ control plane, so ChatGPT is served only the declared profile.
@@ -77,11 +104,83 @@ AGENTS.md stays unchanged.
 
 The filter is live in production since platform #1909 (merge commit
 `724df4d7`, 2026-11-08). For a ChatGPT OAuth client, `tools/list` returns only
-the 20 profile tools and a call to any other tool is refused; if the server
+the profile tools and a call to any other tool is refused; if the server
 cannot tell which client it is serving, it returns an error rather than the
 full list. Other clients still see all 65 tools. The filter is a platform
-change and is not part of this package. With it live, the platform condition
-for submission is met; the submission itself is still the owner's action.
+change and is not part of this package. The 17-tool profile comes from
+platform #2211 (merge commit `1d8295b9`), deployed to production on
+2026-12-08, which removes the three control-agent conversation tools from the
+server's ChatGPT profile. On Dec 8 the server refused
+`fabric_control_agent_list_events` on the ChatGPT-profile path, and after the
+app's "Refresh tools", ChatGPT web listed exactly the 17 tools (16 read, 1
+write). Codex's connector catalog may still show a cached list of 65 names
+until it is rescanned; the server refuses the tools outside the profile there.
+The submission itself is still the owner's action.
+
+## Plugin package (ZIP for the OpenAI plugin portal)
+
+ChatGPT and Codex share one public plugin directory, so one plugin ZIP
+uploaded at the OpenAI plugin portal covers both. Only one review can be
+active per plugin, so there is no separate Codex submission.
+
+`node scripts/openai-plugin-package.mjs` builds the ZIP and refuses to write
+it if any rule below fails. Its contents, all at the ZIP root:
+
+| ZIP path | Source |
+| --- | --- |
+| `plugin.json` | `openai-app/package/plugin.json`, plus `extensions["com.openai"].review.test_cases` generated from the submission file |
+| `mcp.json` | `openai-app/package/mcp.json` (one `streamable-http` server, the same URL as `.mcp.json`) |
+| `assets/logo.png`, `assets/composer-icon.png` | `assets/` |
+| `skills/dharma-agent-fabric/` | `skills/dharma-agent-fabric/` |
+
+Rules the packager checks (`npm run plugin:openai-package:check` tests them):
+
+- a root `plugin.json` with settings under `extensions["com.openai"]`, so the
+  `.codex-plugin/plugin.json` overlay is not used and is not shipped;
+- `interface.logo` and `interface.composerIcon` are `./`-prefixed paths to
+  square PNGs in the ZIP, 48 to 4096 pixels and at most 5 MiB each (Codex
+  package validation requires both);
+- exactly five positive and three negative review cases, each with the fields
+  OpenAI names (`description`, `prompt`, `tools_triggered`,
+  `expected_behavior`; negative cases `description` and `prompt`);
+- no lifecycle hooks and no app references (`hooks`, `apps`, `.app.json`);
+- no `test_credentials` or `reviewer_instructions`: the reviewer password is
+  entered in the portal's Review details form, never in the ZIP;
+- no `{{...}}` placeholder left, unless `--allow-placeholders` builds a draft;
+  even a draft refuses a placeholder outside the review cases, since public
+  fields and `mcp.json` are never filled from the private copy;
+- exactly one MCP server with a transport type and an `https` URL, and its
+  `extensions["com.openai"].auth` object (the portal reads auth settings from
+  `mcp.json`): `oauth` with `client.mode` `dcr`, since the server uses Clerk
+  OAuth with dynamic client registration found through discovery; no client
+  id or secret in the package.
+
+To build the ZIP for upload, from the repository root, with the substituted
+copy of `chatgpt-app-submission.json` that stays outside the repository:
+
+```sh
+node scripts/openai-app-submission-filled.mjs <substituted-copy.json>
+node scripts/openai-plugin-package.mjs --submission <substituted-copy.json> --demo-recording-url <https URL of the walkthrough> --out <outside-the-repo>/dharma-agent-fabric-1.0.5.zip
+```
+
+A draft from the committed file (`--allow-placeholders`) is for checking the
+layout only and must never be uploaded for review. CI builds that draft on
+every push in the `openai-plugin-package` job and keeps it as the workflow
+artifact `openai-plugin-package-draft`; its build summary lists the review
+placeholders the private copy supplies.
+
+Both icons are the cleaned Dharma mark: the Claude plugin icon
+(`plugins/claude/dharma-agent-fabric/assets/logo.png`) without the faint
+four-point sparkle in its bottom-right corner, 512x512 PNG. Country
+availability (`publication.countries`) and the video walkthrough URL are not
+set in the package yet.
+
+The fifth positive case of the earlier app submission was dropped: it
+expected `fabric_list_workspaces` to fail with `insufficient_scope` for a
+`developer` member. It was the only positive case whose correct result is an
+error, which a reviewer can read as a failed case, and the other five cover
+identity, agents, trajectories, evidence and control-agent conversations. The
+former TC-6 is now TC-5.
 
 ## Keeping the package in step with the server
 
@@ -114,7 +213,7 @@ for submission is met; the submission itself is still the owner's action.
   `unknown` with the single reason `not_supplied`. Do not add confirmation
   values, or source, host, submitted or released snapshots, that nobody
   observed. ChatGPT developer mode never shows the raw `tools/list`, so the
-  ChatGPT side is checked there: the connector lists exactly the 20 tools
+  ChatGPT side is checked there: the connector lists exactly the 17 tools
   marked `chatgptProfile: true` in `mcp-tool-catalog.json`, and when asked to
   call a tool outside the profile, ChatGPT does not offer the tool and the
   conversation shows no `tools/call` to it (`REVIEWER_SEED_PLAN.md`,
@@ -126,7 +225,7 @@ for submission is met; the submission itself is still the owner's action.
   `--profile chatgpt` is only for a capture that really came through a
   ChatGPT-registered OAuth client (one registered dynamically with every
   redirect URI on `https://chatgpt.com`); the usual operator cannot make one.
-  Such a capture is checked against the 20-tool profile by replacing the last
+  Such a capture is checked against the 17-tool profile by replacing the last
   command with
   `node scripts/verify-mcp-catalog.mjs --snapshot-manifest manifest.json --profile chatgpt`,
   against the same criterion. Refresh `live-mcp-tools.snapshot.json` only when
