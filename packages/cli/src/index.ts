@@ -6276,8 +6276,10 @@ async function syncWorkspacePolicy(
   policyRevision: string,
   apply = true,
   providerIds: ProviderId[] | null = null,
+  probed: ProviderCapability[] | null = null,
 ) {
-  const providers = await providerCapabilitiesForWorkspacePolicy(providerIds ?? await connectedProviderScope(item.workspaceId));
+  const providers = probed
+    ?? await providerCapabilitiesForWorkspacePolicy(providerIds ?? await connectedProviderScope(item.workspaceId));
   const telemetry = await relayAutostartReport();
   return withWorkspacePolicySyncOrder(fabric, item.workspaceId,
     () => syncWorkspacePolicyHoldingRefreshLock(fabric, item, policyRevision, apply, providers, telemetry));
@@ -6420,7 +6422,16 @@ async function registerWorkspaceBeforeRepositoryBind(
   // Repository connect is fenced by a server-side workspace, provider capability,
   // and signed device-session record. Register those facts before requesting the
   // permanent repository binding and control branch.
-  const synchronized = await syncWorkspacePolicy(fabric, item, policyRevision, true, providerIds);
+  const providers = await providerCapabilitiesForWorkspacePolicy(providerIds ?? await connectedProviderScope(item.workspaceId));
+  const synchronized = await syncWorkspacePolicy(fabric, item, policyRevision, true, providerIds, providers);
+  // HQ binds the repository endpoint only to a registered provider that can take tasks. Without one the connect
+  // fails after the binding and branch exist, so stop before it. The workspace stays registered for a resume.
+  if (!providers.some(provider => provider.taskExecution !== 'unavailable')) {
+    const names = providers.map(provider => provider.provider).join(', ') || 'no provider';
+    throw new Error(`repository_connect_provider_unavailable: ${names} cannot take tasks on this device; its executable `
+      + 'was not found on PATH or failed the PATH protection check. Run `dharma status` in a terminal where the '
+      + 'coding agent runs, fix what it reports, then run `dharma onboard --resume` with the same options.');
+  }
   const canonical = reconcileWorkspaceRegistration(await registry(), item, synchronized);
   const registered = await bindRepositoryAgent(fabric, canonical);
   return { registered, synchronized };

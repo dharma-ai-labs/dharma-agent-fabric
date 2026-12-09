@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { access, mkdtemp, open, readFile, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, isAbsolute, relative, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { EvidenceState, ProviderCapability, ProviderId } from '@dharma-ai-labs/agent-fabric-contracts';
@@ -153,6 +153,22 @@ export type ProviderProcessRunner = (input: {
   environment?: Record<string, string>;
 }) => Promise<{ exitCode: number | null; signal: NodeJS.Signals | null; timedOut: boolean; stdout: Buffer; stderr: Buffer }>;
 
+/**
+ * The global npm bin directory of the Codex that started this process, or null. Codex runs commands through a login
+ * shell (`bash -lc`), and a login shell can reset PATH (Debian's /etc/profile does), so a codex under a per-user npm
+ * prefix such as ~/.npm-global is then not on PATH for the setup it runs. Codex's npm launcher names its package root
+ * in CODEX_MANAGED_PACKAGE_ROOT; only the npm global layout `<prefix>/lib/node_modules/@openai/codex` is used, and
+ * its `<prefix>/bin` goes after every PATH entry, so it only matters when no other codex is found. The Linux PATH
+ * protection checks still apply to it.
+ */
+function codexNpmBinDirectory(packageRoot: string | undefined): string | null {
+  if (typeof packageRoot !== 'string' || !isAbsolute(packageRoot)) return null;
+  const scope = dirname(packageRoot), modules = dirname(scope), lib = dirname(modules);
+  if (basename(packageRoot) !== 'codex' || basename(scope) !== '@openai' || basename(modules) !== 'node_modules'
+    || basename(lib) !== 'lib') return null;
+  return join(dirname(lib), 'bin');
+}
+
 export function providerProcessEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const allowed = [
     'PATH', 'Path', 'HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'TMP', 'TEMP', 'TMPDIR',
@@ -168,6 +184,8 @@ export function providerProcessEnvironment(source: NodeJS.ProcessEnv = process.e
   const localBin = resolve(home, '.local', 'bin');
   const pathEntries = (env[pathName] || '').split(delimiter).filter(Boolean);
   if (!pathEntries.includes(localBin)) pathEntries.push(localBin);
+  const codexBin = codexNpmBinDirectory(source.CODEX_MANAGED_PACKAGE_ROOT);
+  if (codexBin && !pathEntries.includes(codexBin)) pathEntries.push(codexBin);
   env[pathName] = pathEntries.join(delimiter);
   env.NO_COLOR = '1';
   env.DHARMA_AGENT_FABRIC_TASK = '1';
