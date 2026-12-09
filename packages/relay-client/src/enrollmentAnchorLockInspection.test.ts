@@ -6,40 +6,46 @@ import {fileURLToPath} from 'node:url';
 import {runInNewContext} from 'node:vm';
 import test from 'node:test';
 import ts from 'typescript';
-import type {acquireEnrollmentAnchorLock} from './enrollmentAnchorLock.js';
+import type {acquireEnrollmentAnchorLock, AnchorLockReclaim} from './enrollmentAnchorLock.js';
 import {HostOperationFence} from './hostOperationScope.js';
 
 async function inspectionFixture(input: {
   kind: 'primary' | 'recovery'; platform?: string; code?: string;
   releaseOnWait?: boolean; denyPublication?: boolean; denyLiveness?: boolean; withdrawOnWait?: boolean;
+  wallClock?: boolean;
 }) {
   const root = await fs.mkdtemp(resolve(import.meta.dirname, 'fixture-lock-inspection-'));
   const path = resolve(root, 'anchor.lock');
   const blocked = input.kind === 'recovery' ? path + '.recovery' : path;
   await fs.writeFile(blocked, '123\n');
   const denial = Object.assign(new Error('synthetic inspection denied'), {code: input.code ?? 'EPERM'});
-  let clock = 0, deniedReads = 0, waits = 0, allowed = true;
+  // A wall clock lets an owner file's real ctime count as old enough for the reuse check.
+  let clock = input.wallClock ? Date.now() : 0, deniedReads = 0, waits = 0, allowed = true;
   const effects: string[] = [];
   let withdrawnAt: number | null = null;
   let timerFailure: unknown;
   const source = await fs.readFile(fileURLToPath(new URL('../src/enrollmentAnchorLock.ts', import.meta.url)), 'utf8');
   const ast = ts.createSourceFile('lock.ts', source, ts.ScriptTarget.Latest, true);
-  const declarations = ast.statements.filter(node => ts.isFunctionDeclaration(node)
-    && node.name?.text === 'acquireEnrollmentAnchorLock');
-  assert.equal(declarations.length, 1);
-  const compiled = ts.transpileModule(declarations[0]!.getText(ast).replace('export async', 'async'), {
+  // acquire and the module helpers its reclaim paths call; every other module name stays undefined in the context.
+  const names = ['acquireEnrollmentAnchorLock', 'ownerPidReused', 'recordReclaim', 'reclaimEvent', 'START_AFTER_MARKER_MS',
+    'heldPrimaryLocks'];
+  const declarations = ast.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? '')
+    || ts.isVariableStatement(node) && node.declarationList.declarations
+      .some(item => ts.isIdentifier(item.name) && names.includes(item.name.text)));
+  assert.equal(declarations.length, names.length);
+  const compiled = ts.transpileModule(declarations.map(node => node.getText(ast).replace(/^export /, '')).join('\n'), {
     compilerOptions: {target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.None}, reportDiagnostics: true,
   });
   assert.equal(compiled.diagnostics?.filter(item => item.category === ts.DiagnosticCategory.Error).length, 0);
   // All files are this fixture's own fresh directory. Process ownership and time are injected.
   const acquire = runInNewContext(compiled.outputText + '\nacquireEnrollmentAnchorLock', {
-    ...fs, dirname, randomUUID, Error,
+    ...fs, basename, dirname, randomUUID, Error,
     process: {platform: input.platform ?? 'win32', pid: 456, getuid: () => 0,
       kill: () => {
         if (input.denyLiveness) throw denial;
         assert.fail('an unreadable owner must never reach a process-liveness decision');
       }},
-    Date: {now: () => clock},
+    Date: Object.assign(class extends Date {}, {now: () => clock}),
     mkdir: async (name: string, options: {recursive: true; mode: number}) => {
       effects.push('mkdir'); return fs.mkdir(name, options);
     },
@@ -123,7 +129,6 @@ test('other permission and publication denials are not reclassified as Windows i
   for (const input of [
     {platform: 'linux', code: 'EPERM'}, {platform: 'win32', code: 'EACCES'},
     {platform: 'win32', code: 'EPERM', denyPublication: true},
-    {platform: 'win32', code: 'EPERM', denyLiveness: true},
   ]) {
     const f = await inspectionFixture({kind: 'recovery', ...input});
     try {
@@ -133,6 +138,81 @@ test('other permission and publication denials are not reclassified as Windows i
       assert.deepEqual(await fs.readdir(f.root), [basename(f.blocked)]);
     } finally {await f.cleanup();}
   }
+});
+
+// On Windows, EPERM from the liveness check means a process this user cannot open has the PID. For a recovery
+// mutex that may be a reused PID, so the waiter waits (and checks the start time once the mutex is old) instead of
+// failing; the start time is not asked for this fresh mutex.
+test('a Windows recovery owner this user cannot open is waited for, never reported or reclaimed', async () => {
+  const f = await inspectionFixture({kind: 'recovery', platform: 'win32', code: 'EPERM', denyLiveness: true});
+  try {
+    await assert.rejects(f.acquire(f.path, undefined, 100), /connection_anchor_busy/);
+    assert.equal(f.waits(), 4);
+    assert.equal(await fs.readFile(f.blocked, 'utf8'), '123\n');
+    assert.deepEqual(await fs.readdir(f.root), [basename(f.blocked)]);
+  } finally {await f.cleanup();}
+});
+
+// The same EPERM for a primary lock: the PID may have been handed to a process this user cannot open after the
+// owner died. Only a start time proven later than the lock file makes it someone else's process.
+test('a Windows primary owner this user cannot open is taken over only when its PID started after the lock', async () => {
+  const cases = [
+    {name: 'started a minute after the lock', startedAt: (written: number) => written + 60_000, takenOver: true},
+    {name: 'no verifiable start time', startedAt: () => null, takenOver: false},
+    {name: 'started before the lock', startedAt: (written: number) => written - 1000, takenOver: false},
+  ];
+  for (const item of cases) {
+    const f = await inspectionFixture({kind: 'primary', platform: 'win32', code: 'EPERM', denyLiveness: true,
+      wallClock: true});
+    try {
+      const written = Number((await fs.stat(f.blocked, {bigint: true})).mtimeMs);
+      const asked: number[] = [];
+      const events: AnchorLockReclaim[] = [];
+      const options = {reuseCheckAgeMs: 0, onReclaim: (event: AnchorLockReclaim) => {events.push(event);},
+        processStartedAt: async (pid: number, check?: {ownRuntimeUnverifiable?: boolean}) => {
+          // An owner of ours running elevated is also one this user cannot open, so our runtime is no proof.
+          // The flag object comes from the module's own vm context, so only its field is compared.
+          assert.equal(check?.ownRuntimeUnverifiable, true);
+          asked.push(pid); return item.startedAt(written);
+        }};
+      if (item.takenOver) {
+        const release = await f.acquire(f.path, undefined, 100, options);
+        try {
+          await release.assertHeld();
+          assert.equal(await fs.readFile(f.path, 'utf8'), '456\n', item.name);
+        } finally {await release();}
+        assert.deepEqual(await fs.readdir(f.root), [], item.name);
+        assert.equal(events.length, 1, item.name);
+        assert.equal(events[0]!.marker, 'primary');
+        assert.equal(events[0]!.reason, 'owner_pid_reused');
+        assert.equal(events[0]!.ownerPid, 123);
+        assert.equal(events[0]!.by, 456);
+        assert.equal(events[0]!.lock, 'anchor.lock');
+        assert.equal(events[0]!.markerWrittenAt, new Date(written).toISOString());
+      } else {
+        await assert.rejects(f.acquire(f.path, undefined, 100, options), /connection_anchor_busy/, item.name);
+        // A live or unverifiable owner never takes the mutex, and its lock stays as it was.
+        assert.equal(f.links(), 0, item.name);
+        assert.equal(await fs.readFile(f.blocked, 'utf8'), '123\n', item.name);
+        assert.deepEqual(await fs.readdir(f.root), [basename(f.blocked)], item.name);
+        assert.equal(events.length, 0, item.name);
+      }
+      // One start-time check per lock file and acquire, however often the loop comes back to it.
+      assert.deepEqual(asked, [123], item.name);
+    } finally {await f.cleanup();}
+  }
+});
+
+test('a fresh Windows primary owner this user cannot open is waited for without a start-time check', async () => {
+  const f = await inspectionFixture({kind: 'primary', platform: 'win32', code: 'EPERM', denyLiveness: true,
+    wallClock: true});
+  try {
+    await assert.rejects(f.acquire(f.path, undefined, 100,
+      {processStartedAt: () => assert.fail('a lock younger than the reuse-check age is not checked')}),
+    /connection_anchor_busy/);
+    assert.equal(f.waits(), 4); assert.equal(f.links(), 0);
+    assert.equal(await fs.readFile(f.blocked, 'utf8'), '123\n');
+  } finally {await f.cleanup();}
 });
 
 test('host withdrawal during an uninspectable-owner wait admits only the removal of its own candidate', async () => {
