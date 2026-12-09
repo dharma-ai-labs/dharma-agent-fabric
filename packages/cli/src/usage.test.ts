@@ -20,6 +20,7 @@ test('help lists handoffs dispatch and says repository questions need another de
   assert.match(note, /repositories ask reaches only an endpoint on another device/);
   assert.match(note, /role-discover --workspace-id <workspace> without --category/);
   assert.match(note, /same device, use handoffs dispatch --confirm --body-file <handoff\.json>/);
+  assert.match(note, /Without such a task, use tasks dispatch --confirm --body-file <task\.json>/);
 });
 
 test('shipped CLI instructions describe the bounded exact-work audit', async () => {

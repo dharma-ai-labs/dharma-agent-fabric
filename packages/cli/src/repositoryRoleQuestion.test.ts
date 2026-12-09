@@ -119,6 +119,29 @@ test('repository question can target a specific discovered peer instead of the f
   assert.equal((posted as { targetEndpointId: string }).targetEndpointId, bob.endpointId);
 });
 
+test('repository question skips another provider of the same workspace', async () => {
+  const local = { ...target, endpointId: '17f61652-a5eb-46e4-930c-9478cd4a9c31', workspaceId: scope.workspaceId };
+  const posted: string[] = [];
+  const ask = (targetEndpointId?: string) => askRepositoryRoleQuestion({ scope, category: 'verifier-design',
+    question: 'Review this.', targetEndpointId, transport: {
+      signedGet: async () => ({ ok: true, organizationId: scope.organizationId, discovery: {
+        organizationId: scope.organizationId, workspaceId: scope.workspaceId,
+        repositoryBindingId: scope.repositoryBindingId, repositoryAgentId: scope.repositoryAgentId,
+        peers: [local, target], limit: 50, possiblyTruncated: false } }),
+      signedPost: async (_route, body) => {
+        posted.push((body as { targetEndpointId: string }).targetEndpointId);
+        return { ok: true, organizationId: scope.organizationId, question: {
+          questionId: '97f61652-a5eb-46e4-930c-9478cd4a9c31', taskId: 'a7f61652-a5eb-46e4-930c-9478cd4a9c31',
+          repositoryBindingId: scope.repositoryBindingId, sourceWorkspaceId: scope.workspaceId,
+          targetWorkspaceId: target.workspaceId, targetEndpointId: target.endpointId,
+          category: 'verifier-design', state: 'dispatched' } };
+      },
+    } });
+  assert.equal((await ask()).target.endpointId, target.endpointId);
+  await assert.rejects(() => ask(local.endpointId), /not sent: the target endpoint is in this workspace/);
+  assert.deepEqual(posted, [target.endpointId]);
+});
+
 test('repository question rejects an undiscovered or self endpoint before dispatch', async () => {
   let posts = 0;
   const transport = {
@@ -130,7 +153,7 @@ test('repository question rejects an undiscovered or self endpoint before dispat
     signedPost: async () => { posts += 1; throw new Error('must not dispatch'); },
   };
   for (const [targetEndpointId, reason] of [
-    [scope.endpointId, /not sent: the target is this workspace's own registered endpoint.*on another device/],
+    [scope.endpointId, /not sent: the target endpoint is in this workspace.*on another device/],
     ['f7f61652-a5eb-46e4-930c-9478cd4a9c31', /not sent: the target endpoint does not list category "verifier-design"/],
   ] as const) {
     await assert.rejects(() => askRepositoryRoleQuestion({ scope, transport, category: 'verifier-design',
