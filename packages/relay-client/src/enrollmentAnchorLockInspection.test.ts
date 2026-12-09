@@ -142,8 +142,7 @@ test('a Windows recovery owner this user cannot open is waited for, never report
   try {
     await assert.rejects(f.acquire(f.path, undefined, 100), /connection_anchor_busy/);
     assert.equal(f.waits(), 4);
-    assert.equal(await fs.readFile(f.blocked, 'utf8'), '123
-');
+    assert.equal(await fs.readFile(f.blocked, 'utf8'), '123\n');
     assert.deepEqual(await fs.readdir(f.root), [basename(f.blocked)]);
   } finally {await f.cleanup();}
 });
