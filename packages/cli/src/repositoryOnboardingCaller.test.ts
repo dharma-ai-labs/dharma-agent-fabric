@@ -36,7 +36,11 @@ async function caller(name: string, dependencies: Record<string, unknown>): Prom
     assertBootstrapHostSource, currentBootstrapHostScope, parseNamedCodexSkillObservation,
     isIsolatedDeviceSession, runInIsolatedDeviceSession,
     // No workspace in these fixtures has a recorded connect provider selection.
-    connectedProviderScope: async () => null, ...dependencies,
+    connectedProviderScope: async () => null,
+    // Each selected provider (codex when none is selected) can take tasks, unless a test says otherwise.
+    providerCapabilitiesForWorkspacePolicy: async (providerIds: string[] | null) =>
+      (providerIds ?? ['codex']).map(provider => ({ provider, taskExecution: 'available' })),
+    ...dependencies,
   }, {
     timeout: 1000, contextCodeGeneration: { strings: false, wasm: false },
   }) as Caller;
@@ -891,6 +895,57 @@ test('repository onboarding never binds when signed workspace registration fails
     bindRepositoryAgent: async () => { bound = true; return {}; },
   }))({}, {}, 'policy_fixture', null), /workspace registration denied/);
   assert.equal(bound, false);
+});
+
+// A one-prompt setup that Codex ran through `bash -lc` registered codex with taskExecution unavailable, because the
+// login shell had dropped codex's npm prefix from PATH. HQ binds the repository endpoint only for a provider that can
+// take tasks, so the connect stopped with fabric_repository_connect_endpoint_required after the binding and branch
+// were made. The connect is not sent when no registered provider can take tasks, and the error names them.
+test('repository onboarding does not connect when no registered provider can take tasks', async () => {
+  const calls: string[] = [];
+  const registered: unknown[] = [];
+  const workspace = { workspaceId: 'workspace_fixture' };
+  await assert.rejects(async () => (await caller('registerWorkspaceBeforeRepositoryBind', {
+    registry: async () => [workspace],
+    reconcileWorkspaceRegistration: () => workspace,
+    providerCapabilitiesForWorkspacePolicy: async (providerIds: string[] | null) =>
+      (providerIds ?? []).map(provider => ({ provider, version: null, taskExecution: 'unavailable' })),
+    syncWorkspacePolicy: async (_fabric: unknown, _item: unknown, _revision: string, _apply: boolean,
+      _providers: string[], capabilities: unknown) => {
+      calls.push('register_workspace');
+      registered.push(capabilities);
+      return { ok: true, workspace: { id: 'workspace_fixture' } };
+    },
+    bindRepositoryAgent: async () => { calls.push('bind_repository'); return {}; },
+  }))({}, workspace, 'policy_fixture', ['codex']), (error: Error) => {
+    assert.match(error.message, /^repository_connect_provider_unavailable: /);
+    assert.match(error.message, /codex/);
+    return true;
+  });
+  // The workspace is still registered, with the probed capabilities, so a resume finds it; only the connect is held.
+  assert.deepEqual(calls, ['register_workspace']);
+  assert.deepEqual(registered, [[{ provider: 'codex', version: null, taskExecution: 'unavailable' }]]);
+});
+
+test('repository onboarding registers the capabilities it probed once and connects when one provider can take tasks', async () => {
+  const calls: string[] = [];
+  const workspace = { workspaceId: 'workspace_fixture' };
+  const probed = [{ provider: 'codex', taskExecution: 'unavailable' }, { provider: 'claude', taskExecution: 'partial' }];
+  let probes = 0;
+  await (await caller('registerWorkspaceBeforeRepositoryBind', {
+    registry: async () => [workspace],
+    reconcileWorkspaceRegistration: () => workspace,
+    providerCapabilitiesForWorkspacePolicy: async () => { probes += 1; return probed; },
+    syncWorkspacePolicy: async (_fabric: unknown, _item: unknown, _revision: string, _apply: boolean,
+      _providers: unknown, capabilities: unknown) => {
+      calls.push('register_workspace');
+      assert.equal(capabilities, probed);
+      return { ok: true };
+    },
+    bindRepositoryAgent: async () => { calls.push('bind_repository'); return { ...workspace }; },
+  }))({}, workspace, 'policy_fixture', ['codex', 'claude']);
+  assert.equal(probes, 1);
+  assert.deepEqual(calls, ['register_workspace', 'bind_repository']);
 });
 
 test('truthy non-boolean onboarding readiness cannot imply shared readiness', async () => {

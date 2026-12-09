@@ -214,6 +214,65 @@ test('provider subprocess environment adds the supported per-user CLI install di
   assert.deepEqual(env.PATH?.split(delimiter), ['/usr/bin', localBin]);
 });
 
+// Codex runs a command through a login shell (`bash -lc`). On Debian, /etc/profile then resets PATH, so a codex
+// installed under a per-user npm prefix (~/.npm-global/bin) is no longer on PATH for the setup it runs. Codex's npm
+// launcher names its package root in CODEX_MANAGED_PACKAGE_ROOT, which the login shell keeps.
+test('provider subprocess environment appends the npm bin directory of the Codex that runs it, after PATH', () => {
+  const prefix = resolve('/home/customer', '.npm-global');
+  const env = providerProcessEnvironment({
+    HOME: '/home/customer',
+    PATH: '/usr/bin',
+    CODEX_MANAGED_PACKAGE_ROOT: join(prefix, 'lib', 'node_modules', '@openai', 'codex'),
+  });
+  assert.deepEqual(env.PATH?.split(delimiter), ['/usr/bin', resolve('/home/customer', '.local', 'bin'), join(prefix, 'bin')]);
+  assert.equal(env.CODEX_MANAGED_PACKAGE_ROOT, undefined);
+});
+
+test('provider subprocess environment adds no Codex directory for another package layout or one already on PATH', () => {
+  const localBin = resolve('/home/customer', '.local', 'bin');
+  const prefix = resolve('/home/customer', '.npm-global');
+  for (const root of ['', 'relative/lib/node_modules/@openai/codex', join(prefix, 'node_modules', '@openai', 'codex'),
+    join(prefix, 'lib', 'node_modules', '@other', 'codex')]) {
+    const env = providerProcessEnvironment({ HOME: '/home/customer', PATH: '/usr/bin', CODEX_MANAGED_PACKAGE_ROOT: root });
+    assert.deepEqual(env.PATH?.split(delimiter), ['/usr/bin', localBin], root);
+  }
+  const env = providerProcessEnvironment({ HOME: '/home/customer', PATH: [join(prefix, 'bin'), '/usr/bin'].join(delimiter),
+    CODEX_MANAGED_PACKAGE_ROOT: join(prefix, 'lib', 'node_modules', '@openai', 'codex') });
+  assert.deepEqual(env.PATH?.split(delimiter), [join(prefix, 'bin'), '/usr/bin', localBin]);
+});
+
+test('the codex capability finds the Codex that runs the setup when a login shell dropped its npm prefix', {
+  skip: process.platform === 'win32' ? 'npm global layout with lib/node_modules is POSIX only' : false,
+}, async () => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'dharma-codex-login-shell-')));
+  const prefix = join(home, '.npm-global');
+  const root = join(prefix, 'lib', 'node_modules', '@openai', 'codex');
+  await mkdir(join(root, 'bin'), { recursive: true });
+  await mkdir(join(prefix, 'bin'), { recursive: true });
+  const script = 'const a = process.argv.slice(2).join(" ");\n'
+    + 'if (a === "--version") console.log("codex-cli 0.174.0");\n'
+    + 'else if (a === "login status") console.log("Logged in using ChatGPT");\n'
+    + 'else process.exit(2);\n';
+  await writeFile(join(root, 'bin', 'codex.js'), `#!${process.execPath}\n${script}`, { mode: 0o755 });
+  await symlink(join(root, 'bin', 'codex.js'), join(prefix, 'bin', 'codex'));
+  const saved = { PATH: process.env.PATH, HOME: process.env.HOME, CODEX_MANAGED_PACKAGE_ROOT: process.env.CODEX_MANAGED_PACKAGE_ROOT };
+  // What `bash -lc` leaves after Debian's /etc/profile: system directories only.
+  process.env.PATH = '/usr/bin:/bin';
+  process.env.HOME = home;
+  process.env.CODEX_MANAGED_PACKAGE_ROOT = root;
+  try {
+    const capability = await codexAdapter.capability();
+    assert.equal(capability.version, 'codex-cli 0.174.0');
+    assert.equal(capability.taskExecution, 'available');
+  } finally {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test('Claude signed-task output preserves ordered tool evidence without reasoning content', () => {
   const records = providerExecutionRecords({
     provider: 'claude',
