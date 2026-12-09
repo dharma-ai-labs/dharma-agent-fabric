@@ -136,10 +136,9 @@ qualify live Windows/WSL credential replacement or native device readiness.
 Keep concurrent CLI callers on the same reviewed release. Mixed versions require
 serialized supported recovery. A busy or inaccessible lock fails closed. A verified dead primary process, or a
 primary lock whose contents cannot be a process ID, is recovered automatically under the recovery mutex. A live owner
-is never recovered. On Windows, a primary lock whose process ID now names a process this user cannot open
-is recovered, and logged, only when that process started after the lock was written and does not run
-the relay's own runtime; one whose start time cannot be
-read is waited for. A recovery mutex whose owner is provably gone (its process is not running, or its process ID
+is never recovered. A primary lock whose process ID now names a running process (on Windows, also
+one this user cannot open) is recovered, and logged, only when that process started after the lock was written
+and does not run the relay's own runtime; one whose start time or program cannot be read is waited for. A recovery mutex whose owner is provably gone (its process is not running, or its process ID
 now names a process that started after the mutex was written) is reclaimed under a second guard file and logged;
 `dharma relay stop` does the same for the relay processes it stopped. Any other recovery mutex, including one whose
 contents cannot be a process ID, is preserved and returns

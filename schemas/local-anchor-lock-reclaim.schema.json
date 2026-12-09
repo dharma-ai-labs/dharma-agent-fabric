@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.dharma-ai.io/local-anchor-lock-reclaim/v1",
   "title": "Device-local record of a reclaimed lock marker; not an authority envelope",
-  "description": "One JSON line on stderr and in reclaims.log in the operating-system user's lock folder for each recovery mutex or reclaim guard removed because its owner process is provably gone, and for each primary lock taken over because its PID now names a process this user cannot open that started after the lock was written. It holds the lock's file name and process ids only, never a path or error text.",
+  "description": "One JSON line on stderr and in reclaims.log in the operating-system user's lock folder for each recovery mutex or reclaim guard removed because its owner process is provably gone, and for each primary lock taken over because its PID now names a process of another program that started after the lock was written. It holds the lock's file name and process ids only, never a path or error text.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "event", "at", "lock", "marker", "reason", "ownerPid", "markerWrittenAt", "trigger", "by"],

@@ -1,6 +1,6 @@
 import {execFile} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
-import {link, lstat, mkdir, open, readFile, readdir, rename, unlink} from 'node:fs/promises';
+import {link, lstat, mkdir, open, readFile, readdir, readlink, rename, unlink} from 'node:fs/promises';
 import {basename, dirname, join} from 'node:path';
 import type {HostOperationFence} from './hostOperationScope.js';
 
@@ -17,8 +17,8 @@ export interface EnrollmentAnchorLockRelease {
 // so two reclaimers never act on one mutex (see reclaimRecoveryMarker). A mutex
 // whose contents are not a PID, or whose owner may still be running, is preserved
 // for explicit recovery.
-// On Windows a primary lock whose PID this user cannot open counts as dead only when
-// that process started after the lock was written (see primaryPidReused).
+// A primary lock whose PID is running counts as dead only when that process runs
+// another program and started after the lock was written (see primaryPidReused).
 // Owner contents are flushed before publication, so a live owner's file always
 // holds its PID. Contents that cannot be a PID have no owner and count as dead,
 // so they are quarantined under the mutex like any dead owner (#417), including
@@ -101,8 +101,8 @@ export async function acquireEnrollmentAnchorLock(
     await link(candidate, path);
     owned.set(path, owned.get(candidate)!);
   });
-  // On Windows a PID this user cannot open (EPERM) still has a process, which may have taken the PID after the
-  // owner died: alive, but unopenable, so the caller may check its start time.
+  // On Windows a PID this user cannot open (EPERM) still has a process: alive, like any running PID, which may
+  // still have taken the PID after the owner died (see primaryPidReused).
   const owner = async (path: string) => {
     let identity: Owned, text: string;
     try {
@@ -116,17 +116,16 @@ export async function acquireEnrollmentAnchorLock(
     }
     // process.kill refuses anything above this range, so no such owner can be checked.
     if (!/^[1-9][0-9]*$/.test(text) || Number(text) > 0x7fffffff) {
-      return {identity, alive: false, pid: undefined, unopenable: false};
+      return {identity, alive: false, pid: undefined};
     }
-    let alive = true, unopenable = false;
+    let alive = true;
     try {await step(async () => {process.kill(Number(text), 0);});}
     catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (process.platform === 'win32' && code === 'EPERM') unopenable = true;
-      else if (code === 'ESRCH') alive = false;
-      else throw error;
+      if (code === 'ESRCH') alive = false;
+      else if (!(process.platform === 'win32' && code === 'EPERM')) throw error;
     }
-    return {identity, alive, pid: Number(text), unopenable};
+    return {identity, alive, pid: Number(text)};
   };
   // undefined means the path is absent. null still means ownership is unknown.
   const inspect = async (path: string) => {
@@ -137,13 +136,15 @@ export async function acquireEnrollmentAnchorLock(
     }
   };
   const pause = () => step(() => new Promise<void>(accept => setTimeout(accept, 25)));
-  // A primary whose PID this user cannot open counts as dead only when that process started after the lock was
-  // written. The start time is read before the mutex, once per lock file, and only for a lock old enough that its
-  // owner would have finished with it; under the mutex only this verdict is looked up, so nothing is spawned there.
+  // A primary whose PID is running counts as dead only when that process runs another program than this runtime
+  // and started after the lock was written: a live relay of ours, elevated or not, is always waited for, and a start
+  // time or program that cannot be read keeps the lock. The start time is read before the mutex, once per lock file,
+  // and only for a lock old enough that a live owner may hold it for long; under the mutex only this verdict is
+  // looked up, so nothing is spawned there.
   const reusedPrimary = new Map<string, boolean>();
   const primaryKey = (identity: Owned) => `${identity.dev}:${identity.ino}:${identity.mtimeNs}`;
-  const primaryPidReused = async (holder: {identity: Owned; pid?: number; unopenable: boolean}) => {
-    if (!holder.unopenable || holder.pid === undefined) return false;
+  const primaryPidReused = async (holder: {identity: Owned; pid?: number}) => {
+    if (holder.pid === undefined) return false;
     const key = primaryKey(holder.identity);
     if (!reusedPrimary.has(key)) {
       if (Date.now() - holder.identity.changedAt! < reuseCheckAgeMs) return false;
@@ -208,7 +209,7 @@ export async function acquireEnrollmentAnchorLock(
             if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
           }
           const current = published ? undefined : await inspect(lockPath);
-          const reused = current?.alive === true && current.unopenable && current.pid !== undefined
+          const reused = current?.alive === true && current.pid !== undefined
             && reusedPrimary.get(primaryKey(current.identity)) === true;
           if (current && (!current.alive || reused)) {
             const quarantine = `${lockPath}.dead.${randomUUID()}`;
@@ -264,7 +265,7 @@ export interface AnchorLockReclaim {
   /** The lock's file name only. */
   lock: string;
   /** recovery: the mutex <lock>.recovery. guard: <lock>.reclaim, held while a recovery mutex is reclaimed.
-   * primary: the lock itself, when its PID now names a process this user cannot open that started after it. */
+   * primary: the lock itself, when its PID now names a process of another program that started after it. */
   marker: 'recovery' | 'guard' | 'primary';
   reason: AnchorLockReclaimReason;
   ownerPid: number;
@@ -275,10 +276,10 @@ export interface AnchorLockReclaim {
   candidates?: number;
 }
 
-/** ownRuntimeUnverifiable: on Windows, a process running this same runtime gets no start time. Only the primary-lock
- * check asks for it: a primary owner this user cannot open may be an owner of ours running elevated, holding the lock
- * for a whole operation. A mutex or guard is held for a few file operations, so its age check already rules that out,
- * and a PID our own runtime took after a dead owner must still count as reused there. */
+/** ownRuntimeUnverifiable: a process running this same runtime, or one whose program cannot be read, gets no start
+ * time. Only the primary-lock check asks for it: a live owner of ours holds a primary for a whole operation, so only
+ * the start time would stand between it and a takeover. A mutex or guard is held for a few file operations, so its
+ * age check already rules that out, and a PID our own runtime took after a dead owner must still count as reused. */
 export interface ProcessStartCheck {ownRuntimeUnverifiable?: boolean}
 
 export interface AnchorLockReclaimOptions {
@@ -336,15 +337,25 @@ function output(file: string, args: string[], env?: Record<string, string>) {
     (error, stdout) => error ? reject(error) : accept(String(stdout))));
 }
 
+// Whether a program path or image name is this process's own runtime (Linux marks a replaced binary " (deleted)").
+const ownRuntime = (program: string) =>
+  basename(program.trim().replace(/ \(deleted\)$/, '')).toLowerCase() === basename(process.execPath).toLowerCase();
+
 /** When the process that now has this PID started, in ms since the epoch, or null when the OS does not say. */
 export async function processStartedAt(pid: number, check: ProcessStartCheck = {}): Promise<number | null> {
   if (!Number.isSafeInteger(pid) || pid < 1 || pid > 0x7fffffff) return null;
   try {
+    // A program that cannot be read throws, so the process gets no start time.
     if (process.platform === 'linux') {
+      if (check.ownRuntimeUnverifiable && ownRuntime(await readlink(`/proc/${pid}/exe`))) return null;
       return parseLinuxProcessStart(await readFile(`/proc/${pid}/stat`, 'utf8'), await readFile('/proc/stat', 'utf8'));
     }
     // Tools by absolute path: the current folder may be a cloned repository.
     if (process.platform === 'darwin') {
+      if (check.ownRuntimeUnverifiable) {
+        const program = (await output('/bin/ps', ['-o', 'comm=', '-p', String(pid)], {LC_ALL: 'C'})).trim();
+        if (!program || ownRuntime(program)) return null;
+      }
       return parseMacProcessStart(await output('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], {LC_ALL: 'C', TZ: 'UTC'}));
     }
     if (process.platform === 'win32') {
