@@ -1019,8 +1019,7 @@ test('resume cleanup keeps each registration it cannot prove that a failed setup
       version: '0.2.238', wslHost: {context: async () => null},
       run: async (_file: string, args: string[]) => {
         if (!reachable) throw new Error('Failed to connect to bus');
-        return {stdout: args.includes('is-enabled') ? 'enabled
-' : ''};
+        return {stdout: args.includes('is-enabled') ? 'enabled\n' : ''};
       },
     };
     await enableRelayAutostart(options);
