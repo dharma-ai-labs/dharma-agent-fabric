@@ -54,7 +54,7 @@ recorded.
 - Complete the final production-host OAuth and Codex workflow proof after the
   reviewed HQ and public release branches are merged and deployed.
 - Claude Sonnet 5 remains a deferred provider capability until non-zero Vertex
-  AI pay-as-you-go quota is granted. The initial listing and production canary
-  claim Codex support only.
+  AI pay-as-you-go quota is granted. The production canary claims Codex
+  support only.
 - OpenAI plugin directory publication (ChatGPT and Codex) remains subject to
   OpenAI review, and the owner chooses when to publish after approval.

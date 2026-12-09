@@ -18,10 +18,14 @@ the command or prompt.
 
 ## Proposals and approvals
 
-Use the control agent from the Dharma portal or the Agent Fabric CLI. The
-ChatGPT app does not offer the tools that create a conversation, send a
-message or read its events. In ChatGPT, `fabric_control_agent_list_sessions`
-lists conversations and opens one: a member sees only the conversations they
+In Claude Code and Codex, the plugin's `fabric_control_agent_create_session`,
+`fabric_control_agent_send_message` and `fabric_control_agent_list_events`
+tools create a conversation, send a message and read its events. Sending a
+message is a metered managed run, so confirm it first. In ChatGPT, use the
+control agent from the Dharma portal or the Agent Fabric CLI. The ChatGPT app
+does not offer the tools that create a conversation, send a message or read
+its events. In ChatGPT, `fabric_control_agent_list_sessions` lists
+conversations and opens one: a member sees only the conversations they
 created, and organization owners and admins see every conversation in the
 organization. Paid or mutating actions the agent suggests are stored as
 proposals. Inspect the proposal's exact action, target, authority class,
