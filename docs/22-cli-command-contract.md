@@ -164,6 +164,36 @@ example `next_page_token=abc`); the whole name is judged, so `MY_NEXT_TOKEN=x`
 is redacted although `next_token=x` is kept. An `Authorization:` header with a
 `token`, `Bearer`, `Basic` or `Digest` scheme becomes
 `[REDACTED:authorization_header]`.
+
+The colon and spaced forms that config files use are redacted too, for a name
+ending in `token`, `secret`, `password`, `passwd` or `api_key`, and for the
+`.npmrc` `_auth` key. As for `=` assignments, the name is the whole run of
+letters, digits, `_`, `.` and `-`, of any length:
+
+- A line that starts with the name, after indentation, a `- ` list marker or a
+  line number from file output (`12<TAB>`, `12->`), followed by `: ` or by `=`
+  with spaces (YAML, compose and env maps such as `NPM_TOKEN: x` or
+  `password: x`, INI and `.pypirc` lines such as `password = x`, and `.npmrc`
+  lines such as `//registry.npmjs.org/:_authToken = x`). The value must be the
+  rest of the line, apart from a trailing `,`, `;` or `#` or `//` comment, so a
+  line such as `Token: see docs` is kept. The line prefix stays and the rest
+  becomes `[REDACTED:secret_line]`.
+- A quoted key with a quoted value in text that is not parsed as JSON, such as
+  line-numbered file output (`1->{"password": "x"}`) or a Python dict. The key
+  stays and the value becomes `"[REDACTED:secret_json_field]"`.
+- A `.netrc` `password x` entry, after `login u` on the same line or on a line
+  of its own, which becomes `[REDACTED:netrc_password]`.
+
+In these forms a value is kept when it is empty, a reference or placeholder
+(`${VAR}`, `$VAR`, `{{ x }}`, `<your-token>`), or a type, flag or prose word
+(`required`, `optional`, `string`, `true`, `none` and a few more). An unquoted
+value is also kept when it is shorter than 3 characters, YAML syntax (an alias,
+tag, anchor, block marker or flow collection) or code (a dotted name such as
+`settings.secret`, a call such as `get_token(session)`, or a type name of two
+or more capitalized words such as `SecretStr`). As in key matching,
+pagination cursors and tokenizer special tokens keep their values. A secret in
+a sentence, after other words on the same line, is not caught.
+
 Repository package inventory and the check of stored snapshot files do not use
 the token rule, so snapshots stored by earlier versions still load.
 
@@ -194,8 +224,21 @@ default 15), `--capture-lookback-hours` (1 to 720, default 24),
 `--capture-session-ids-file` (a JSON array of session ids from
 `dharma evidence preview`, read again on every tick); without it the tick
 captures nothing and logs `session_capture_requires_session_allowlist`. One tick
-holds the task lock for about 30 seconds at most, and continues after the next
-task poll. A segment HQ refuses with `secret_disclosure_forbidden` is retired
+runs for about 30 seconds: once it has written a segment or finished a
+session, it stops at the first session, segment, turn or tool exchange after its
+deadline, even inside one very long turn, and the next loop pass continues from
+the segment ledger. One turn or segment is sized from at most about 4 MiB of
+session source (a single larger record is sized alone), because records larger
+than half a capsule become small hash stubs and the capsule size alone would
+not bound the work. A run resumed inside a turn reads on from the part of the
+turn the ledger names, so a turn longer than one 32 MiB read part becomes the
+same segments however the runs are cut. Capture takes the relay's task
+lock only for each vault and HQ store operation, so every workspace keeps
+polling for tasks while it runs. A tick that ends more than 5 seconds after its
+deadline, not counting time spent waiting for that lock, logs
+`relay_session_capture_overrun` with `budgetMs`, `elapsedMs`, `lockWaitMs`,
+`captureMs` (elapsed minus lock wait), `cpuMs` (process CPU time during the
+tick) and `overrunMs`, and the relay counts it in `sessionCaptureOverruns`. A segment HQ refuses with `secret_disclosure_forbidden` is retired
 from the upload queue (its raw evidence stays in the local vault) and reported
 with outcome `retired`; capture goes on with the next segment and the later
 sessions in the same tick. When HQ answered a failed request, the log line
@@ -238,10 +281,10 @@ dharma messages send --conversation <id> --target <selector> --state <state.json
 ```text
 dharma skills status --workspace-id <id> --provider <codex|claude|agy|hermes>
 dharma skills verify --provider <codex|claude|agy|hermes> --workspace <path>
-dharma skills sync --workspace-id <id> --provider <codex|claude|agy|hermes> --policy <path>
+dharma skills sync --workspace-id <id> --provider <codex|claude|agy|hermes> --policy <path> [--install-scope project]
 ```
 
-`skills verify` checks both the repository-scoped Skill and the provider-native managed bootstrap. Its `ready` field means that the generic bootstrap is installed and discoverable; it does not attest an active signed remediation bundle. Agy and Hermes use provider-native activation checks before the device signs an active receipt: Agy returns the signed bundle token through its plugin interface, while Hermes must trust the repository and report every signed Skill identifier through `hermes skills list --source local --enabled-only`. `skills sync` polls for an approved, signed rollout and installs it with a receipt only for providers whose lifecycle capability supports that operation. Active bundle state is workspace-scoped, so one provider installation can retain independently reversible releases for several connected repositories. Bundle inspection, planning, promotion, and rollback remain dashboard/control-plane operations; they are not public CLI commands in this release.
+`skills verify` checks both the repository-scoped Skill and the provider-native managed bootstrap. Its `ready` field means that the generic bootstrap is installed and discoverable; it does not attest an active signed remediation bundle. Agy and Hermes use provider-native activation checks before the device signs an active receipt: Agy returns the signed bundle token through its plugin interface, while Hermes must trust the repository and report every signed Skill identifier through `hermes skills list --source local --enabled-only`. `skills sync` polls for an approved, signed rollout and installs it with a receipt only for providers whose lifecycle capability supports that operation. Active bundle state is workspace-scoped, so one provider installation can retain independently reversible releases for several connected repositories. For Codex and Claude, `--install-scope project` installs the bundle into the workspace's own skill root (`.agents/skills` or `.claude/skills`), so only sessions in that workspace see it; the user skill root must hold no active skills for the workspace. Later syncs and the relay find the project install through the protected active-skill anchor. In a Git checkout, every sync into a project skill root adds the installed skill folders and the managed `.dharma-managed` state to the repository's local `.git/info/exclude`, once, so signed receipts and held-out candidates stay out of commits. When the chosen skill root holds no active bundle yet, the poll and the install receipt name the endpoint's anchored bundle as the previous bundle, but only when a visible user or project skill root holds that bundle's anchored receipt as a clear baseline; otherwise the sync stops. If another skill root is active and no anchor exists, the sync also stops. Bundle inspection, planning, promotion, and rollback remain dashboard/control-plane operations; they are not public CLI commands in this release.
 
 ## Policy
 

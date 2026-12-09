@@ -16,7 +16,7 @@ import {
 import { buildTrajectoryCapsule, captureContentRecord, containsDisallowedLocalPath, isCaptureContent, policyCaptureContent, redactValue, referencesExcludedPath, trajectoryCapsuleHash, trajectorySegmentSessionLink, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import { assertPolicy, loadOrganizationPolicy, verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import { agyAdapter, claudeAdapter, codexAdapter, hermesAdapter, listProviderSessionFiles, providerAdapters, providerExecutionRecords, providerLaunch, providerProcessEnvironment, providerSessionId, sessionWorkspaceQualified, type ProviderSession } from '@dharma-ai-labs/agent-fabric-provider-adapters';
-import { RELAY_SESSION_CAPTURE_TICK_MS, assertSessionSegmentUploadAvailable, captureSessionSegments, relaySessionCaptureBlocked, relaySessionCaptureSettings, isDefinitiveSecretDisclosureRejection, sessionFailureDetail, type SessionSegmentCaptureReport } from './sessionSegmentCapture.js';
+import { assertSessionSegmentUploadAvailable, captureSessionSegments, relaySessionCaptureBlocked, relaySessionCaptureSettings, runRelaySessionCaptureTick, isDefinitiveSecretDisclosureRejection, sessionFailureDetail, type SessionSegmentCaptureReport, type SessionSegmentStore } from './sessionSegmentCapture.js';
 import {
   AgentFabricClient, beginEnrollment, loadDeviceIdentity, loadOrCreateDeviceIdentity, normalizeHqUrl, pollEnrollment,
   assertDeviceEnrollmentAnchorAbsent, deleteActiveSkillAuthorizationAnchor, loadActiveSkillAuthorizationAnchor, loadDeviceEnrollmentAnchor, saveActiveSkillAuthorizationAnchor,
@@ -30,6 +30,7 @@ import {
   type AgentFabricManagedEvaluationContract,
   type AgentFabricManagedEvaluationTaskPackage,
 } from '@dharma-ai-labs/agent-fabric-sdk';
+import { reanchorFirstInstallReceipt } from './skillEndpointAncestor.js';
 import { contentHash, getActiveSkillBundleAuthorization, getExpiredSkillBundleAuthorizationForReplacement, getLegacySkillBundleIdForUpgrade, installSkillBundle, readVerifiedRepositoryKnowledge, rollbackUnconfirmedSkillBundle, verifySkillBundle, type SkillBundle } from '@dharma-ai-labs/agent-fabric-skill-manager';
 import {
   executeTask,
@@ -40,6 +41,7 @@ import {
   type TaskReceipt,
 } from '@dharma-ai-labs/agent-fabric-task-runner';
 import { CLI_USAGE } from './usage.js';
+import { renameDemoStateFile, type DemoStateRenameDependencies } from './demoStateRename.js';
 import { claudeSignInPreflight } from './claudeSignInPreflight.js';
 import { runAssignedCaptureCommand, type AssignedCaptureCommandContext } from './assignedCapture.js';
 export type { AssignedCaptureCommandContext } from './assignedCapture.js';
@@ -70,7 +72,7 @@ import { inventoryRepositoryPackage, readRepositoryPackageSnapshot, readReposito
 import { validateRepositorySourceAuthorization, type RepositorySourceAuthorization } from './repositorySourceAuthorization.js';
 import { createNamedPeerContentAuthorization } from './namedPeerContentAuthorization.js';
 import { advanceRepositorySourceBaseline, BlockedRepositorySourceRetry, fetchRepositorySourceAuthorization, recoverPublishedLocalSourceBaseline, repositorySourceComparisonBaseline, repositorySourcePollInvalidatesWatcher, RepositorySourceWatcher,
-  scanRepositorySourceChanges, seedRepositorySourceWatcher } from './repositorySourceSync.js';
+  repositorySourceScanFailure, scanRepositorySourceChanges, seedRepositorySourceWatcher } from './repositorySourceSync.js';
 import { captureRepositoryInstallerInput, prepareRepositoryInstallerWorkspace, writeRepositoryInstallerFile,
   type RepositoryInstallerInput } from './repositoryInstallerFiles.js';
 import { installRepositoryJoinConnection } from './repositoryJoinConnection.js';
@@ -4875,6 +4877,8 @@ async function captureWorkspaceSessionSegments(input: {
   maximumSessions: number; idleMinutes: number; maximumUploadBytes?: number; maximumRecordBytes?: number;
   deadline?: number; sourceClass: 'provider_discovery' | 'explicit_import';
   vault: Awaited<ReturnType<typeof openBootstrapVault>> | null; fabric: SegmentCaptureFabric | null;
+  /** Wraps each vault and HQ store operation, e.g. in the relay's work lock. */
+  storeLock?: <T>(operation: () => Promise<T>) => Promise<T>;
 }): Promise<SessionSegmentCaptureReport> {
   const allowed = input.sessionIds ? new Set(input.sessionIds) : null;
   const sources: Array<{ path: string; modifiedAt: Date }> = [];
@@ -4898,7 +4902,7 @@ async function captureWorkspaceSessionSegments(input: {
       const validation = await validateContract(resolve(import.meta.dirname, 'schemas'), trajectoryCapsuleSchemaId(capsule), capsule);
       if (!validation.ok) throw new Error(`Trajectory capsule failed schema validation: ${JSON.stringify(validation.errors)}`);
     },
-    store: vault && fabric ? {
+    store: vault && fabric ? lockedSegmentStore(input.storeLock, {
       commit: (item) => vault.commitCapture({
         raw: { plaintext: item.raw, kind: 'raw-provider-turn', expectedContentId: item.rawContentId },
         capsule: {
@@ -4926,8 +4930,18 @@ async function captureWorkspaceSessionSegments(input: {
         }
         await vault.markCapsuleSynced(capsule.trajectoryId, capsule.revision);
       },
-    } : undefined,
+    }) : undefined,
   });
+}
+
+function lockedSegmentStore(lock: (<T>(operation: () => Promise<T>) => Promise<T>) | undefined,
+  store: SessionSegmentStore): SessionSegmentStore {
+  if (!lock) return store;
+  return {
+    commit: (item) => lock(() => store.commit(item)),
+    head: (capsule) => lock(() => store.head(capsule)),
+    sync: (capsule) => lock(() => store.sync(capsule)),
+  };
 }
 
 async function captureSegments(flags: Map<string, string | boolean>): Promise<Output> {
@@ -6262,8 +6276,10 @@ async function syncWorkspacePolicy(
   policyRevision: string,
   apply = true,
   providerIds: ProviderId[] | null = null,
+  probed: ProviderCapability[] | null = null,
 ) {
-  const providers = await providerCapabilitiesForWorkspacePolicy(providerIds ?? await connectedProviderScope(item.workspaceId));
+  const providers = probed
+    ?? await providerCapabilitiesForWorkspacePolicy(providerIds ?? await connectedProviderScope(item.workspaceId));
   const telemetry = await relayAutostartReport();
   return withWorkspacePolicySyncOrder(fabric, item.workspaceId,
     () => syncWorkspacePolicyHoldingRefreshLock(fabric, item, policyRevision, apply, providers, telemetry));
@@ -6406,10 +6422,34 @@ async function registerWorkspaceBeforeRepositoryBind(
   // Repository connect is fenced by a server-side workspace, provider capability,
   // and signed device-session record. Register those facts before requesting the
   // permanent repository binding and control branch.
-  const synchronized = await syncWorkspacePolicy(fabric, item, policyRevision, true, providerIds);
+  const selection = providerIds ?? await connectedProviderScope(item.workspaceId);
+  const providers = await providerCapabilitiesForWorkspacePolicy(selection);
+  const synchronized = await syncWorkspacePolicy(fabric, item, policyRevision, true, providerIds, providers);
   const canonical = reconcileWorkspaceRegistration(await registry(), item, synchronized);
-  const registered = await bindRepositoryAgent(fabric, canonical);
-  return { registered, synchronized };
+  const providerUnavailable = () => new Error(`repository_connect_provider_unavailable: `
+    + `${providers.map(provider => provider.provider).join(', ') || 'no provider'} cannot take tasks on this device; `
+    + 'its executable was not found on PATH or failed the PATH protection check. The workspace is registered and no '
+    + 'repository was connected. After the provider is reachable, a portal setup resumes with `dharma bootstrap '
+    + `--resume --complete --portal-url ${fabric.config.hqUrl} --organization-id ${canonical.organizationId} `
+    + `--workspace . --policy-revision ${policyRevision}\`; any other connect reruns its own command.`);
+  // HQ binds the repository endpoint to every task-capable provider registered on the workspace and keeps an
+  // endpoint already bound to the repository agent. Only when this run probed and registered every provider, none
+  // can take tasks, and the workspace is not bound yet does the connect certainly fail after the binding and branch
+  // exist, so stop before it; the workspace stays registered for a resume. In every other case HQ decides, and
+  // answers repository_connect_endpoint_required when nothing binds, which gets the same message.
+  if (selection === null && !canonical.repositoryBindingId && !canonical.endpointId
+    && !providers.some(provider => provider.taskExecution !== 'unavailable')) {
+    throw providerUnavailable();
+  }
+  try {
+    const registered = await bindRepositoryAgent(fabric, canonical);
+    return { registered, synchronized };
+  } catch (error) {
+    if ((error as { serverCode?: unknown } | null)?.serverCode === 'repository_connect_endpoint_required') {
+      throw providerUnavailable();
+    }
+    throw error;
+  }
 }
 
 async function joinExistingRepository(flags: Map<string, string | boolean>, bindingId: string,
@@ -6537,8 +6577,9 @@ async function activeSkillAuthorization(
   workspaceId: string,
   organizationAgentId: string,
   config: DeviceConfig,
+  nativeRoot?: string,
 ) {
-  const root = await nativeSkillDirectoryForWorkspace({ provider, workspaceId });
+  const root = nativeRoot ?? await nativeSkillDirectoryForWorkspace({ provider, workspaceId });
   const pointer = resolve(root, '.dharma-managed', 'workspaces', workspaceId, 'ACTIVE_BUNDLE');
   if (!await pathExistsOrThrow(pointer)) return null;
   if (!organizationAgentId) throw new Error('Workspace is not bound to a repository agent. Run dharma workspace sync.');
@@ -6588,8 +6629,9 @@ async function expiredSkillAuthorizationForReplacement(
   workspaceId: string,
   organizationAgentId: string,
   config: DeviceConfig,
+  nativeRoot?: string,
 ) {
-  const root = await nativeSkillDirectoryForWorkspace({ provider, workspaceId });
+  const root = nativeRoot ?? await nativeSkillDirectoryForWorkspace({ provider, workspaceId });
   if (!organizationAgentId) throw new Error('Workspace is not bound to a repository agent. Run dharma workspace sync.');
   const [identity, enrollment, active] = await Promise.all([
     enrolledDeviceIdentity(config),
@@ -6791,10 +6833,16 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
   const config = await readDeviceConfig();
   const workspace = (await registry()).find(row => row.workspaceId === workspaceId && row.organizationId === config?.organizationId);
   if (!config || !workspace?.repositoryBindingId || !workspace.repositoryAgentId
-    || workspace.accessMode === 'knowledge_only' || !workspace.repositoryPackage
-    || workspace.repositoryPackage.generation < 1 || !apply && workspace.repositoryPackage.pendingLocalOperationId) {
+    || workspace.accessMode === 'knowledge_only' || !apply && workspace.repositoryPackage?.pendingLocalOperationId) {
     throw new Error('repository_source_restoration_workspace_not_authorized');
   }
+  // A bound workspace that never published (for example a newly joined device)
+  // has no package receipt. It may only re-initialize, after the server confirms
+  // every published generation was rolled back; it can never restore signed knowledge.
+  const unpublished = !workspace.repositoryPackage || workspace.repositoryPackage.generation < 1;
+  const localPackage: NonNullable<WorkspaceRecord['repositoryPackage']> = workspace.repositoryPackage ?? { state: 'absent',
+    candidateId: null, operationId: null, snapshotHash: null, sourceManifestHash: null, releaseId: null, generation: 0,
+    consolidationMode: null };
   // An explicit recovery must not race the relay's candidate outbox or silently
   // undo containment. The operator uses the normal owned relay stop/start flow.
   if (apply && (await relaySupervisorProcessState() !== 'stopped' || await relayProcessState() !== 'stopped')) {
@@ -6813,7 +6861,7 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
     const authorization = validateRepositorySourceAuthorization(await fetchRepositorySourceAuthorization(fabric, scope), scope, new Date());
     if (!authorization.policy.automaticValidatedPublication) throw new Error('repository_source_restoration_publication_denied');
     if (flags.has('fence-upload')) {
-      if (workspace.repositoryPackage.pendingLocalOperationId) throw new Error('repository_source_restoration_workspace_not_authorized');
+      if (localPackage.pendingLocalOperationId) throw new Error('repository_source_restoration_workspace_not_authorized');
       let fenced: Awaited<ReturnType<typeof fenceRepositoryRestorationUpload>> | undefined;
       const assertFenceAuthority = async () => {
         const current = validateRepositorySourceAuthorization(await fetchRepositorySourceAuthorization(fabric, scope), scope, new Date());
@@ -6828,7 +6876,7 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
         fenced = await fenceRepositoryRestorationUpload({ transport: fabric, scope,
           outboxRoot: resolve(dharmaHome(), 'relay', 'repository-candidates'), planHash: required(flags, 'plan-hash'),
           policyGenerationId: authorization.generationId,
-          expectedPreviousOperationId: workspace.repositoryPackage!.operationId ?? null });
+          expectedPreviousOperationId: localPackage.operationId ?? null });
         // Persist acknowledged containment even if source authority rolls over
         // during the request. This receipt cannot authorize another upload.
         if (await relaySupervisorProcessState() !== 'stopped' || await relayProcessState() !== 'stopped') {
@@ -6848,12 +6896,12 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
     const recovered = await recoverRepositoryRestorationCandidate({ transport: fabric, scope,
       outboxRoot: resolve(dharmaHome(), 'relay', 'repository-candidates'), planHash: required(flags, 'plan-hash') });
     if (recovered) {
-      const currentOperationId = workspace.repositoryPackage.operationId ?? null;
+      const currentOperationId = localPackage.operationId ?? null;
       if (currentOperationId !== recovered.previousOperationId && currentOperationId !== recovered.candidate.operationId) {
         throw new Error('repository_source_restoration_checkpoint_registry_changed');
       }
-      if (workspace.repositoryPackage.pendingLocalOperationId
-        && workspace.repositoryPackage.pendingLocalOperationId !== recovered.candidate.operationId) {
+      if (localPackage.pendingLocalOperationId
+        && localPackage.pendingLocalOperationId !== recovered.candidate.operationId) {
         throw new Error('repository_source_restoration_checkpoint_registry_changed');
       }
       if (recovered.candidate.state === 'published' && recovered.candidate.releaseId === recovered.priorReleaseId) {
@@ -6887,7 +6935,7 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
       await assertWorkspaceAuthorizationCurrent(workspaceId, policy.serverAuthorization);
       const candidate = recovered.candidate;
       const pending = candidate.state === 'accepted' || candidate.state === 'processing';
-      await saveWorkspaceRecord({ ...workspace, repositoryPackage: { ...workspace.repositoryPackage,
+      await saveWorkspaceRecord({ ...workspace, repositoryPackage: { ...localPackage,
         ...candidate, sourceManifestHash: recovered.sourceManifestHash, consolidationMode: 'repository_update',
         sourcePolicyGenerationId: admissionAuthorization.generationId,
         localBaselineSnapshotHash: candidate.state === 'blocked' ? recovered.baselineSnapshotHash : recovered.localSnapshotHash,
@@ -6911,12 +6959,12 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
         nextAction: 'Resume the owned relay; recovery only reconciled the existing candidate receipt.' };
     }
   }
-  if (workspace.repositoryPackage.pendingLocalOperationId) throw new Error('repository_source_restoration_workspace_not_authorized');
-  if (!['published', 'blocked'].includes(workspace.repositoryPackage.state)) {
+  if (localPackage.pendingLocalOperationId) throw new Error('repository_source_restoration_workspace_not_authorized');
+  if (!['published', 'blocked', ...(unpublished ? ['absent'] : [])].includes(localPackage.state)) {
     throw new Error('repository_source_restoration_publication_pending');
   }
-  const baseline = repositorySourceComparisonBaseline(workspace.repositoryPackage,
-    workspace.repositoryPackage.publishedLocalSnapshotHash ?? null);
+  const baseline = repositorySourceComparisonBaseline(localPackage,
+    localPackage.publishedLocalSnapshotHash ?? null);
   const restorationAttempt = await readRepositoryRestorationAttempt({ scope,
     outboxRoot: resolve(dharmaHome(), 'relay', 'repository-candidates') });
   const collected = await collectRepositorySourceRestoration({ ...scope, workspace: workspace.path, transport: fabric,
@@ -6924,12 +6972,16 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
     serverPublicKey: createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: enrollment.serverPublicKeyEd25519 }, format: 'jwk' }),
     loadPublishedLocalBaseline: () => baseline ? readRepositoryPackageSnapshot(workspace.path, baseline) : Promise.resolve(null),
     loadResolution: () => readActiveRepositorySourceResolution(workspace.path) });
+  if (unpublished && !collected.reinitialize) throw new Error('repository_source_restoration_workspace_not_authorized');
   const planHash = sha256(canonicalize({ schema: 'dharma.repository-restoration-plan/v1', ...scope,
     priorReleaseId: collected.priorReleaseId, priorGeneration: collected.priorGeneration,
     headCandidateId: collected.headCandidateId, headSnapshotHash: collected.headSnapshotHash, operationId: collected.operationId,
     expectedLatestSourceFingerprint: collected.expectedLatestSourceFingerprint,
-    localSnapshotHash: collected.local.manifest.snapshotHash, snapshotHash: collected.snapshot.manifest.snapshotHash }));
+    localSnapshotHash: collected.local.manifest.snapshotHash, snapshotHash: collected.snapshot.manifest.snapshotHash,
+    // Only the re-initialization path names itself, so existing restoration plan hashes are unchanged.
+    ...(collected.reinitialize ? { reinitialize: true } : {}) }));
   if (!apply) return { ok: true, stage: 'repository_restoration_planned', dryRun: true, planHash,
+    reinitialize: collected.reinitialize,
     priorReleaseId: collected.priorReleaseId, priorGeneration: collected.priorGeneration,
     headCandidateId: collected.headCandidateId, operationId: collected.operationId,
     expectedLatestSourceFingerprint: collected.expectedLatestSourceFingerprint,
@@ -6988,7 +7040,7 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
       snapshot: collected.snapshot, initialRepository: false,
       expectedLatestSourceFingerprint: collected.expectedLatestSourceFingerprint,
       restoration: { planHash, localSnapshotHash: collected.local.manifest.snapshotHash,
-        baselineSnapshotHash: baseline, previousOperationId: workspace.repositoryPackage!.operationId ?? null,
+        baselineSnapshotHash: baseline, previousOperationId: localPackage.operationId ?? null,
         priorReleaseId: collected.priorReleaseId, headCandidateId: collected.headCandidateId,
         ...(restorationAttempt ? { attemptId: restorationAttempt } : {}) } });
     if (await relaySupervisorProcessState() !== 'stopped' || await relayProcessState() !== 'stopped') {
@@ -6998,7 +7050,7 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
       throw new Error('repository_source_restoration_archived_release_reused');
     }
     const pending = candidate.state === 'accepted' || candidate.state === 'processing';
-    return { ...workspace.repositoryPackage!,
+    return { ...localPackage,
       ...candidate, sourceManifestHash: sha256(canonicalize(collected.snapshot.manifest)), consolidationMode: 'repository_update',
       sourcePolicyGenerationId,
       localBaselineSnapshotHash: candidate.state === 'blocked' ? baseline : collected.local.manifest.snapshotHash,
@@ -7009,6 +7061,7 @@ export async function repositoryRestoreCommand(flags: Map<string, string | boole
     outboxRoot: resolve(dharmaHome(), 'relay', 'repository-candidates') }) });
   if (!candidate) throw new Error('repository_source_restoration_admission_unavailable');
   return { ok: candidate.state !== 'blocked', stage: 'repository_restoration_candidate_submitted', planHash, candidate,
+    reinitialize: collected.reinitialize,
     priorReleaseId: collected.priorReleaseId, localMutation: true, serverSourceMutation: true, activated: false,
     nextAction: 'Resume the owned relay; evaluation, signing, delivery and activation must pass independently.' };
 }
@@ -8263,6 +8316,132 @@ async function signedActiveSkillFile(active: string, required: { skillId: string
   }
 }
 
+function projectNativeSkillDirectory(provider: ProviderId, workspace: string) {
+  return provider === 'codex' ? resolve(workspace, '.agents', 'skills')
+    : provider === 'claude' ? resolve(workspace, '.claude', 'skills') : null;
+}
+
+async function assertProjectSkillPathHasNoLinks(projectRoot: string) {
+  for (const path of [dirname(projectRoot), projectRoot, resolve(projectRoot, 'dharma-agent-fabric')]) {
+    try {
+      const metadata = await lstat(path);
+      if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
+        throw new Error('Repository-native skill path must not contain a link or non-directory.');
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+}
+
+function activeBundlePointerPath(root: string, workspaceId: string) {
+  return resolve(root, '.dharma-managed', 'workspaces', workspaceId, 'ACTIVE_BUNDLE');
+}
+
+async function activeBundleIsClearBaseline(root: string, workspaceId: string) {
+  try {
+    const manifest = JSON.parse(await readFile(resolve(root, '.dharma-managed', 'workspaces', workspaceId,
+      'active', 'BUNDLE.json'), 'utf8')) as { skillIds?: unknown };
+    return Array.isArray(manifest.skillIds) && manifest.skillIds.length === 0;
+  } catch (error) {
+    if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+const escapeGitExcludePattern = (value: string) => value.replace(/[*?[\\]/g, '\\$&');
+
+// A project skill root sits inside the repository's working tree. The installed skill folders and the
+// managed state, which holds signed receipts with organization, device and workspace identifiers, are
+// kept out of commits through the repository's local exclude file. Git never commits or shares that
+// file, and it leaves skills the repository already tracks in the same folder untouched.
+export async function excludeProjectSkillStateFromGit(input: {
+  workspace: string;
+  nativeSkillDirectory: string;
+  skillIds: readonly string[];
+}) {
+  const excludePath = await gitValue(input.workspace, ['rev-parse', '--git-path', 'info/exclude']);
+  if (!excludePath) return;
+  const prefix = await gitValue(input.workspace, ['rev-parse', '--show-prefix']) ?? '';
+  const root = posix.join('/', escapeGitExcludePattern(prefix),
+    escapeGitExcludePattern(relative(input.workspace, input.nativeSkillDirectory).split(/[\\/]/).join('/')));
+  const entries = [`${root}/.dharma-managed/`, `${root}/.dharma-activation-*`,
+    ...input.skillIds.map(skillId => `${root}/${escapeGitExcludePattern(skillId)}/`)];
+  const path = resolve(input.workspace, excludePath);
+  let existing = '';
+  try { existing = await readFile(path, 'utf8'); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  const present = new Set(existing.split(/\r?\n/).map(line => line.trim()));
+  const missing = [...new Set(entries)].filter(entry => !present.has(entry));
+  if (!missing.length) return;
+  const header = '# Dharma Agent Fabric managed skill state';
+  const lines = [...(present.has(header) ? [] : [header]), ...missing];
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, `${existing && !existing.endsWith('\n') ? '\n' : ''}${lines.join('\n')}\n`, { flag: 'a' });
+}
+
+// `skills sync --install-scope project` installs into the workspace's own skill root, so the skill
+// is visible only to sessions in that workspace. Later syncs and the relay find it there through the
+// protected anchor. The user root must not keep active skills for the workspace, or the server would
+// record them as replaced while they stay visible to every session.
+export async function projectSkillInstallDirectory(input: {
+  provider: ProviderId;
+  workspaceId: string;
+  workspace: string;
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+}) {
+  const projectRoot = projectNativeSkillDirectory(input.provider, input.workspace);
+  if (!projectRoot) throw new Error('The project install scope supports only codex and claude.');
+  await assertProjectSkillPathHasNoLinks(projectRoot);
+  const userRoot = nativeSkillDirectory(input.provider, input.env, input.home);
+  if (resolve(userRoot) !== resolve(projectRoot)
+    && await pathExistsOrThrow(activeBundlePointerPath(userRoot, input.workspaceId))
+    && !await activeBundleIsClearBaseline(userRoot, input.workspaceId)) {
+    throw new Error('The user skill root still holds active skills for this workspace. Roll the workspace back to a clear bundle before a project install.');
+  }
+  return projectRoot;
+}
+
+// The server checks a receipt's previous bundle against the bundle it last accepted for this
+// endpoint. A skill root with no active pointer has no local ancestor, so the protected anchor names
+// it. It is named only when a visible user or project root holds the anchored bundle and receipt and
+// that root is a clear baseline; otherwise the server would record skills as replaced while they stay
+// active somewhere, so this fails closed. With no anchor, the endpoint has no known previous bundle
+// only if no other native root is active for the workspace; otherwise this also fails closed.
+export async function endpointAncestorBundleId(input: {
+  provider: ProviderId;
+  workspaceId: string;
+  workspace?: string;
+  destination: string;
+  anchor: { bundleId: string; receiptHash: string } | null;
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+}): Promise<string | null> {
+  if (await pathExistsOrThrow(activeBundlePointerPath(input.destination, input.workspaceId))) return null;
+  const roots = [nativeSkillDirectory(input.provider, input.env, input.home),
+    input.workspace ? projectNativeSkillDirectory(input.provider, input.workspace) : null]
+    .filter((root): root is string => root !== null && resolve(root) !== resolve(input.destination));
+  if (input.anchor) {
+    const anchored = await nativeSkillRootMatchingAuthorization({ roots, workspaceId: input.workspaceId,
+      bundleId: input.anchor.bundleId, receiptHash: input.anchor.receiptHash });
+    if (!anchored) {
+      throw new Error('The endpoint anchored previous bundle is not active in a visible skill root. Use supported skill recovery.');
+    }
+    if (!await activeBundleIsClearBaseline(anchored, input.workspaceId)) {
+      throw new Error('The endpoint anchored previous bundle still holds active skills in another skill root. Roll the workspace back to a clear bundle first.');
+    }
+    return input.anchor.bundleId;
+  }
+  for (const root of roots) {
+    if (await pathExistsOrThrow(activeBundlePointerPath(root, input.workspaceId))) {
+      throw new Error('The skill root holds no active bundle and the endpoint previous bundle is not anchored in secure storage. Use supported skill recovery.');
+    }
+  }
+  return null;
+}
+
 export async function nativeSkillDirectoryForWorkspace(input: {
   provider: ProviderId;
   workspaceId: string;
@@ -8276,19 +8455,9 @@ export async function nativeSkillDirectoryForWorkspace(input: {
   const registered = (await registry()).find((item) => item.workspaceId === input.workspaceId);
   const workspace = input.workspace || registered?.path;
   if (!workspace) return globalRoot;
-  const projectRoot = input.provider === 'codex' ? resolve(workspace, '.agents', 'skills')
-    : input.provider === 'claude' ? resolve(workspace, '.claude', 'skills') : null;
+  const projectRoot = projectNativeSkillDirectory(input.provider, workspace);
   if (projectRoot) {
-    for (const path of [dirname(projectRoot), projectRoot, resolve(projectRoot, 'dharma-agent-fabric')]) {
-      try {
-        const metadata = await lstat(path);
-        if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
-          throw new Error('Repository-native skill path must not contain a link or non-directory.');
-        }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      }
-    }
+    await assertProjectSkillPathHasNoLinks(projectRoot);
     const projectPointer = resolve(projectRoot, '.dharma-managed', 'workspaces', input.workspaceId, 'ACTIVE_BUNDLE');
     const projectActive = await pathExists(projectPointer);
     if (globalActive && projectActive && registered?.repositoryAgentId) {
@@ -8759,11 +8928,20 @@ type AgyPluginExecutor = (
   options: { timeout: number; env: NodeJS.ProcessEnv },
 ) => Promise<unknown>;
 
+// What the mcp_config.json repair did, for the provider:agy:activation check details.
+export type AgyMcpConfigRepair = {
+  status: 'none' | 'unchanged' | 'repaired' | 'skipped' | 'failed';
+  details: string | null;
+};
+
 export async function activateAgyPlugin(input: {
   env?: NodeJS.ProcessEnv;
   home?: string;
   execute?: AgyPluginExecutor;
-} = {}) {
+  rename?: (from: string, to: string) => Promise<void>;
+  sleep?: (milliseconds: number) => Promise<void>;
+  platform?: NodeJS.Platform;
+} = {}): Promise<{ mcpConfigRepair: AgyMcpConfigRepair }> {
   await ensureAgyReadOnlyAttestationPermission({ env: input.env, home: input.home });
   const root = resolve(nativeSkillDirectory('agy', input.env, input.home), '..');
   const execute = input.execute || ((executable, argv, options) => execFileAsync(executable, argv, { ...options, windowsHide: true }));
@@ -8772,9 +8950,126 @@ export async function activateAgyPlugin(input: {
   const manifest = resolve(root, 'plugin.json');
   try { await access(manifest); }
   catch { await writeFile(manifest, `${JSON.stringify({ name: 'dharma-agent-fabric' }, null, 2)}\n`, { mode: 0o600 }); }
-  await execute('agy', ['plugin', 'validate', root], options);
-  await execute('agy', ['plugin', 'install', root], options);
-  await execute('agy', ['plugin', 'enable', 'dharma-agent-fabric'], options);
+  const mcpConfigRepair = await repairAgyPluginMcpServers(root, {
+    rename: input.rename,
+    sleep: input.sleep,
+    platform: input.platform,
+  });
+  try {
+    await execute('agy', ['plugin', 'validate', root], options);
+    await execute('agy', ['plugin', 'install', root], options);
+    await execute('agy', ['plugin', 'enable', 'dharma-agent-fabric'], options);
+  } catch (error) {
+    // Name the repair first: the activation check keeps only the first 1,000 characters.
+    if (mcpConfigRepair.details && error instanceof Error) throw new Error(`${mcpConfigRepair.details} ${error.message}`);
+    throw error;
+  }
+  return { mcpConfigRepair };
+}
+
+// Agy reads plugin MCP servers from mcp_config.json. Some Agy releases reject a server
+// that has neither `command` (stdio) nor `serverUrl` (HTTP), so a Claude-style `url`
+// fails `agy plugin validate` and with it the whole activation. Agy 1.5.26 reads `url`
+// and `serverUrl` and only warns about Claude's `type` and `note`, so a repaired server
+// gets `serverUrl`, keeps `url` and every other field, and loses `type: "http"` and
+// `note`. The repair is best effort: a file it cannot read, parse or save stays as it
+// is, `agy plugin validate` decides whether the plugin is valid, and the outcome goes
+// into the provider:agy:activation check details.
+async function repairAgyPluginMcpServers(root: string, renameDependencies: DemoStateRenameDependencies): Promise<AgyMcpConfigRepair> {
+  await removeStaleAgyMcpConfigTemporaryFiles(root);
+  const path = resolve(root, 'mcp_config.json');
+  const skipped = (reason: string): AgyMcpConfigRepair => ({
+    status: 'skipped',
+    details: `Agy plugin mcp_config.json repair skipped: ${reason}; Agy validation judged the file as it is.`,
+  });
+  let text: string;
+  try { text = await readFile(path, 'utf8'); }
+  catch (error) {
+    const code = fileErrorCode(error);
+    return code === 'ENOENT' ? { status: 'none', details: null } : skipped(`the file could not be read (${code})`);
+  }
+  let config: unknown;
+  try { config = parseAgyJsonc(text); }
+  catch { return skipped('the file is not valid JSON or JSONC'); }
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return skipped('the file is not a JSON object');
+  const servers = (config as { mcpServers?: unknown }).mcpServers;
+  if (servers === undefined) return { status: 'unchanged', details: null };
+  if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return skipped('mcpServers is not an object');
+  const repairedNames: string[] = [];
+  const repaired = Object.fromEntries(Object.entries(servers).map(([name, server]) => {
+    if (!server || typeof server !== 'object' || Array.isArray(server)) return [name, server];
+    const fields = server as Record<string, unknown>;
+    if (typeof fields.url !== 'string' || 'command' in fields || 'serverUrl' in fields) return [name, server];
+    // Agy has no SSE transport; leave any other `type` for validation to report.
+    if (fields.type !== undefined && fields.type !== 'http') return [name, server];
+    const { type: _type, note: _note, ...rest } = fields;
+    repairedNames.push(name);
+    return [name, { ...rest, serverUrl: fields.url }];
+  }));
+  if (repairedNames.length === 0) return { status: 'unchanged', details: null };
+  const temporary = resolve(root, `.mcp_config.${randomUUID()}.tmp`);
+  try {
+    await writeFile(temporary, `${JSON.stringify({ ...config, mcpServers: repaired }, null, 2)}\n`, { mode: 0o600 });
+    // Defender or the search indexer can hold the file for a moment on Windows.
+    await renameDemoStateFile(temporary, path, renameDependencies);
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => {});
+    return {
+      status: 'failed',
+      details: `Agy plugin mcp_config.json repair failed: ${fileErrorCode(error)}; Agy validation ran on the original file.`,
+    };
+  }
+  return {
+    status: 'repaired',
+    details: `Agy plugin mcp_config.json repair added serverUrl to ${repairedNames.join(', ').slice(0, 200)}.`,
+  };
+}
+
+// A temporary file from an interrupted repair is not part of the plugin.
+async function removeStaleAgyMcpConfigTemporaryFiles(root: string) {
+  let names: string[];
+  try { names = await readdir(root); }
+  catch { return; }
+  await Promise.all(names
+    .filter((name) => /^\.mcp_config\.[^\\/]+\.tmp$/.test(name))
+    .map((name) => rm(resolve(root, name), { force: true }).catch(() => {})));
+}
+
+// Only the error code: a file system message would carry local paths into the check details.
+function fileErrorCode(error: unknown) {
+  const code = error && typeof error === 'object' ? (error as NodeJS.ErrnoException).code : undefined;
+  return typeof code === 'string' && /^[A-Z0-9_]{1,32}$/.test(code) ? code : 'unknown error';
+}
+
+// Agy accepts mcp_config.json with a UTF-8 byte order mark, comments and trailing commas.
+function parseAgyJsonc(text: string): unknown {
+  const source = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  try { return JSON.parse(source); } catch { /* read it as JSONC below */ }
+  let output = '';
+  for (let index = 0; index < source.length; index += 1) {
+    const char = source.charAt(index);
+    const next = source.charAt(index + 1);
+    if (char === '"') {
+      let end = index + 1;
+      while (end < source.length && source.charAt(end) !== '"') end += source.charAt(end) === '\\' ? 2 : 1;
+      output += source.slice(index, end + 1);
+      index = end;
+    } else if (char === '/' && next === '/') {
+      const end = source.indexOf('\n', index);
+      index = end < 0 ? source.length : end - 1;
+    } else if (char === '/' && next === '*') {
+      const end = source.indexOf('*/', index + 2);
+      if (end < 0) throw new SyntaxError('Unterminated comment in JSONC.');
+      index = end + 1;
+    } else {
+      if (char === '}' || char === ']') {
+        const trimmed = output.trimEnd();
+        if (trimmed.endsWith(',')) output = trimmed.slice(0, -1);
+      }
+      output += char;
+    }
+  }
+  return JSON.parse(output);
 }
 
 const AGY_ATTESTATION_PERMISSION = 'command(git status)';
@@ -8916,6 +9211,8 @@ export async function attestAgySkillBundleActivation(input: {
   bundle: SkillBundle;
   nativeSkillDirectory: string;
   workspace: string;
+  activate?: () => Promise<{ mcpConfigRepair: AgyMcpConfigRepair }>;
+  execute?: AgyAttestationExecutor;
 }) {
   if (input.bundle.skills.length === 0) {
     return {
@@ -8924,20 +9221,27 @@ export async function attestAgySkillBundleActivation(input: {
       details: 'The signed bundle contains no Agy skill content to attest.',
     };
   }
-  await activateAgyPlugin();
+  const { mcpConfigRepair } = await (input.activate || (() => activateAgyPlugin()))();
   for (const skill of input.bundle.skills) {
     const check = await attestAgySkillActivation({
       skillId: skill.skillId,
       skillPath: resolve(input.nativeSkillDirectory, skill.skillId, 'SKILL.md'),
       workspace: input.workspace,
+      execute: input.execute,
     });
-    if (check.status !== 'pass') return check;
+    if (check.status !== 'pass') return withAgyMcpConfigRepairDetails(check, mcpConfigRepair);
   }
-  return {
+  return withAgyMcpConfigRepairDetails({
     name: 'provider:agy:activation',
     status: 'pass' as const,
     details: `Agy expanded ${input.bundle.skills.length} signed skill${input.bundle.skills.length === 1 ? '' : 's'} with fresh content-bound challenges.`,
-  };
+  }, mcpConfigRepair);
+}
+
+function withAgyMcpConfigRepairDetails<T extends { details: string }>(check: T, repair: AgyMcpConfigRepair): T {
+  if (!repair.details) return check;
+  const note = repair.details.slice(0, 400);
+  return { ...check, details: `${check.details.slice(0, 1_000 - note.length - 1)} ${note}` };
 }
 
 function containedInlinePath(root: string, value: string) {
@@ -9079,6 +9383,7 @@ export async function prepareSkillUpdate(input: {
   workspaceId: string; provider: ProviderId; policyPath: string;
   fabric?: AgentFabricClient; store?: SecureSecretStore;
   automatic?: boolean; assertRunning?: () => void;
+  installScope?: 'project';
 }) {
   const { workspaceId, provider, policyPath } = input;
   const assertRunning = input.assertRunning || (() => {});
@@ -9086,9 +9391,9 @@ export async function prepareSkillUpdate(input: {
   const context = await loadSkillSynchronizationPolicy(policyPath, workspaceId, input.store);
   const { workspace, policy, config } = context;
   assertRunning();
-  const destination = await nativeSkillDirectoryForWorkspace({
-    provider, workspaceId, workspace: workspace.path,
-  });
+  const destination = input.installScope === 'project'
+    ? await projectSkillInstallDirectory({ provider, workspaceId, workspace: workspace.path })
+    : await nativeSkillDirectoryForWorkspace({ provider, workspaceId, workspace: workspace.path });
   const fabric = input.fabric || await client();
   assertRunning();
   let activeBundleId: string | null;
@@ -9101,12 +9406,12 @@ export async function prepareSkillUpdate(input: {
   } else {
   try {
     activeBundleId = (await activeSkillAuthorization(
-      provider, workspaceId, String(workspace.repositoryAgentId || ''), config,
+      provider, workspaceId, String(workspace.repositoryAgentId || ''), config, destination,
     ))?.bundleId ?? null;
   } catch (error) {
     if (error instanceof Error && error.message === 'Skill bundle has expired.') {
       activeBundleId = (await expiredSkillAuthorizationForReplacement(
-        provider, workspaceId, String(workspace.repositoryAgentId || ''), config,
+        provider, workspaceId, String(workspace.repositoryAgentId || ''), config, destination,
       ))?.bundleId ?? null;
     } else {
       activeBundleId = await installedBundleIdForSkillPollAfterAuthorizationFailure({
@@ -9116,6 +9421,13 @@ export async function prepareSkillUpdate(input: {
       });
       legacyBaselineMigrationRequested = true;
     }
+  }
+  if (activeBundleId === null) {
+    const anchor = await loadActiveSkillAuthorizationAnchor({ config, workspaceId,
+      organizationAgentId: String(workspace.repositoryAgentId || ''), provider, store: input.store, fresh: true,
+      hostScope: currentBootstrapHostScope() });
+    activeBundleId = await endpointAncestorBundleId({ provider, workspaceId, workspace: workspace.path, destination,
+      anchor });
   }
   }
   const pollRequest = {
@@ -9223,6 +9535,12 @@ export async function prepareSkillUpdate(input: {
   const current = await loadSkillSynchronizationPolicy(policyPath, workspaceId, input.store);
   assertCurrent();
   if (canonicalize(current) !== canonicalize(context)) throw new Error('Skill preparation scope or policy changed; retry with current authorization.');
+  const projectRoot = projectNativeSkillDirectory(provider, workspace.path);
+  if (projectRoot && resolve(projectRoot) === resolve(destination)) {
+    await excludeProjectSkillStateFromGit({ workspace: workspace.path, nativeSkillDirectory: destination,
+      skillIds: bundle.skills.map(skill => skill.skillId) });
+    assertCurrent();
+  }
   return { workspace, policy, config, destination, fabric, rollout, bundle, sourceRoot, repositoryDelivery, assertCurrent };
   } catch (error) {
     await rm(sourceRoot, { recursive: true, force: true });
@@ -9253,7 +9571,10 @@ async function activatePreparedSkillUpdate(input: {
       provider,
       hostScope: currentBootstrapHostScope(),
     });
+    const endpointPreviousBundleId = await endpointAncestorBundleId({ provider, workspaceId, workspace: workspace.path,
+      destination, anchor: previousAnchor });
     const identity = await enrolledDeviceIdentity(config);
+    const devicePrivateKey = createPrivateKey({ key: identity.privateJwk, format: 'jwk' });
     repositoryDelivery?.assertCurrent();
     const current = await loadSkillSynchronizationPolicy(policyPath, workspaceId);
     if (canonicalize(current.policy) !== canonicalize(policy)
@@ -9270,7 +9591,7 @@ async function activatePreparedSkillUpdate(input: {
       // A smoke check runs through a launcher that gives it the explicit command environment.
       policy: smokeCommandId ? smokeCommandPolicy(policy, smokeCommandId) : policy,
       serverPublicKey: createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: config.serverPublicKeyEd25519 }, format: 'jwk' }),
-      devicePrivateKey: createPrivateKey({ key: identity.privateJwk, format: 'jwk' }),
+      devicePrivateKey,
       deviceId: config.deviceId,
       organizationAgentId: String(workspace.repositoryAgentId || ''),
       workspaceId,
@@ -9330,16 +9651,22 @@ async function activatePreparedSkillUpdate(input: {
       }
       throw error;
     };
+    // The posted and anchored receipt names the endpoint's ancestor; local restore keeps `receipt`.
+    let signedReceipt = receipt;
     try {
-      if (receipt.status === 'active') {
+      const reanchor = () => reanchorFirstInstallReceipt({ receipt, endpointPreviousBundleId,
+        nativeSkillDirectory: destination, workspaceId, devicePrivateKey });
+      const hostScope = currentBootstrapHostScope();
+      signedReceipt = hostScope ? await hostScope.step(reanchor) : await reanchor();
+      if (signedReceipt.status === 'active') {
         await saveActiveSkillAuthorizationAnchor({
           config,
           workspaceId,
           organizationAgentId: String(workspace.repositoryAgentId || ''),
           provider,
-          bundleId: receipt.bundleId,
-          receiptHash: receipt.receiptHash,
-          activatedAt: receipt.completedAt,
+          bundleId: signedReceipt.bundleId,
+          receiptHash: signedReceipt.receiptHash,
+          activatedAt: signedReceipt.completedAt,
           expiresAt: bundle.expiresAt ?? null,
           hostScope: currentBootstrapHostScope(),
         });
@@ -9348,7 +9675,7 @@ async function activatePreparedSkillUpdate(input: {
       await recoverLocalInstallation(error);
     }
     try {
-      await fabric.postInstallReceipt(bundle.bundleId, rollout.id, receipt);
+      await fabric.postInstallReceipt(bundle.bundleId, rollout.id, signedReceipt);
     } catch (error) {
       if (isDefinitiveAgentFabricRejection(error)) await recoverLocalInstallation(error);
       throw error;
@@ -9359,6 +9686,13 @@ async function activatePreparedSkillUpdate(input: {
   }
 }
 
+function skillInstallScope(flags: Map<string, string | boolean>, provider: ProviderId): 'project' | undefined {
+  if (!flags.has('install-scope')) return undefined;
+  if (flags.get('install-scope') !== 'project') throw new Error('Skill install scope must be project.');
+  if (!projectNativeSkillDirectory(provider, '.')) throw new Error('The project install scope supports only codex and claude.');
+  return 'project';
+}
+
 export async function skillSync(flags: Map<string, string | boolean>, dryRunStore?: SecureSecretStore): Promise<Output> {
   if (flags.has('dry-run') && flags.has('apply')) {
     throw new Error('Skill sync cannot combine --dry-run and --apply.');
@@ -9367,6 +9701,7 @@ export async function skillSync(flags: Map<string, string | boolean>, dryRunStor
   const providerValue = required(flags, 'provider');
   if (!isLocalProviderId(providerValue)) throw new Error('Skill provider must be codex, claude, agy, or hermes.');
   const provider = providerValue as ProviderId;
+  const installScope = skillInstallScope(flags, provider);
   if (flags.has('dry-run')) {
     await loadSkillSynchronizationPolicy(required(flags, 'policy'), workspaceId, dryRunStore);
     return { ok: true, dryRun: true, changed: false, workspaceId, provider,
@@ -9374,7 +9709,7 @@ export async function skillSync(flags: Map<string, string | boolean>, dryRunStor
   }
   return withWorkspaceSkillActivationLock(workspaceId, provider, async () => {
     const policyPath = required(flags, 'policy');
-    const prepared = await prepareSkillUpdate({ workspaceId, provider, policyPath });
+    const prepared = await prepareSkillUpdate({ workspaceId, provider, policyPath, installScope });
     if (!prepared) return { ok: true, rollout: null, changed: false };
     return activatePreparedSkillUpdate({ prepared, workspaceId, provider, policyPath, flags });
   });
@@ -9637,6 +9972,7 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
   let nextSessionCaptureAt = 0;
   let sessionSegmentsSynced = 0;
   let sessionCaptureFailures = 0;
+  let sessionCaptureOverruns = 0;
   let stopping = signal.aborted;
   let stopPreparation: (() => void) | undefined;
   const stop = () => { stopping = true; stopPreparation?.(); };
@@ -9772,10 +10108,16 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
     sourceScanReady = null;
     sourceScanFlight = null;
     if ('error' in ready) {
+      const failure = repositorySourceScanFailure(ready.error);
       repositorySourceWatcher.invalidate();
-      repositorySourceFailures += 1;
-      repositorySourceState = 'blocked';
-      nextRepositorySourceScanAt = performance.now() + 60_000;
+      if (failure.state === 'blocked') repositorySourceFailures += 1;
+      else if (repositorySourceState !== failure.state) {
+        process.stderr.write(`${JSON.stringify({ event: 'relay_repository_reinitialization_required',
+          workspaceId: canonicalWorkspace.workspaceId,
+          nextAction: `Stop the relay, then run dharma repositories restore --workspace-id ${canonicalWorkspace.workspaceId} --dry-run and review the plan.` })}\n`);
+      }
+      repositorySourceState = failure.state;
+      nextRepositorySourceScanAt = performance.now() + failure.retryMs;
       return;
     }
     if ('state' in ready) {
@@ -9933,33 +10275,24 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
           // Re-read on every tick, so sessions listed after a preview are picked up.
           const sessionIds = sessionCapture.sessionIdsFile
             ? await readSessionAllowlist(new Map([['session-ids-file', sessionCapture.sessionIdsFile]])) : null;
-          // Capture holds the task lock, so one tick is bounded in time. A tick that
-          // runs out continues on the next loop pass, after a task poll.
-          const deadline = Date.now() + RELAY_SESSION_CAPTURE_TICK_MS;
-          await serialized(async () => {
+          const tick = await runRelaySessionCaptureTick({
+            workspaceId: canonicalWorkspace.workspaceId, providers: sessionCapture.providers, exclusive: serialized,
             // Segments left queued by an earlier tick are sent only under this tick's answer.
-            await syncPendingRetentionCapsules(vault, fabric, policy, canonicalWorkspace.workspaceId,
-              { sessionSegmentUpload: 'available' });
-            for (const provider of sessionCapture.providers) {
-              if (stopping) return;
-              const report = await captureWorkspaceSessionSegments({
-                workspace: canonicalWorkspace, organizationId: fabric.config.organizationId, deviceId: fabric.config.deviceId,
-                policy, provider, sessionIds, since: new Date(Date.now() - sessionCapture.lookbackHours * 3_600_000),
-                maximumSessions: 50, idleMinutes: sessionCapture.idleMinutes, sourceClass: 'provider_discovery',
-                deadline, vault, fabric: fabric as SegmentCaptureFabric,
-              });
-              sessionSegmentsSynced += report.segments.filter((segment) => segment.outcome === 'synced').length;
-              const failed = report.sessions.filter((session) => session.failure)
-                .map(({ sessionId, failure, httpStatus }) => ({ sessionId, failure, ...(httpStatus ? { httpStatus } : {}) }));
-              sessionCaptureFailures += failed.length;
-              if (failed.length || (report.stoppedReason && report.stoppedReason !== 'time_budget_exhausted')) {
-                process.stderr.write(`${JSON.stringify({ event: 'relay_session_capture', workspaceId: canonicalWorkspace.workspaceId,
-                  provider, stoppedReason: report.stoppedReason, failed })}\n`);
-              }
-              if (report.stoppedReason === 'time_budget_exhausted') nextSessionCaptureAt = 0;
-              if (report.stoppedReason) return;
-            }
+            syncPending: () => syncPendingRetentionCapsules(vault, fabric, policy, canonicalWorkspace.workspaceId,
+              { sessionSegmentUpload: 'available' }),
+            capture: (provider, deadline, storeLock) => captureWorkspaceSessionSegments({
+              workspace: canonicalWorkspace, organizationId: fabric.config.organizationId, deviceId: fabric.config.deviceId,
+              policy, provider, sessionIds, since: new Date(Date.now() - sessionCapture.lookbackHours * 3_600_000),
+              maximumSessions: 50, idleMinutes: sessionCapture.idleMinutes, sourceClass: 'provider_discovery',
+              deadline, vault, fabric: fabric as SegmentCaptureFabric, storeLock,
+            }),
+            stopping: () => stopping,
+            log: (line) => process.stderr.write(`${JSON.stringify(line)}\n`),
           });
+          sessionSegmentsSynced += tick.segmentsSynced;
+          sessionCaptureFailures += tick.failures;
+          sessionCaptureOverruns += tick.overruns;
+          if (tick.continueNow) nextSessionCaptureAt = 0;
         } catch (error) {
           sessionCaptureFailures += 1;
           process.stderr.write(`${JSON.stringify({ event: 'relay_session_capture_failed', workspaceId: canonicalWorkspace.workspaceId,
@@ -10097,7 +10430,7 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
     ok: true, stopped: true, tasksCompleted, taskTrajectoriesRecovered,
     lastProviderFailureCategory,
     evidenceResponsesCompleted, trajectorySyncsCompleted,
-    ...(sessionCapture.enabled ? { sessionSegmentsSynced, sessionCaptureFailures } : {}),
+    ...(sessionCapture.enabled ? { sessionSegmentsSynced, sessionCaptureFailures, sessionCaptureOverruns } : {}),
     repositorySourceCandidates, repositorySourceFailures, repositorySourceState,
     skillPreparationsCompleted, skillPreparationFailures, skillActivationsCompleted, skillActivationFailures,
     skillActivationFailuresByProvider,

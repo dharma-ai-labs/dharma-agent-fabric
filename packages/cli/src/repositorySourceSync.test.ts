@@ -634,3 +634,20 @@ test('expiry during the second signed GET prevents persistence of a local candid
   await assert.rejects(scanRepositorySourceChanges(input), /expired/);
   await assert.rejects(readFile(resolve(f.input.workspace, '.agents/skills/dharma-agent-fabric/MANIFEST.json')), /ENOENT/);
 });
+
+// A connected relay on a joined workspace that never published scans its source and reads the
+// published head. When every published generation was rolled back the server names it with a
+// typed conflict. The relay never re-initializes on its own: it reports the state and backs off,
+// and only an explicit, reviewed restore with the relay stopped re-initializes the package.
+test('relay source scan reports a fully rolled-back package as re-initialization required, not a failure', async () => {
+  const sync = await import('./repositorySourceSync.js') as unknown as Record<string, unknown>;
+  const classify = sync.repositorySourceScanFailure as ((error: unknown) => { state: string; retryMs: number }) | undefined;
+  assert.equal(typeof classify, 'function');
+  const typed = Object.assign(new Error('repository_package_reinitialization_required: Every published generation was rolled back.'),
+    { name: 'AgentFabricRequestError', status: 409, definitive: true, serverCode: 'repository_package_reinitialization_required' });
+  assert.deepEqual(classify!(typed), { state: 'reinitialization_required', retryMs: 600_000 });
+  for (const other of [Object.assign(new Error('repository_source_rollout_unavailable'), { serverCode: 'repository_source_rollout_unavailable' }),
+    new Error('repository_package_reinitialization_required'), null, 'repository_package_reinitialization_required']) {
+    assert.deepEqual(classify!(other), { state: 'blocked', retryMs: 60_000 });
+  }
+});

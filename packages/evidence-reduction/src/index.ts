@@ -8,8 +8,20 @@ import type { ProviderSession, SourceRecord } from '@dharma-ai-labs/agent-fabric
 // trajectory validator accepts only its own list of classes, so a newer pattern reports an accepted class.
 // `outboundOnly` rules run only when the caller sets `redactTokenCredentials`, so stored repository
 // snapshots keep the classification they were made with. `keep` leaves a match that is not a secret.
+// `groups` holds the pattern's named groups, if it has any. `redact` returns the replacement when
+// part of the match, such as indentation or a key name, is kept around the marker.
+type SecretGroups = Record<string, string | undefined> | undefined;
+
+// The name of a likely credential in the colon and spaced forms below: a name ending in token,
+// secret, password, passwd or api key, or the `.npmrc` `_auth` key. As in secret_assignment, the
+// name is the whole run of letters, digits, `_`, `.` and `-`, however long, so keepCredentialValue
+// judges the whole name. The name can start only where such a run starts, so each run is read
+// once from its start and the scan stays linear in the length of the string.
+const CREDENTIAL_NAME = String.raw`(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key)|_auth)`;
+
 const SECRET_PATTERNS: Array<{ name: string; receiptClass?: string; pattern: RegExp; outboundOnly?: boolean;
-  keep?: (match: string) => boolean }> = [
+  keep?: (match: string, groups: SecretGroups) => boolean;
+  redact?: (match: string, marker: string, groups: SecretGroups) => string }> = [
   { name: 'private_key', pattern: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g },
   { name: 'github_token', pattern: /\b(?:gh[opusr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g },
   { name: 'openai_key', pattern: /\bsk-[A-Za-z0-9_-]{20,}\b/g },
@@ -42,8 +54,65 @@ const SECRET_PATTERNS: Array<{ name: string; receiptClass?: string; pattern: Reg
       const name = match.slice(0, separator);
       return match.slice(separator + 1).startsWith('[REDACTED:') || (/token$/i.test(name) && !isTokenCredentialName(name));
     } },
+  // A config line that gives a credential name a value with a colon or a spaced `=`: YAML, compose
+  // and env maps (`NPM_TOKEN: x`, `password: x`), INI, `.pypirc` and `.properties` (`password = x`)
+  // and `.npmrc` (`//registry.npmjs.org/:_authToken = x`, `_auth = x`). The name must start the
+  // line, after indentation, a `- ` list marker or a line number from file output (`12\t`,
+  // `12\u2192`, `12->`), and the value must be the rest of the line apart from a trailing `,`,
+  // `;` or `#`/`//` comment, so prose such as `Token: see docs` is kept. keepCredentialValue
+  // decides about the value. The line prefix is kept and the name and value are redacted.
+  { name: 'secret_line', receiptClass: 'authorization', outboundOnly: true,
+    pattern: new RegExp(String.raw`^(?<lead>[ \t]{0,256}(?:\d{1,9}(?:\t|\u2192|->)[ \t]{0,256})?(?:-[ \t]{1,16})?)`
+      + String.raw`(?:\/\/[^\s=]{0,256}:)?(?<name>${CREDENTIAL_NAME})(?::[ \t]{1,16}|[ \t]{0,16}=(?!=)[ \t]{0,16})`
+      + String.raw`(?<value>"[^"\r\n]{1,4096}"|'[^'\r\n]{1,4096}'|[^\s"'\x60]{1,4096})`
+      + String.raw`[ \t]{0,16}[,;]?[ \t]{0,16}(?:(?:#|\/\/)[^\r\n]*)?$`, 'gim'),
+    keep: (_match, groups) => keepCredentialValue(groups?.name, groups?.value),
+    redact: (_match, marker, groups) => `${groups?.lead ?? ''}${marker}` },
+  // A quoted key with a quoted value in text that is not parsed as JSON, such as line-numbered
+  // file output (`1->{"password": "x"}`), a JSON fragment in a log line or a Python dict
+  // (`{'password': 'x'}`). The key is kept and only the value inside its quotes is redacted.
+  { name: 'secret_json_field', receiptClass: 'authorization', outboundOnly: true,
+    pattern: new RegExp(String.raw`(?<q>["'])(?<name>${CREDENTIAL_NAME})\k<q>[ \t]{0,16}:[ \t]{0,16}`
+      + String.raw`(?<value>"(?:[^"\\\r\n]|\\.){1,4096}"|'(?:[^'\\\r\n]|\\.){1,4096}')`, 'gi'),
+    keep: (_match, groups) => keepCredentialValue(groups?.name, groups?.value),
+    redact: (match, marker, groups) => {
+      const value = groups?.value ?? '"';
+      const quote = value.charAt(0);
+      return `${match.slice(0, match.length - value.length)}${quote}${marker}${quote}`;
+    } },
+  // A `.netrc` password: `machine h login u password x` on one line, or `password x` on its own
+  // line. netrc keywords are lowercase, so this rule is case-sensitive.
+  { name: 'netrc_password', receiptClass: 'authorization', outboundOnly: true,
+    pattern: /(?<lead>^[ \t]{0,256}|\blogin[ \t]{1,16}\S{1,256}[ \t]{1,16})password[ \t]{1,16}(?<value>\S{1,4096})(?=[ \t]*$|[ \t]+(?:account|macdef|machine|default)\b)/gm,
+    keep: (_match, groups) => keepCredentialValue('password', groups?.value),
+    redact: (_match, marker, groups) => `${groups?.lead ?? ''}${marker}` },
   { name: 'npm_token', receiptClass: 'authorization', outboundOnly: true, pattern: /\bnpm_[A-Za-z0-9]{36}\b/g },
 ];
+
+// A value that is a type, a flag or a word of prose rather than a secret.
+const NOT_A_SECRET_WORD = /^(?:yes|no|none|null|nil|true|false|required|optional|string|str|boolean|bool|integer|int|number|undefined|empty|hidden|masked|redacted|secret|password|passwd|token|n\/a)$/i;
+// A value that refers to a secret instead of holding one: `${VAR}`, `$VAR`, `{{ template }}`,
+// `<placeholder>`, or a marker left by an earlier reduction.
+const SECRET_REFERENCE = /^(?:\$\{|\$[A-Za-z_]\w*$|\{\{|<[^<>]*>$|\[REDACTED:)/;
+// An unquoted value that is YAML syntax (an alias, tag, anchor, block marker or flow collection)
+// or code (a dotted name such as `settings.secret`, a call such as `get_token(session)`, or a
+// type name of two or more capitalized words such as `SecretStr` in `password: SecretStr`).
+const NOT_A_PLAIN_VALUE = /^(?:[*!&|>{[]|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$|[A-Za-z_$][\w$.]*\(.*\)$|[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)+$)/;
+
+/**
+ * Whether a colon-form or spaced credential is left alone. A name ending in `token` that is not a
+ * credential name (pagination cursors, tokenizer special tokens) keeps its value, as in key
+ * matching. Otherwise the value is redacted unless it is empty, a reference or placeholder, a type
+ * or prose word, or, when unquoted, shorter than 3 characters, YAML syntax or code.
+ */
+function keepCredentialValue(name: string | undefined, rawValue: string | undefined): boolean {
+  if (name && /token$/i.test(name) && !isTokenCredentialName(name)) return true;
+  if (!rawValue) return true;
+  const quoted = rawValue.length >= 2 && (rawValue[0] === '"' || rawValue[0] === "'");
+  const value = quoted ? rawValue.slice(1, -1) : rawValue.replace(/[,;]$/, '');
+  if (!value || SECRET_REFERENCE.test(value) || NOT_A_SECRET_WORD.test(value)) return true;
+  return !quoted && (value.length < 3 || NOT_A_PLAIN_VALUE.test(value));
+}
 
 /** Every redaction class a secret pattern hit can report in a capsule's redaction receipt. */
 export const SECRET_REDACTION_RECEIPT_CLASSES: readonly string[] = Object.freeze(
@@ -165,7 +234,8 @@ type RedactionOptions = {
    * reads (capsules, evidence responses, task exports, peer and setup text).
    * Redacts any value other than a number, boolean, null or empty string under
    * a token-named key (see isTokenCredentialName), and token, secret and
-   * password assignments inside strings. Off for repository package
+   * password assignments inside strings, in the `=`, colon, spaced, quoted
+   * JSON key and `.netrc` forms. Off for repository package
    * classification, so snapshots stored by earlier versions still load.
    */
   redactTokenCredentials?: boolean;
@@ -179,17 +249,111 @@ function globPattern(pattern: string): RegExp {
   return new RegExp(`(?:^|/)${escaped}$`, 'i');
 }
 
+// `globPattern` gives the meaning of an exclude pattern; the matcher below gives
+// the same answers in time linear in the candidate. As a regular expression, a
+// `**/` pattern retries `(?:.*/)?` at every slash of a long candidate, so one
+// long tool payload cost seconds to minutes. Here a candidate is split into
+// segments once and every pattern steps through them.
+type CandidateSegment = { folded: string; dotLine: boolean };
+type CompiledExclude = (segments: CandidateSegment[], candidate: string) => boolean;
+
+// The `i` flag compares the upper-case form of each character. Upper-casing both
+// sides matches at least as much: it has no context rules, unlike lower-casing,
+// which turns a sigma into a final sigma depending on the letters after it.
+const foldCase = (value: string) => value.toUpperCase();
+// `**` becomes `.*`, which crosses only text without a line terminator.
+const DOT_LINE = /^.*$/;
+
+// A segment glob has only `*`, which never crosses a slash. Pieces between the
+// stars are found leftmost and in order, which is exact for such globs.
+function segmentGlobMatches(pieces: string[], text: string): boolean {
+  const first = pieces[0]!;
+  if (pieces.length === 1) return text === first;
+  const last = pieces.at(-1)!;
+  if (text.length < first.length + last.length || !text.startsWith(first) || !text.endsWith(last)) return false;
+  let position = first.length;
+  const end = text.length - last.length;
+  for (const piece of pieces.slice(1, -1)) {
+    if (!piece) continue;
+    const found = text.indexOf(piece, position);
+    if (found < 0 || found + piece.length > end) return false;
+    position = found + piece.length;
+  }
+  return true;
+}
+
+function compileExcludePattern(pattern: string): CompiledExclude {
+  const normalized = pattern.replaceAll('\\', '/').replace(/^\.\//, '');
+  const parts = normalized.split('/');
+  // `?` stays a regular-expression quantifier, and `**` inside a segment crosses
+  // slashes: both keep the expression. No configured pattern has either.
+  if (normalized.includes('?') || parts.some((part) => part !== '**' && part.includes('**'))) {
+    const expression = globPattern(pattern);
+    return (_segments, candidate) => expression.test(candidate);
+  }
+  const compiled = parts.map((part) => (part === '**' ? null : foldCase(part).split('*')));
+  const last = compiled.length - 1;
+  // States are pattern positions. The match may start at any segment (`(?:^|/)`)
+  // and must end at the last one (`$`). A `**` followed by more pattern skips
+  // zero or more segments; a final `**` takes one or more.
+  const close = (states: Uint8Array) => {
+    for (let index = 0; index < last; index += 1) if (states[index] && compiled[index] === null) states[index + 1] = 1;
+  };
+  return (segments) => {
+    let states = new Uint8Array(compiled.length + 1);
+    for (const segment of segments) {
+      states[0] = 1;
+      close(states);
+      const next = new Uint8Array(compiled.length + 1);
+      for (let index = 0; index <= last; index += 1) {
+        if (!states[index]) continue;
+        const part = compiled[index]!;
+        if (part === null) {
+          if (!segment.dotLine) continue;
+          next[index] = 1;
+          if (index === last) next[index + 1] = 1;
+        } else if (segmentGlobMatches(part, segment.folded)) next[index + 1] = 1;
+      }
+      states = next;
+    }
+    close(states);
+    return states[compiled.length] === 1;
+  };
+}
+
+const excludeMatchers = new Map<string, (candidate: string) => boolean>();
+
+/** Whether one path candidate matches any exclude pattern, as the policy glob defines it. */
+export function excludePathMatcher(excludePaths: readonly string[]): (candidate: string) => boolean {
+  const key = JSON.stringify(excludePaths);
+  const cached = excludeMatchers.get(key);
+  if (cached) return cached;
+  const compiled = excludePaths.map(compileExcludePattern);
+  const matcher = (candidate: string) => {
+    if (!compiled.length) return false;
+    const segments = candidate.split('/').map((raw) => ({ folded: foldCase(raw), dotLine: DOT_LINE.test(raw) }));
+    return compiled.some((matches) => matches(segments, candidate));
+  };
+  if (excludeMatchers.size >= 64) excludeMatchers.clear();
+  excludeMatchers.set(key, matcher);
+  return matcher;
+}
+
 function normalizedFieldName(key: string) {
   return key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[-\s]+/g, '_').toLowerCase();
 }
 
 export function referencesExcludedPath(value: unknown, excludePaths: string[], key = '', depth = 0): boolean {
+  return referencesExcludedCandidate(value, excludePathMatcher(excludePaths), key, depth);
+}
+
+function referencesExcludedCandidate(value: unknown, excluded: (candidate: string) => boolean, key: string, depth: number): boolean {
   if (depth > 64) return true;
   if (typeof value === 'string') {
     if (/^[\[{]/.test(value.trim())) {
       let parsed: unknown;
       try { parsed = JSON.parse(value); } catch {}
-      if (parsed !== undefined && referencesExcludedPath(parsed, excludePaths, 'arguments', depth + 1)) return true;
+      if (parsed !== undefined && referencesExcludedCandidate(parsed, excluded, 'arguments', depth + 1)) return true;
     }
     const normalizedKey = normalizedFieldName(key);
     const pathBearingKey = /(?:^|_)(?:path|file|filename|source|cwd)(?:$|_)/i.test(normalizedKey);
@@ -202,18 +366,17 @@ export function referencesExcludedPath(value: unknown, excludePaths: string[], k
           .map((match) => match[1] || match[2] || match[3] || match[4])
           .filter((candidate): candidate is string => Boolean(candidate)),
       ];
-      if (candidates.some((candidate) => excludePaths.some((pattern) => globPattern(pattern).test(candidate.replace(/^\.\//, ''))))) {
+      if (candidates.some((candidate) => excluded(candidate.replace(/^\.\//, '')))) {
         return true;
       }
     }
   }
-  if (Array.isArray(value)) return value.some((item) => referencesExcludedPath(item, excludePaths, key, depth + 1));
+  if (Array.isArray(value)) return value.some((item) => referencesExcludedCandidate(item, excluded, key, depth + 1));
   if (value && typeof value === 'object') {
     return Object.entries(value as Record<string, unknown>)
       .some(([childKey, child]) => {
         const normalizedChildKey = childKey.replaceAll('\\', '/').replace(/^\.?\/+/, '');
-        return excludePaths.some((pattern) => globPattern(pattern).test(normalizedChildKey))
-          || referencesExcludedPath(child, excludePaths, childKey, depth + 1);
+        return excluded(normalizedChildKey) || referencesExcludedCandidate(child, excluded, childKey, depth + 1);
       });
   }
   return false;
@@ -260,11 +423,14 @@ function redactString(value: string, stats: RedactionStats, options: RedactionOp
   });
   for (const rule of SECRET_PATTERNS) {
     if (rule.outboundOnly && !options.redactTokenCredentials) continue;
-    output = output.replace(rule.pattern, (match: string) => {
-      if (rule.keep?.(match)) return match;
+    output = output.replace(rule.pattern, (match: string, ...rest: unknown[]) => {
+      const last = rest.at(-1);
+      const groups = last && typeof last === 'object' ? last as Record<string, string | undefined> : undefined;
+      if (rule.keep?.(match, groups)) return match;
       stats.classes.add(rule.receiptClass ?? rule.name);
       stats.redactedValues += 1;
-      return `[REDACTED:${rule.name}]`;
+      const marker = `[REDACTED:${rule.name}]`;
+      return rule.redact ? rule.redact(match, marker, groups) : marker;
     });
   }
   for (const pattern of LOCAL_PATH_PATTERNS) {
@@ -755,6 +921,7 @@ export function buildTrajectoryCapsule(input: {
   if (captureContent === 'prompts_and_responses') stats.classes.add('automatic_content_omission');
   let automaticInputBytes = 0;
   let automaticOutputBytes = 0;
+  let eventPayloadBytes = 0;
   for (const [index, record] of input.session.records.entries()) {
     const recordKind = normalizedReducedEventKind(record.kind);
     const excludedPath = referencesExcludedPath(record.native, input.policy.evidence.excludePaths);
@@ -785,11 +952,16 @@ export function buildTrajectoryCapsule(input: {
         : redactedNative;
     }
     automaticInputBytes += payload.recordBytes;
-    automaticOutputBytes += Buffer.byteLength(canonicalize(payload));
+    const payloadBytes = Buffer.byteLength(canonicalize(payload));
+    automaticOutputBytes += payloadBytes;
     excludedContentClasses(record).forEach((value) => excludedClasses.add(value));
     const fingerprint = sha256(canonicalize({ kind: record.kind, payload }));
     if (seen.has(fingerprint)) continue;
     seen.add(fingerprint);
+    // A segment's capsule holds every event payload, so once the payloads alone pass
+    // the limit the caller needs a smaller range: stop before reducing the rest.
+    eventPayloadBytes += payloadBytes;
+    if (segment && eventPayloadBytes > input.policy.evidence.maximumCapsuleBytes) throw new Error(TRAJECTORY_SEGMENT_TOO_LARGE);
     const occurredAt = record.timestamp ? new Date(record.timestamp).toISOString() : input.session.startedAt;
     const bundleWasActive = signedTaskCapture
       && input.activeSkillBundleId != null

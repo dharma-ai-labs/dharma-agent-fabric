@@ -90,7 +90,7 @@ async function fixture(t: test.TestContext) {
       operation(),
     providerCapabilitiesForWorkspacePolicy: async (providerIds: string[] | null) => {
       registrations.push(providerIds ? [...providerIds] : null);
-      return [];
+      return (providerIds ?? LOCAL_PROVIDER_IDS).map(provider => ({ provider, taskExecution: 'available' }));
     },
     syncWorkspacePolicyHoldingRefreshLock: async () => ({ ok: true, organizationId,
       workspace: { id: workspaceId, status: 'active' }, localPolicy: { revision: policyRevision } }),

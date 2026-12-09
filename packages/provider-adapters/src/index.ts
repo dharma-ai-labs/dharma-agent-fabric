@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
+import { existsSync, realpathSync } from 'node:fs';
 import { access, mkdtemp, open, readFile, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, isAbsolute, relative, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { EvidenceState, ProviderCapability, ProviderId } from '@dharma-ai-labs/agent-fabric-contracts';
@@ -153,6 +154,31 @@ export type ProviderProcessRunner = (input: {
   environment?: Record<string, string>;
 }) => Promise<{ exitCode: number | null; signal: NodeJS.Signals | null; timedOut: boolean; stdout: Buffer; stderr: Buffer }>;
 
+/**
+ * The global npm bin directory of the Codex that started this process, or null. Codex runs commands through a login
+ * shell (`bash -lc`), and a login shell can reset PATH (Debian's /etc/profile does), so a codex under a per-user npm
+ * prefix such as ~/.npm-global is then not on PATH for the setup it runs. Codex's npm launcher names its package root
+ * in CODEX_MANAGED_PACKAGE_ROOT; only the npm global layout `<prefix>/lib/node_modules/@openai/codex` is used, and
+ * its `<prefix>/bin` goes after every PATH entry, so it only matters when no other codex is found. The Linux PATH
+ * protection checks still apply to it.
+ */
+function codexNpmBinDirectory(packageRoot: string | undefined): string | null {
+  if (typeof packageRoot !== 'string' || !isAbsolute(packageRoot)) return null;
+  const scope = dirname(packageRoot), modules = dirname(scope), lib = dirname(modules);
+  if (basename(packageRoot) !== 'codex' || basename(scope) !== '@openai' || basename(modules) !== 'node_modules'
+    || basename(lib) !== 'lib') return null;
+  const bin = join(dirname(lib), 'bin');
+  // An nvm, fnm or asdf prefix holds its own node, which runs that codex. The Linux launcher accepts a codex only
+  // beside the node that runs the CLI, so such a prefix is used only when its node is this process's node.
+  const prefixNode = join(bin, 'node');
+  try {
+    if (existsSync(prefixNode) && realpathSync(prefixNode) !== realpathSync(process.execPath)) return null;
+  } catch {
+    return null;
+  }
+  return bin;
+}
+
 export function providerProcessEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const allowed = [
     'PATH', 'Path', 'HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'TMP', 'TEMP', 'TMPDIR',
@@ -168,6 +194,8 @@ export function providerProcessEnvironment(source: NodeJS.ProcessEnv = process.e
   const localBin = resolve(home, '.local', 'bin');
   const pathEntries = (env[pathName] || '').split(delimiter).filter(Boolean);
   if (!pathEntries.includes(localBin)) pathEntries.push(localBin);
+  const codexBin = codexNpmBinDirectory(source.CODEX_MANAGED_PACKAGE_ROOT);
+  if (codexBin && !pathEntries.includes(codexBin)) pathEntries.push(codexBin);
   env[pathName] = pathEntries.join(delimiter);
   env.NO_COLOR = '1';
   env.DHARMA_AGENT_FABRIC_TASK = '1';
@@ -924,6 +952,21 @@ export interface SessionTurn {
   startOffset: number;
   endOffset: number;
   atEndOfFile: boolean;
+  /**
+   * Where this part of the turn began, which bounds its size. It is before
+   * `startOffset` only for the first part of a read resumed inside a part.
+   */
+  partStartOffset: number;
+  /** The turn goes on in the next part: this part ended at the turn byte limit. */
+  continues: boolean;
+  /** The Codex turn id in effect at the end of this part, if any. */
+  turnId: string | null;
+}
+
+/** Where a read resumed inside a turn picks up: the start of its part and its turn id. */
+export interface SessionTurnResume {
+  partStartOffset: number;
+  turnId: string | null;
 }
 
 // A typed Claude prompt opens a turn; tool results, meta caveats and subagent
@@ -940,22 +983,35 @@ function claudeTurnStart(native: Record<string, unknown>): boolean {
  * newline is still being written and is left for the next read. A turn whose
  * byte range would pass the turn limit is yielded in consecutive parts, so one
  * turn (or a file without turn boundaries) is never held in memory whole.
+ *
+ * Part boundaries are counted from the start of each part. A read that starts
+ * inside a turn passes `resume` with the start of the part it starts in, so
+ * it yields the same parts, and ends the turn at the same next turn start, as
+ * a read from the beginning of the file.
  */
 export async function* readSessionTurns(input: {
   provider: 'claude' | 'codex'; path: string; workspace: string; startOffset?: number; maximumRecordBytes?: number;
-  maximumTurnBytes?: number;
+  maximumTurnBytes?: number; resume?: SessionTurnResume;
 }): AsyncGenerator<SessionTurn> {
   const maximumRecordBytes = Math.min(Math.max(input.maximumRecordBytes ?? 16 * 1_048_576, 4_096), 64 * 1_048_576);
   const maximumTurnBytes = Math.min(Math.max(input.maximumTurnBytes ?? 32 * 1_048_576, maximumRecordBytes), 128 * 1_048_576);
   const startOffset = input.startOffset ?? 0;
   if (!Number.isSafeInteger(startOffset) || startOffset < 0) throw new Error('provider_session_offset_invalid');
+  const resume = input.resume;
+  if (resume && (!Number.isSafeInteger(resume.partStartOffset) || resume.partStartOffset < 0
+    || resume.partStartOffset > startOffset || (resume.turnId !== null && typeof resume.turnId !== 'string'))) {
+    throw new Error('provider_session_offset_invalid');
+  }
   const handle = await open(input.path, 'r');
   let turn: SessionTurn | null = null;
-  let codexTurnId: string | null = null;
+  // A read resumed inside a part continues it: the part already holds records.
+  let resumedPart = Boolean(resume && resume.partStartOffset < startOffset);
+  let codexTurnId: string | null = resume?.turnId ?? null;
   // Codex records the working directory on the turn context, not on each item:
   // the last one seen governs the items after it.
   let codexContextOutside = false;
-  let opened = false;
+  // Inside a turn, the next turn start ends it, as in a read from the start of the file.
+  let opened = Boolean(resume);
   let position = startOffset;
   const pending: Buffer[] = [];
   let pendingBytes = 0;
@@ -982,12 +1038,19 @@ export async function* readSessionTurns(input: {
     // Records before the first turn start (a summary, a session header, or the
     // rest of a turn a resumed read starts inside) belong to that first turn.
     let completed: SessionTurn | null = null;
-    const full = turn !== null && turn.records.length > 0 && lineEnd - turn.startOffset > maximumTurnBytes;
-    if (!turn || (starts && opened && turn.records.length > 0) || full) {
+    const hasRecords = turn !== null && (turn.records.length > 0 || resumedPart);
+    const full = hasRecords && lineEnd - turn!.partStartOffset > maximumTurnBytes;
+    if (!turn || (starts && opened && hasRecords) || full) {
+      if (turn) turn.continues = full && !(starts && opened);
       completed = turn;
-      turn = { records: [], coverage: 'observed', startOffset: lineStart, endOffset: lineStart, atEndOfFile: false };
+      if (turn) resumedPart = false;
+      turn = {
+        records: [], coverage: 'observed', startOffset: lineStart, endOffset: lineStart, atEndOfFile: false,
+        partStartOffset: !completed && resume ? resume.partStartOffset : lineStart, continues: false, turnId: codexTurnId,
+      };
     }
     if (starts) opened = true;
+    turn.turnId = codexTurnId;
     turn.endOffset = lineEnd;
     if (!oversizedLine && !text.trim()) return completed;
     if (!native) {

@@ -682,3 +682,159 @@ test('real signed HTTP restoration carries scoped queries through blob reads and
   assert.deepEqual(await readFile(resolve(f.workspace, CATALOG)), f.initialCatalogBytes);
   await assert.rejects(readFile(resolve(f.workspace, 'docs/stable.md')), { code: 'ENOENT' });
 });
+
+// Every published generation was rolled back (one generation, automatic rollback, clear
+// bundle active): the server has no signed knowledge to restore and answers with a typed
+// reinitialize outcome instead of a dead-end conflict.
+const ROLLED_BACK_RELEASE = 'f24b5a90-3b7a-4a81-9503-c9f49be790c3';
+function reinitializationOutcome() {
+  return { schema: 'dharma.repository-knowledge-reinitialization/v1', outcome: 'reinitialize',
+    authority: 'local_initialization_only', rolledBackReleaseId: ROLLED_BACK_RELEASE,
+    rolledBackGeneration: 1, nextGeneration: 2 };
+}
+async function reinitializationFixture(t: TestContext) {
+  const f = await restorationFixture(t);
+  const signedRestoration = f.body.restoration;
+  (f.body as unknown as Record<string, unknown>).restoration = reinitializationOutcome();
+  return { ...f, signedRestoration };
+}
+
+test('a fully rolled-back repository yields a typed reinitialize outcome without knowledge bytes', async t => {
+  const f = await reinitializationFixture(t);
+  const result = await fetchRepositorySourceRestoration({ ...f.input, scope, authorization: f.auth });
+  assert.equal((result as { kind?: string }).kind, 'reinitialize');
+  assert.equal(result.releaseId, ROLLED_BACK_RELEASE);
+  assert.equal(result.generation, 1);
+  assert.equal(result.catalogBytes, null);
+  assert.equal(result.manifestBytes, null);
+  assert.equal(result.headCandidateId, f.body.source.candidateId);
+  assert.equal(result.sourceFingerprint, f.baseline.manifest.sourceFingerprint);
+  assert.deepEqual(await readFile(resolve(f.workspace, CATALOG)), f.initialCatalogBytes);
+});
+
+test('a reinitialize outcome with foreign or inconsistent fields is rejected', async t => {
+  const f = await reinitializationFixture(t), good = reinitializationOutcome();
+  for (const restoration of [{ ...good, nextGeneration: 3 }, { ...good, rolledBackGeneration: 0, nextGeneration: 1 },
+    { ...good, rolledBackReleaseId: 'not-a-release' }, { ...good, authority: 'activate' }, { ...good, outcome: 'restore' },
+    { ...good, catalogBase64: f.catalogBytes.toString('base64') }]) {
+    await assert.rejects(fetchRepositorySourceRestoration({ ...f.input, scope, authorization: f.auth,
+      transport: { signedGet: async () => ({ ...structuredClone(f.body), restoration }) } }), /restoration_reference_invalid/);
+  }
+});
+
+test('the reinitialize outcome is a runtime contract shipped with the CLI schemas', async () => {
+  const schemas = fileURLToPath(new URL('./schemas/', import.meta.url));
+  const id = 'https://schemas.dharma-ai.io/repository-knowledge-reinitialization/v1', good = reinitializationOutcome();
+  assert.deepEqual(await validateContract(schemas, id, good), { ok: true });
+  assert.deepEqual(await validateContract(schemas, id, { ...good, rolledBackGeneration: 41, nextGeneration: 42 }), { ok: true });
+  const { nextGeneration: _missing, ...withoutNext } = good;
+  for (const outcome of [withoutNext, { ...good, catalogBase64: 'AAAA' }, { ...good, outcome: 'restore' },
+    { ...good, authority: 'candidate_reference_only' }, { ...good, schema: 'dharma.repository-knowledge-restoration/v1' },
+    { ...good, rolledBackReleaseId: 'not-a-release' }, { ...good, rolledBackReleaseId: `${ROLLED_BACK_RELEASE}\n` },
+    { ...good, rolledBackGeneration: 0 }, { ...good, rolledBackGeneration: 1.5 }, { ...good, nextGeneration: '2' },
+    { ...good, nextGeneration: 0 }]) {
+    assert.equal((await validateContract(schemas, id, outcome)).ok, false, JSON.stringify(outcome));
+  }
+});
+
+test('re-initialization collects a locally initialized update against the rolled-back source head', async t => {
+  const f = await reinitializationFixture(t);
+  await f.put('output/approved/reinitialization-report.md', '# Reviewed correction\n');
+  const result = await collectRepositorySourceRestoration(f.input);
+  assert.equal((result as { reinitialize?: boolean }).reinitialize, true);
+  assert.equal(result.snapshot.manifest.schema, 'dharma.repository-package/v2');
+  assert.equal(result.snapshot.manifest.knowledge?.authority, 'locally_initialized_unsigned');
+  assert.equal(result.snapshot.manifest.knowledge?.catalogHash, JSON.parse(f.initialCatalogBytes.toString('utf8')).catalogHash);
+  assert.equal(result.priorReleaseId, ROLLED_BACK_RELEASE);
+  assert.equal(result.priorGeneration, 1);
+  assert.equal(result.headCandidateId, f.body.source.candidateId);
+  assert.equal(result.expectedLatestSourceFingerprint, f.baseline.manifest.sourceFingerprint);
+  assert.ok(result.snapshot.manifest.files.some(file => file.path === 'output/approved/reinitialization-report.md'));
+  await result.assertCurrent();
+  assert.deepEqual(await readFile(resolve(f.workspace, CATALOG)), f.initialCatalogBytes);
+  // A signed prior appearing after the plan is a head change, never a silent switch of authority.
+  (f.body as unknown as Record<string, unknown>).restoration = f.signedRestoration;
+  await assert.rejects(result.assertHeadCurrent(), /restoration_head_changed/);
+});
+
+test('re-initialization refuses to relabel a delivered rolled-back catalog as a local initialization', async t => {
+  const f = await reinitializationFixture(t);
+  await f.put(CATALOG, f.catalogBytes); await f.put(MANIFEST, f.manifestBytes);
+  await assert.rejects(collectRepositorySourceRestoration(f.input), /repository_source_reinitialization_local_catalog_required/);
+});
+
+// Production state from a newly joined device: another member's workspace published the only
+// generation, which was rolled back for every device; this workspace never published, so it has
+// no published local baseline. It re-initializes from its own local catalog against that head.
+test('a joined workspace that never published re-initializes against another member head without a local baseline', async t => {
+  const f = await reinitializationFixture(t);
+  f.body.source.workspaceId = 'a9b5a90c-3b7a-4a81-9503-c9f49be790c3';
+  const input = { ...f.input, loadPublishedLocalBaseline: async () => null };
+  const result = await collectRepositorySourceRestoration(input);
+  assert.equal(result.reinitialize, true);
+  assert.equal(result.snapshot.manifest.knowledge?.authority, 'locally_initialized_unsigned');
+  assert.equal(result.priorReleaseId, ROLLED_BACK_RELEASE);
+  assert.equal(result.expectedLatestSourceFingerprint, f.baseline.manifest.sourceFingerprint);
+  assert.deepEqual(await readFile(resolve(f.workspace, CATALOG)), f.initialCatalogBytes);
+  // The same joined workspace holding the delivered rolled-back catalog is still refused.
+  await f.put(CATALOG, f.catalogBytes); await f.put(MANIFEST, f.manifestBytes);
+  await assert.rejects(collectRepositorySourceRestoration(input), /repository_source_reinitialization_local_catalog_required/);
+});
+
+// The rolled-back generation 1 was collected from older source. This workspace joined at
+// generation 0 (its join-time local baseline differs from both) and its approved source has
+// since drifted on many shared paths, gained files and lost files. Re-initialization submits
+// exactly the current approved local source: no three-way merge with the rolled-back head, no
+// source conflict, no rolled-back bytes downloaded, and knowledge from the local initialization.
+test('re-initialization submits the current approved local source, never a merge with the rolled-back head', async t => {
+  const f = await reinitializationFixture(t);
+  const sourceInput = { ...scope, workspace: f.workspace, sourceAuthorization: f.auth };
+  const shared = ['docs/a.md', 'docs/b.md', 'docs/c.md', 'docs/d.md', 'docs/e.md', 'output/approved/report.md'];
+  const write = async (state: string, paths: string[]) => { for (const path of paths) await f.put(path, `# ${path} (${state})\n`); };
+  await write('generation 1', [...shared, 'docs/head-only.md', 'docs/removed-locally.md']);
+  const head = await inventoryRepositoryPackage(sourceInput);
+  const headFiles = head.manifest.files.filter(file => file.role !== 'knowledge');
+  f.body.source = { ...f.body.source, workspaceId: 'a9b5a90c-3b7a-4a81-9503-c9f49be790c3',
+    sourceSnapshotHash: head.manifest.snapshotHash, sourceManifestHash: digest(canonicalize(head.manifest)),
+    sourceFingerprint: head.manifest.sourceFingerprint, files: headFiles, skills: head.manifest.skills };
+  await unlink(resolve(f.workspace, 'docs/head-only.md'));
+  await write('joined', [...shared, 'docs/joined-only.md']);
+  const joined = await inventoryRepositoryPackage(sourceInput);
+  await write('current', shared);
+  await write('added', ['docs/added-locally.md', 'output/approved/added.md']);
+  await unlink(resolve(f.workspace, 'docs/removed-locally.md'));
+  await unlink(resolve(f.workspace, 'docs/joined-only.md'));
+  const current = await inventoryRepositoryPackage(sourceInput);
+  // Serve the rolled-back blobs so any merge with the head would be observable.
+  const headBlobs = new Map(head.blobs.map(blob => [blob.sha256, blob.contentBase64]));
+  const downloaded: string[] = [];
+  const transport = { signedGet: async (route: string): Promise<Record<string, unknown>> => {
+    const blob = /\/blobs\/([^?]+)\?/.exec(route);
+    if (!blob) return f.transport.signedGet(route);
+    const sha256 = decodeURIComponent(blob[1]!), file = headFiles.find(item => item.sha256 === sha256)!;
+    downloaded.push(file.path);
+    return { ok: true, organizationId: scope.organizationId, repositoryBindingId: scope.repositoryBindingId,
+      repositoryAgentId: scope.repositoryAgentId, candidateId: f.body.source.candidateId,
+      sourceSnapshotHash: f.body.source.sourceSnapshotHash, sourceFingerprint: f.body.source.sourceFingerprint,
+      path: file.path, sha256, role: file.role, sizeBytes: file.sizeBytes, contentBase64: headBlobs.get(sha256) };
+  } };
+  for (const baseline of [joined, null]) {
+    const result = await collectRepositorySourceRestoration({ ...f.input, transport,
+      loadPublishedLocalBaseline: async () => baseline });
+    assert.equal(result.reinitialize, true);
+    assert.equal(result.snapshot.manifest.snapshotHash, current.manifest.snapshotHash);
+    assert.equal(result.snapshot.manifest.sourceFingerprint, current.manifest.sourceFingerprint);
+    const paths = result.snapshot.manifest.files.filter(file => file.role !== 'knowledge').map(file => file.path);
+    assert.deepEqual(paths, current.manifest.files.filter(file => file.role !== 'knowledge').map(file => file.path));
+    for (const path of ['docs/head-only.md', 'docs/removed-locally.md', 'docs/joined-only.md']) assert.ok(!paths.includes(path), path);
+    const blobs = new Map(result.snapshot.blobs.map(blob => [blob.sha256, Buffer.from(blob.contentBase64, 'base64').toString('utf8')]));
+    for (const path of shared) {
+      assert.equal(blobs.get(result.snapshot.manifest.files.find(file => file.path === path)!.sha256), `# ${path} (current)\n`);
+    }
+    assert.equal(result.snapshot.manifest.knowledge?.authority, 'locally_initialized_unsigned');
+    assert.equal(result.expectedLatestSourceFingerprint, head.manifest.sourceFingerprint);
+    assert.equal(result.priorReleaseId, ROLLED_BACK_RELEASE);
+    assert.deepEqual(downloaded, []);
+    await result.assertCurrent();
+  }
+});

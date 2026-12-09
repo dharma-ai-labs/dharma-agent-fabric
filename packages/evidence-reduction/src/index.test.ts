@@ -584,6 +584,173 @@ test('a capsule drops token values held in arrays, objects, acronym names and co
   assert.ok(String(payload.input.command).endsWith(' npm publish'));
 });
 
+test('outbound reduction redacts colon-form and spaced credentials in YAML, env, compose, INI, .npmrc, netrc and JSON text', () => {
+  const stats = () => ({ classes: new Set<string>(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 });
+  const options = { replaceSecretFieldNames: true, redactTokenCredentials: true };
+  // Each text holds one secret; `gone` is the part that must not survive and `kept` the parts that must.
+  const cases: Array<{ text: string; gone: string; kept?: string[] }> = [
+    { text: 'NPM_TOKEN: plaincolon01', gone: 'plaincolon01' },
+    { text: 'env:\n  NPM_TOKEN: plaincolon02\n  NODE_ENV: production', gone: 'plaincolon02', kept: ['env:\n', '  NODE_ENV: production'] },
+    { text: 'password: hunter2', gone: 'hunter2' },
+    { text: 'client_secret: abc', gone: 'abc' },
+    { text: 'services:\n  db:\n    environment:\n      POSTGRES_PASSWORD: plaincolon04\n      POSTGRES_USER: app',
+      gone: 'plaincolon04', kept: ['      POSTGRES_USER: app'] },
+    { text: '  - API_TOKEN: "plaincolon05"', gone: 'plaincolon05' },
+    { text: 'OPENAI_API_KEY: plaincolon06', gone: 'plaincolon06' },
+    { text: '    12\u2192    password: plaincolon15  # local only', gone: 'plaincolon15', kept: ['    12\u2192'] },
+    { text: '     1->{"password": "x"}', gone: '"password": "x"', kept: ['     1->{"password": "'] },
+    { text: '     1\t{"npmToken": "plaincolon07", "name": "pkg"}', gone: 'plaincolon07', kept: ['"npmToken": "', '"name": "pkg"'] },
+    { text: '     2\u2192  "client_secret": "plaincolon08",', gone: 'plaincolon08' },
+    { text: "config = {'password': 'plaincolon09'}", gone: 'plaincolon09' },
+    { text: '[pypi]\nusername = __token__\npassword = pypi-plaincolon10', gone: 'pypi-plaincolon10', kept: ['username = __token__'] },
+    { text: '//registry.npmjs.org/:_authToken = plaincolon11', gone: 'plaincolon11' },
+    { text: '_auth = cGxhaW5jb2xvbjEy', gone: 'cGxhaW5jb2xvbjEy' },
+    { text: 'machine registry.example.com login ci password plaincolon13', gone: 'plaincolon13', kept: ['machine registry.example.com login ci '] },
+    { text: 'machine registry.example.com\n  login ci\n  password plaincolon14', gone: 'plaincolon14', kept: ['  login ci\n'] },
+  ];
+  for (const { text, gone, kept = [] } of cases) {
+    const counted = stats();
+    const reduced = redactValue({ text }, counted, '', options) as { text: string };
+    assert.equal(reduced.text.includes(gone), false, `${JSON.stringify(text)}: the value is redacted (got ${JSON.stringify(reduced.text)})`);
+    for (const part of kept) assert.ok(reduced.text.includes(part), `${JSON.stringify(text)}: ${JSON.stringify(part)} is kept (got ${JSON.stringify(reduced.text)})`);
+    assert.equal(counted.classes.has('authorization'), true, `${JSON.stringify(text)}: reports an accepted class`);
+    assert.deepEqual(redactValue(reduced, stats(), '', options), reduced, `${JSON.stringify(text)}: reducing again changes nothing`);
+  }
+  for (const text of ['NPM_TOKEN: plaincolon01', '     1->{"password": "x"}', 'password = pypi-plaincolon10']) {
+    assert.equal((redactValue({ text }, stats()) as { text: string }).text, text, 'without the outbound option the old classification is kept');
+  }
+});
+
+test('outbound reduction keeps prose, placeholders, references, code and non-credential names next to a colon or spaced equals', () => {
+  const stats = () => ({ classes: new Set<string>(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 });
+  const options = { replaceSecretFieldNames: true, redactTokenCredentials: true };
+  const texts = [
+    'password: required',
+    'Token: see docs',
+    'token: see the setup guide for a new one',
+    'Password reset is required after the first login',
+    'password: <your-password>',
+    'NPM_TOKEN: ${{ secrets.NPM_TOKEN }}',
+    'NPM_TOKEN: ${NPM_TOKEN}',
+    'password: string',
+    '"password": "string"',
+    '"password": ""',
+    'api_key: null',
+    'require_password: true',
+    'page_token: abc123',
+    'next_page_token: abc123',
+    '{"page": 2, "nextPageToken": "abc123"}x',
+    'eos_token: "</s>"',
+    'max_tokens: 4096',
+    'token_count: 12',
+    'tokenizer: cl100k_base',
+    '    token = get_token(session)',
+    '    secret = settings.secret',
+    '    self.password = password',
+    'password = None',
+    '    password: SecretStr',
+    '  password: string;',
+    '    token: Optional[str] = None',
+  ];
+  for (const text of texts) {
+    const counted = stats();
+    assert.equal((redactValue({ text }, counted, '', options) as { text: string }).text, text, `${JSON.stringify(text)} is kept`);
+    assert.equal(counted.redactedValues, 0, `${JSON.stringify(text)}: nothing is counted`);
+  }
+});
+
+test('outbound reduction scans long whitespace, quote, digit and key runs in linear time', () => {
+  const stats = () => ({ classes: new Set<string>(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 });
+  const options = { replaceSecretFieldNames: true, redactTokenCredentials: true };
+  const size = 256 * 1024;
+  const inputs: Record<string, string> = {
+    spaces: ' '.repeat(size),
+    tabs: `password:${'\t'.repeat(size)}`,
+    quotes: '"'.repeat(size),
+    digits: '1'.repeat(size),
+    newlines: '\n'.repeat(size),
+    keys: '"token": '.repeat(size / 9),
+    lines: '\n  password: a b'.repeat(size / 16),
+    login: 'login a '.repeat(size / 8),
+  };
+  for (const [label, text] of Object.entries(inputs)) {
+    const started = performance.now();
+    redactValue({ text }, stats(), '', options);
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < 1000, `a 256 KB run of ${label} reduces in well under a second (took ${Math.round(elapsed)} ms)`);
+  }
+});
+
+test('outbound reduction judges the whole colon-form credential name, however long, in linear time', () => {
+  const stats = () => ({ classes: new Set<string>(), redactedValues: 0, excludedPaths: 0, inputBytes: 0, outputBytes: 0 });
+  const options = { replaceSecretFieldNames: true, redactTokenCredentials: true };
+  const reduce = (text: string) => (redactValue({ text }, stats(), '', options) as { text: string }).text;
+  // Names with no `_`, `-` or `.` before the suffix, longer than any fixed bound.
+  const longForms: Array<[string, string]> = [
+    [`${'A'.repeat(200)}TOKEN: plain-200-letter-colon`, 'plain-200-letter-colon'],
+    [`  ${'A'.repeat(200)}TOKEN = plain-200-letter-spaced`, 'plain-200-letter-spaced'],
+    [`    12→    ${'x'.repeat(200)}Password: plain-200-letter-numbered`, 'plain-200-letter-numbered'],
+    [`     1->{"${'a'.repeat(200)}Token": "plain-200-letter-json"}`, 'plain-200-letter-json'],
+  ];
+  for (const [text, value] of longForms) {
+    const reduced = reduce(text);
+    assert.equal(reduced.includes(value), false, `${JSON.stringify(text.slice(0, 40))}...: a 200-letter name loses its value (got ${JSON.stringify(reduced.slice(-60))})`);
+  }
+  // The keep list is applied to the whole name, so a long prefix gives the same result as a short one.
+  const cursor = `${'A'.repeat(100)}_next_page_token: abc123`;
+  assert.equal(reduce(cursor), cursor, 'a cursor name after a long prefix keeps its value');
+  // Linear time on 256 KB name and separator runs, with and without a credential suffix.
+  const size = 256 * 1024;
+  const hugeName = `${'A'.repeat(size)}TOKEN: plain-huge-colon`;
+  let started = performance.now();
+  const hugeReduced = reduce(hugeName);
+  let elapsed = performance.now() - started;
+  assert.equal(hugeReduced.includes('plain-huge-colon'), false, 'a 256 KB name ending in TOKEN loses its value');
+  assert.ok(elapsed < 1000, `a 256 KB name reduces in well under a second (took ${Math.round(elapsed)} ms)`);
+  const runs: Record<string, string> = {
+    letters: `${'A'.repeat(size)}: x`,
+    'letters and dashes': `${'a-'.repeat(size / 2)}: x`,
+    'letters and dots': `${'a.'.repeat(size / 2)} = x`,
+    underscores: `${'_'.repeat(size)}: x`,
+    'long name lines': `${'A'.repeat(1024)}: plain\n`.repeat(size / 1033),
+    'a quoted name': `"${'a'.repeat(size)}": "x"`,
+    'quoted letters': '"a'.repeat(size / 2),
+    'registry prefixes': `//${'a:'.repeat(size / 2)} = x`,
+  };
+  for (const [label, text] of Object.entries(runs)) {
+    started = performance.now();
+    reduce(text);
+    elapsed = performance.now() - started;
+    assert.ok(elapsed < 1000, `a 256 KB run of ${label} reduces in well under a second (took ${Math.round(elapsed)} ms)`);
+  }
+});
+
+test('a capsule drops colon-form credentials from line-numbered file text', () => {
+  const plainValues = ['plain-compose-value', 'plain-json-value', 'plain-npmrc-value'];
+  const native = { type: 'tool_use', name: 'Write', input: {
+    compose: `     1\u2192services:\n     2\u2192  db:\n     3\u2192    environment:\n     4\u2192      POSTGRES_PASSWORD: ${plainValues[0]}\n     5\u2192      POSTGRES_USER: app`,
+    settings: `     1\u2192{\n     2\u2192  "npmToken": "${plainValues[1]}",\n     3\u2192  "max_tokens": 1024\n     4\u2192}`,
+    npmrc: `//registry.npmjs.org/:_authToken = ${plainValues[2]}`,
+  } };
+  const capsule = buildTrajectoryCapsule({
+    organizationId: 'org_test', deviceId: 'device_test', workspaceId: 'workspace_test',
+    policy: customerAuthorizedPolicy(),
+    rawContentId: `sha256:${'6'.repeat(64)}`, rawBytes: 2_000,
+    session: {
+      provider: 'claude', sessionId: 'session_colon_forms', sourcePath: '/private/session.jsonl', workspace: '/repo',
+      coverage: 'observed', startedAt: '2026-08-15T00:00:00.000Z', endedAt: '2026-08-15T00:00:01.000Z',
+      records: [{ native, sourcePath: '/private/session.jsonl', line: 1, workspace: '/repo',
+        timestamp: '2026-08-15T00:00:00.000Z', kind: native.type }],
+    },
+  });
+  const encoded = JSON.stringify(capsule);
+  for (const value of plainValues) assert.equal(encoded.includes(value), false, `${value} is not sent`);
+  const payload = (capsule.events[0]!.payload as { nativeProviderPayload: { input: Record<string, string> } }).nativeProviderPayload;
+  assert.ok(payload.input.compose!.includes('POSTGRES_USER: app'));
+  assert.ok(payload.input.settings!.includes('"max_tokens": 1024'));
+  assert.ok(capsule.redactionReceipt.classes.includes('authorization'));
+});
+
 test('customer-authorized content omits records that reference configured excluded paths', () => {
   const authorizedPolicy = customerAuthorizedPolicy(['private/**']);
   const capsule = buildTrajectoryCapsule({

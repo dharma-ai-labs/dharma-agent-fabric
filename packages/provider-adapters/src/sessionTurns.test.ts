@@ -182,3 +182,44 @@ test('session files are listed newest first and qualified by their first recorde
   assert.match(providerSessionId('claude', inside), /^claude-[a-f0-9]{24}$/);
   assert.equal(providerSessionId('claude', inside), providerSessionId('claude', inside));
 });
+
+test('a read resumed inside a turn yields the parts and turns of a read from the start', async () => {
+  const { root, workspace } = await fixtureWorkspace('dharma-turns-resume-');
+  const path = join(root, 'session.jsonl');
+  // A long Claude turn of tool exchanges, split into parts by the turn limit, between short turns.
+  const long = [{ type: 'user', cwd: workspace, timestamp: at(1), message: { role: 'user', content: 'long task' } }];
+  for (let tool = 0; tool < 60; tool += 1) {
+    long.push(
+      { type: 'assistant', cwd: workspace, timestamp: at(1, 1), message: { role: 'assistant', content: [
+        { type: 'tool_use', id: `toolu_long_${tool}`, name: 'Read', input: { file_path: `src/${tool}.ts` } },
+      ] } } as never,
+      { type: 'user', cwd: workspace, timestamp: at(1, 2), message: { role: 'user', content: [
+        { type: 'tool_result', tool_use_id: `toolu_long_${tool}`, content: 'y'.repeat(1_000 + (tool % 7) * 500) },
+      ] } } as never,
+    );
+  }
+  await writeFile(path, jsonl([...claudeTurn(workspace, 0), ...long, ...claudeTurn(workspace, 2), ...claudeTurn(workspace, 3)]));
+  const options = { provider: 'claude' as const, path, workspace, maximumRecordBytes: 4_096, maximumTurnBytes: 16_384 };
+  const whole = await collect(readSessionTurns(options));
+  assert.ok(whole.filter((turn) => turn.continues).length >= 4, 'the long turn is read in several parts');
+  const shape = (turns: SessionTurn[]) => turns.map((turn) => ({
+    startOffset: turn.startOffset, endOffset: turn.endOffset, continues: turn.continues,
+    lines: turn.records.map((record) => record.line),
+  }));
+  let resumed = 0;
+  for (const [index, part] of whole.entries()) {
+    // Every record boundary inside a part of the long turn, as a segment can end there.
+    const inside = whole[index - 1]?.continues || part.continues;
+    if (!inside) continue;
+    for (const record of part.records.slice(1)) {
+      const turns = await collect(readSessionTurns({
+        ...options, startOffset: record.line, resume: { partStartOffset: part.partStartOffset, turnId: part.turnId },
+      }));
+      const expected = shape(whole.slice(index));
+      expected[0] = { ...expected[0]!, startOffset: record.line, lines: expected[0]!.lines.filter((line) => line >= record.line) };
+      assert.deepEqual(shape(turns), expected, `resumed at ${record.line}`);
+      resumed += 1;
+    }
+  }
+  assert.ok(resumed > 50, `only ${resumed} resume points`);
+});
