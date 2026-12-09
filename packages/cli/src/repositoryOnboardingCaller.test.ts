@@ -900,7 +900,12 @@ test('repository onboarding never binds when signed workspace registration fails
 // A one-prompt setup that Codex ran through `bash -lc` registered codex with taskExecution unavailable, because the
 // login shell had dropped codex's npm prefix from PATH. HQ binds the repository endpoint only for a provider that can
 // take tasks, so the connect stopped with fabric_repository_connect_endpoint_required after the binding and branch
-// were made. The connect is not sent when no registered provider can take tasks, and the error names them.
+// were made. When this run probed every provider for an unbound workspace and none can take tasks, HQ has nothing to
+// bind either, so the connect is not sent, and the error names the providers.
+const EVERY_PROVIDER = ['codex', 'claude', 'agy', 'hermes'];
+const unavailable = (providerIds: string[] | null) =>
+  (providerIds ?? EVERY_PROVIDER).map(provider => ({ provider, version: null, taskExecution: 'unavailable' }));
+
 test('repository onboarding does not connect when no registered provider can take tasks', async () => {
   const calls: string[] = [];
   const registered: unknown[] = [];
@@ -908,8 +913,7 @@ test('repository onboarding does not connect when no registered provider can tak
   await assert.rejects(async () => (await caller('registerWorkspaceBeforeRepositoryBind', {
     registry: async () => [workspace],
     reconcileWorkspaceRegistration: () => workspace,
-    providerCapabilitiesForWorkspacePolicy: async (providerIds: string[] | null) =>
-      (providerIds ?? []).map(provider => ({ provider, version: null, taskExecution: 'unavailable' })),
+    providerCapabilitiesForWorkspacePolicy: async (providerIds: string[] | null) => unavailable(providerIds),
     syncWorkspacePolicy: async (_fabric: unknown, _item: unknown, _revision: string, _apply: boolean,
       _providers: string[], capabilities: unknown) => {
       calls.push('register_workspace');
@@ -917,9 +921,9 @@ test('repository onboarding does not connect when no registered provider can tak
       return { ok: true, workspace: { id: 'workspace_fixture' } };
     },
     bindRepositoryAgent: async () => { calls.push('bind_repository'); return {}; },
-  }))({ config: { hqUrl: 'https://portal.invalid' } }, workspace, 'policy_fixture', ['codex']), (error: Error) => {
+  }))({ config: { hqUrl: 'https://portal.invalid' } }, workspace, 'policy_fixture', null), (error: Error) => {
     assert.match(error.message, /^repository_connect_provider_unavailable: /);
-    assert.match(error.message, /\bcodex\b/);
+    assert.match(error.message, /\bcodex, claude, agy, hermes\b/);
     // A one-prompt setup resumes through bootstrap, which also installs the launcher and autostart; onboard does not.
     assert.ok(error.message.includes('dharma bootstrap --resume --complete --portal-url https://portal.invalid '
       + '--organization-id org_fixture --workspace . --policy-revision policy_fixture'), error.message);
@@ -928,8 +932,40 @@ test('repository onboarding does not connect when no registered provider can tak
   });
   // The workspace is still registered, with the probed capabilities, so a resume finds it; only the connect is held.
   assert.deepEqual(calls, ['register_workspace']);
-  assert.deepEqual(registered, [[{ provider: 'codex', version: null, taskExecution: 'unavailable' }]]);
+  assert.deepEqual(registered, [unavailable(null)]);
 });
+
+// HQ binds every task-capable provider already registered on the workspace and keeps an endpoint already bound to
+// the repository agent, not only the providers this run probed. When the probe was narrowed to a selection, or the
+// workspace is already bound, the gate cannot know that nothing binds, so the connect goes ahead and HQ answers;
+// it returns repository_connect_endpoint_required (422) when nothing binds.
+for (const [label, providerIds, recorded, binding] of [
+  ['a --provider selection', ['codex'], null, {}],
+  ['a recorded connect selection', null, ['codex'], {}],
+  ['a workspace already bound to its repository', null, null,
+    { repositoryBindingId: 'binding_fixture', endpointId: 'endpoint_fixture' }],
+] as const) {
+  test(`repository onboarding still connects after ${label} when no probed provider can take tasks`, async () => {
+    const calls: string[] = [];
+    const workspace = { workspaceId: 'workspace_fixture', organizationId: 'org_fixture', ...binding };
+    const probedFor: Array<string[] | null> = [];
+    await (await caller('registerWorkspaceBeforeRepositoryBind', {
+      registry: async () => [workspace],
+      reconcileWorkspaceRegistration: () => workspace,
+      connectedProviderScope: async () => (recorded ? [...recorded] : null),
+      providerCapabilitiesForWorkspacePolicy: async (selected: string[] | null) => {
+        probedFor.push(selected ? [...selected] : null);
+        return unavailable(selected);
+      },
+      syncWorkspacePolicy: async () => { calls.push('register_workspace'); return { ok: true }; },
+      bindRepositoryAgent: async () => { calls.push('bind_repository'); return { ...workspace }; },
+    }))({ config: { hqUrl: 'https://portal.invalid' } }, workspace, 'policy_fixture',
+      providerIds ? [...providerIds] : null);
+    assert.deepEqual(calls, ['register_workspace', 'bind_repository']);
+    // The probe and registration still cover only the selection.
+    assert.deepEqual(probedFor, [providerIds ? [...providerIds] : recorded ? [...recorded] : null]);
+  });
+}
 
 test('repository onboarding registers the capabilities it probed once and connects when one provider can take tasks', async () => {
   const calls: string[] = [];
