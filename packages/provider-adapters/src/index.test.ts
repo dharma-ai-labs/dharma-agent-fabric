@@ -255,8 +255,7 @@ test('provider subprocess environment adds the Codex npm bin directory only when
     await mkdir(join(prefix, 'bin'), { recursive: true });
     const pathOf = () => providerProcessEnvironment({ HOME: home, PATH: '/usr/bin', CODEX_MANAGED_PACKAGE_ROOT: root })
       .PATH?.split(delimiter) ?? [];
-    await writeFile(join(prefix, 'bin', 'node'), '#!/bin/sh
-', { mode: 0o755 });
+    await writeFile(join(prefix, 'bin', 'node'), '#!/bin/sh\n', { mode: 0o755 });
     assert.ok(!pathOf().includes(join(prefix, 'bin')), 'another node beside codex keeps the prefix off PATH');
     await rm(join(prefix, 'bin', 'node'));
     await symlink(process.execPath, join(prefix, 'bin', 'node'));
