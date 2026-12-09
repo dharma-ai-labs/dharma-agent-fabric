@@ -262,7 +262,9 @@ test('the reclaim record matches its schema and holds no path', async t => {
   assert.ok(validate(record), JSON.stringify(validate.errors));
   assert.deepEqual(Object.keys(record).sort(), ['at', 'by', 'candidates', 'event', 'lock', 'marker', 'markerWrittenAt',
     'ownerPid', 'reason', 'schema', 'trigger']);
-  for (const leak of [f.root, tmpdir(), '/', '\\']) assert.ok(!line.includes(leak), leak);
+  // Only the fixed schema id holds a slash; no other field may hold a path or part of one.
+  const {schema: _schema, ...fields} = record;
+  for (const leak of [f.root, tmpdir(), '/', '\\']) assert.ok(!JSON.stringify(fields).includes(leak), leak);
   // A path, error text or extra field is refused.
   for (const override of [{lock: f.path}, {lock: '../anchor.lock'}, {error: 'EACCES: permission denied'},
     {marker: 'guard'}, {marker: 'primary'}, {ownerPid: 0}]) {
