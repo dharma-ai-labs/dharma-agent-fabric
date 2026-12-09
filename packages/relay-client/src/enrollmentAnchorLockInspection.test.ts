@@ -168,7 +168,11 @@ test('a Windows primary owner this user cannot open is taken over only when its 
       const asked: number[] = [];
       const events: AnchorLockReclaim[] = [];
       const options = {reuseCheckAgeMs: 0, onReclaim: (event: AnchorLockReclaim) => {events.push(event);},
-        processStartedAt: async (pid: number) => {asked.push(pid); return item.startedAt(written);}};
+        processStartedAt: async (pid: number, check?: {ownRuntimeUnverifiable?: boolean}) => {
+          // An owner of ours running elevated is also one this user cannot open, so our runtime is no proof.
+          assert.deepEqual(check, {ownRuntimeUnverifiable: true});
+          asked.push(pid); return item.startedAt(written);
+        }};
       if (item.takenOver) {
         const release = await f.acquire(f.path, undefined, 100, options);
         try {

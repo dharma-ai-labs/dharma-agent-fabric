@@ -147,7 +147,8 @@ export async function acquireEnrollmentAnchorLock(
     const key = primaryKey(holder.identity);
     if (!reusedPrimary.has(key)) {
       if (Date.now() - holder.identity.changedAt! < reuseCheckAgeMs) return false;
-      reusedPrimary.set(key, await step(() => ownerPidReused(holder.pid!, holder.identity.writtenAt!, options)));
+      reusedPrimary.set(key, await step(() => ownerPidReused(holder.pid!, holder.identity.writtenAt!, options,
+        {ownRuntimeUnverifiable: true})));
     }
     return reusedPrimary.get(key)!;
   };
@@ -274,9 +275,15 @@ export interface AnchorLockReclaim {
   candidates?: number;
 }
 
+/** ownRuntimeUnverifiable: on Windows, a process running this same runtime gets no start time. Only the primary-lock
+ * check asks for it: a primary owner this user cannot open may be an owner of ours running elevated, holding the lock
+ * for a whole operation. A mutex or guard is held for a few file operations, so its age check already rules that out,
+ * and a PID our own runtime took after a dead owner must still count as reused there. */
+export interface ProcessStartCheck {ownRuntimeUnverifiable?: boolean}
+
 export interface AnchorLockReclaimOptions {
   /** When the process that now has this PID started, in ms since the epoch; null when it cannot be read. */
-  processStartedAt?: (pid: number) => Promise<number | null>;
+  processStartedAt?: (pid: number, check?: ProcessStartCheck) => Promise<number | null>;
   /** How old (from its link) a mutex or guard whose PID is running must be before its start time is checked; 30 s. */
   reuseCheckAgeMs?: number;
   /** Records each reclaim. By default one JSON line goes to stderr and to reclaims.log in the lock folder. */
@@ -316,11 +323,10 @@ export function parseWindowsProcessStart(text: string): number | null {
   return local - (match[8] === '-' ? -1 : 1) * Number(match[9]) * 60_000;
 }
 
-/** Windows: "<image name>|<CreationDate>". A process running this same runtime gets no start time here: an
- * unopenable one is more likely an owner of ours running elevated than a process that took a dead owner's PID. */
-export function parseWindowsProcessRecord(text: string, runtime: string): number | null {
+/** Windows: "<image name>|<CreationDate>". Given a runtime, a process running that image gets no start time. */
+export function parseWindowsProcessRecord(text: string, runtime?: string): number | null {
   const [name, created, ...rest] = text.trim().split('|');
-  if (!name || created === undefined || rest.length || name.toLowerCase() === runtime.toLowerCase()) return null;
+  if (!name || created === undefined || rest.length || name.toLowerCase() === runtime?.toLowerCase()) return null;
   return parseWindowsProcessStart(created);
 }
 
@@ -331,7 +337,7 @@ function output(file: string, args: string[], env?: Record<string, string>) {
 }
 
 /** When the process that now has this PID started, in ms since the epoch, or null when the OS does not say. */
-export async function processStartedAt(pid: number): Promise<number | null> {
+export async function processStartedAt(pid: number, check: ProcessStartCheck = {}): Promise<number | null> {
   if (!Number.isSafeInteger(pid) || pid < 1 || pid > 0x7fffffff) return null;
   try {
     if (process.platform === 'linux') {
@@ -346,7 +352,7 @@ export async function processStartedAt(pid: number): Promise<number | null> {
       const shell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
       return parseWindowsProcessRecord(await output(shell, ['-NoProfile', '-NonInteractive', '-Command',
         `$p = Get-WmiObject Win32_Process -Filter 'ProcessId=${pid}' -Property Name,CreationDate; `
-        + `if ($p) {$p.Name + '|' + $p.CreationDate}`]), basename(process.execPath));
+        + `if ($p) {$p.Name + '|' + $p.CreationDate}`]), check.ownRuntimeUnverifiable ? basename(process.execPath) : undefined);
     }
   } catch {}
   return null;
@@ -354,8 +360,9 @@ export async function processStartedAt(pid: number): Promise<number | null> {
 
 // A running PID proves nothing about a marker's owner unless that process started after the marker was written.
 // A start time that cannot be read leaves the owner unverifiable, so the marker stays.
-async function ownerPidReused(pid: number, writtenAt: number, options: AnchorLockReclaimOptions) {
-  const started = await (options.processStartedAt ?? processStartedAt)(pid);
+async function ownerPidReused(pid: number, writtenAt: number, options: AnchorLockReclaimOptions,
+  check?: ProcessStartCheck) {
+  const started = await (options.processStartedAt ?? processStartedAt)(pid, check);
   return started !== null && started > writtenAt + START_AFTER_MARKER_MS;
 }
 

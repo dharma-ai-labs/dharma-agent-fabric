@@ -247,9 +247,10 @@ test('each OS start-time answer is parsed exactly, and anything else is no answe
   for (const text of ['', '20261209071057+000', '2026-12-09T07:10:57Z', '20261209071057.123456+0000']) {
     assert.equal(parseWindowsProcessStart(text), null, text);
   }
-  // A process running this runtime, such as an elevated owner of ours this user cannot open, gets no start time.
+  // Asked to (the primary-lock check), a process running this runtime gets no start time; otherwise it does.
   assert.equal(parseWindowsProcessRecord('svchost.exe|20261209071057.123456-300\r\n', 'node.exe'),
     Date.UTC(2026, 11, 9, 12, 10, 57, 123));
+  assert.equal(parseWindowsProcessRecord('node.exe|20261209071057.123456-300'), Date.UTC(2026, 11, 9, 12, 10, 57, 123));
   for (const text of ['node.exe|20261209071057.123456-300', 'NODE.EXE|20261209071057.123456-300', '',
     '20261209071057.123456-300', '|20261209071057.123456-300', 'a.exe|b|20261209071057.123456-300']) {
     assert.equal(parseWindowsProcessRecord(text, 'node.exe'), null, text);
