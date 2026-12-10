@@ -50,7 +50,48 @@ test('repository question refuses to route to the requesting endpoint', async ()
         repositoryAgentId: scope.repositoryAgentId, peers: [{ ...target, endpointId: scope.endpointId,
           workspaceId: scope.workspaceId }], limit: 50, possiblyTruncated: false },
     }) },
-  }), /same-repository contract/);
+  }), (error: Error) => {
+    assert.match(error.message, /not sent: no other endpoint on this repository lists category "verifier-design"/);
+    assert.match(error.message, /role-discover --workspace-id 056b63dc-ebed-48ed-85d8-02c72f623ea8` without --category/);
+    assert.match(error.message, /go to an endpoint on another device/);
+    assert.doesNotMatch(error.message, /signed same-repository contract/);
+    return true;
+  });
+});
+
+test('repository question names an unregistered category instead of reporting a bad signed response', async () => {
+  let posts = 0;
+  const transport = {
+    signedPost: async () => { posts += 1; throw new Error('must not dispatch'); },
+    signedGet: async () => ({ ok: true, organizationId: scope.organizationId, discovery: {
+      organizationId: scope.organizationId, workspaceId: scope.workspaceId,
+      repositoryBindingId: scope.repositoryBindingId, repositoryAgentId: scope.repositoryAgentId,
+      peers: [], limit: 50, possiblyTruncated: false } }),
+  };
+  await assert.rejects(() => askRepositoryRoleQuestion({ scope, transport, category: 'implementation',
+    question: 'Review this.' }), /not sent: no other endpoint on this repository lists category "implementation"/);
+  await assert.rejects(() => askRepositoryRoleQuestion({ scope, transport, category: 'implementation',
+    question: 'Review this.', targetEndpointId: target.endpointId }),
+  /not sent: the target endpoint does not list category "implementation"/);
+  await assert.rejects(() => askRepositoryRoleQuestion({ scope, transport, category: 'code_review',
+    question: 'Review this.' }), /not sent: the category must be lowercase words joined by hyphens/);
+  assert.equal(posts, 0);
+});
+
+test('repository question still rejects a dispatch receipt for another endpoint as a contract mismatch', async () => {
+  await assert.rejects(() => askRepositoryRoleQuestion({ scope, category: 'verifier-design', question: 'Review this.',
+    transport: {
+      signedGet: async () => ({ ok: true, organizationId: scope.organizationId, discovery: {
+        organizationId: scope.organizationId, workspaceId: scope.workspaceId,
+        repositoryBindingId: scope.repositoryBindingId, repositoryAgentId: scope.repositoryAgentId,
+        peers: [target], limit: 50, possiblyTruncated: false } }),
+      signedPost: async () => ({ ok: true, organizationId: scope.organizationId, question: {
+        questionId: '97f61652-a5eb-46e4-930c-9478cd4a9c31', taskId: 'a7f61652-a5eb-46e4-930c-9478cd4a9c31',
+        repositoryBindingId: scope.repositoryBindingId, sourceWorkspaceId: scope.workspaceId,
+        targetWorkspaceId: target.workspaceId, targetEndpointId: 'f7f61652-a5eb-46e4-930c-9478cd4a9c31',
+        category: 'verifier-design', state: 'dispatched' } }),
+    },
+  }), /signed same-repository contract/);
 });
 
 test('repository question can target a specific discovered peer instead of the first match', async () => {
@@ -78,6 +119,29 @@ test('repository question can target a specific discovered peer instead of the f
   assert.equal((posted as { targetEndpointId: string }).targetEndpointId, bob.endpointId);
 });
 
+test('repository question skips another provider of the same workspace', async () => {
+  const local = { ...target, endpointId: '17f61652-a5eb-46e4-930c-9478cd4a9c31', workspaceId: scope.workspaceId };
+  const posted: string[] = [];
+  const ask = (targetEndpointId?: string) => askRepositoryRoleQuestion({ scope, category: 'verifier-design',
+    question: 'Review this.', targetEndpointId, transport: {
+      signedGet: async () => ({ ok: true, organizationId: scope.organizationId, discovery: {
+        organizationId: scope.organizationId, workspaceId: scope.workspaceId,
+        repositoryBindingId: scope.repositoryBindingId, repositoryAgentId: scope.repositoryAgentId,
+        peers: [local, target], limit: 50, possiblyTruncated: false } }),
+      signedPost: async (_route, body) => {
+        posted.push((body as { targetEndpointId: string }).targetEndpointId);
+        return { ok: true, organizationId: scope.organizationId, question: {
+          questionId: '97f61652-a5eb-46e4-930c-9478cd4a9c31', taskId: 'a7f61652-a5eb-46e4-930c-9478cd4a9c31',
+          repositoryBindingId: scope.repositoryBindingId, sourceWorkspaceId: scope.workspaceId,
+          targetWorkspaceId: target.workspaceId, targetEndpointId: target.endpointId,
+          category: 'verifier-design', state: 'dispatched' } };
+      },
+    } });
+  assert.equal((await ask()).target.endpointId, target.endpointId);
+  await assert.rejects(() => ask(local.endpointId), /not sent: the target endpoint is in this workspace/);
+  assert.deepEqual(posted, [target.endpointId]);
+});
+
 test('repository question rejects an undiscovered or self endpoint before dispatch', async () => {
   let posts = 0;
   const transport = {
@@ -88,9 +152,12 @@ test('repository question rejects an undiscovered or self endpoint before dispat
       limit: 50, possiblyTruncated: false } }),
     signedPost: async () => { posts += 1; throw new Error('must not dispatch'); },
   };
-  for (const targetEndpointId of [scope.endpointId, 'f7f61652-a5eb-46e4-930c-9478cd4a9c31']) {
+  for (const [targetEndpointId, reason] of [
+    [scope.endpointId, /not sent: the target endpoint is in this workspace.*on another device/],
+    ['f7f61652-a5eb-46e4-930c-9478cd4a9c31', /not sent: the target endpoint does not list category "verifier-design"/],
+  ] as const) {
     await assert.rejects(() => askRepositoryRoleQuestion({ scope, transport, category: 'verifier-design',
-      question: 'Review this.', targetEndpointId }), /same-repository contract/);
+      question: 'Review this.', targetEndpointId }), reason);
   }
   assert.equal(posts, 0);
 });
@@ -128,7 +195,7 @@ test('repository question still rejects multiline input before discovery', async
       signedGet: async () => { reads += 1; throw new Error('must not discover'); },
       signedPost: async () => { throw new Error('must not dispatch'); },
     },
-  }), /same-repository contract/);
+  }), /not sent: the question must be one line/);
   assert.equal(reads, 0);
 });
 
