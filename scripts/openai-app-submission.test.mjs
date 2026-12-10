@@ -335,18 +335,21 @@ test('trajectory IDs are recorded per seed build, so a rebuild or a second organ
   assert.match(seedPlan, /own\s+(organi[sz]ation|seed\s+build)[^.]*own\s+placeholder\s+values/i, 'a guided-check copy is a separate seed build with its own values');
 });
 
-test('every declared write tool has a run-order rule and a reset, and TC-5 does not depend on the reviewer never writing', () => {
+test('1.0.6 declares no write tool, the reset still covers writes from other clients, and TC-5 does not depend on the reviewer never writing', () => {
+  // Since 1.0.6 the ChatGPT app declares reads only: fabric_dispatch_task left
+  // the profile. A write from another MCP client still needs a reset row.
   const writeTools = Object.keys(submission.tools).filter(name => snapshotByName.get(name).annotations.readOnlyHint === false);
-  assert.ok(writeTools.length > 0);
+  assert.deepEqual(writeTools, [], 'the ChatGPT app declares no write tool');
   const reset = seedPlan.slice(seedPlan.indexOf('## Reset'));
   assert.doesNotMatch(reset, /nothing needs resetting/i);
   assert.doesNotMatch(reset, /\| Nothing\./);
   for (const name of writeTools) {
     assert.ok(reset.includes(`\`${name}\``), `the seed plan reset table must cover write tool ${name}`);
   }
-  const runOrder = guide.slice(guide.indexOf('## Run order'));
+  assert.ok(reset.includes('`fabric_dispatch_task`'), 'the reset table still covers a task dispatched from another MCP client');
+  const runOrder = guide.slice(guide.indexOf('## Run order'), guide.indexOf('## Submitted test cases'));
   assert.ok(guide.includes('## Run order') && guide.indexOf('## Run order') < guide.indexOf('## Submitted test cases'), 'REVIEWER_GUIDE.md states the run order before the cases');
-  assert.match(runOrder, /after[^.]*web and[^.]*mobile/i, 'write tools run only after the web and mobile runs');
+  assert.doesNotMatch(runOrder, /fabric_dispatch_task|write tool/, 'the ChatGPT run order names no write tool');
   assert.doesNotMatch(guide, /you can run them in any order/, 'order does not hold once a write tool has run');
   const sessions = testCaseById('TC-5');
   assert.match(sessions.expected_output, /Seed provisioning/, 'TC-5 shows the operator conversation is never listed');
