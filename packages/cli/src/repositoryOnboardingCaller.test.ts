@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import { basename, dirname, resolve } from 'node:path';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import test from 'node:test';
@@ -13,6 +14,8 @@ import { assertBootstrapHostSource, currentBootstrapHostScope, runCodexBootstrap
 import {parseNamedCodexSkillObservation} from './namedCodexSkillDiscovery.js';
 import { parseSelectedProviderIds, repositoryAfterReadiness, setupProviderSharedReady } from './index.js';
 import { onboardingResumeCommand } from './onboardingWorkspace.js';
+import * as startup from './relayAutostart.js';
+import type { RelayAutostartOptions } from './relayAutostart.js';
 
 type Onboarding = Record<string, unknown>;
 type Caller = (...args: unknown[]) => Promise<Record<string, unknown>>;
@@ -95,6 +98,7 @@ function bootstrapDependencies(onboarding: Onboarding) {
     dharmaHome: () => '/fixture-home',
     VERSION: '0.2.102',
     relayAutostartStatus: async () => ({ state: 'disabled', backend: null }),
+    discardUnfinishedRelayStartup: async () => false,
     enableRelayAutostart: async () => { await record('autostart'); return { state: 'enabled', backend: 'systemd-user' }; },
     withRelayStartupMutation: async (operation: () => Promise<unknown>) => {
       await record('startup_lock'); return operation();
@@ -774,6 +778,100 @@ test('only the Linux unavailable user manager skips autostart; other startup fai
     await assert.rejects((await caller('bootstrap', f.dependencies))(bootstrapFlags(true)),
       (error: Error) => error.message === failure);
     assert.ok(!f.calls.includes('relay'), `${platform}: no relay starts after ${failure}`);
+  }
+});
+
+// A grant-free resume over the real startup functions, on an isolated home and user home. The seeded unit and
+// receipt are what a release up to 0.2.238 wrote before its `systemctl --user daemon-reload` failed.
+async function resumeOverRegistration(t: test.TestContext, seeded: {version: string; manager: boolean}) {
+  const root = await mkdtemp(join(tmpdir(), 'dharma-resume-registration-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const home = join(root, 'dharma'), workspace = '/fixtures/repo';
+  const systemd = join(root, '.config', 'systemd', 'user');
+  const unit = join(systemd, 'dharma-agent-fabric.service'), receipt = join(home, 'relay', 'autostart.json');
+  const wanted = join(systemd, 'default.target.wants', 'dharma-agent-fabric.service');
+  const commands: string[][] = [], secret = 'OPENAI_API_KEY=sk-fixture-private-value';
+  const manager = {answers: true};
+  const isolated = {platform: 'linux' as const, userHome: root, wslHost: {context: async () => null},
+    run: async (file: string, args: string[]) => {
+      commands.push([file, ...args]);
+      if (!manager.answers) throw Object.assign(new Error(`Failed to connect to bus\n${secret}`), {code: 1, stdout: secret, stderr: secret});
+      return {stdout: args.includes('is-enabled') ? 'enabled\n' : ''};
+    }};
+  await startup.enableRelayAutostart({...isolated, home, workspace, version: seeded.version,
+    launcher: '/fixtures/repo/.dharma/bin/dharma', policy: resolve(workspace, '.dharma', 'approved-policy.json')});
+  manager.answers = seeded.manager; commands.length = 0;
+  const f = await resumeFixture();
+  const messages: string[] = [];
+  Object.assign(f.dependencies, {
+    VERSION: '0.2.239', dharmaHome: () => home,
+    process: {platform: 'linux', env: {USER: 'fixture'}, stderr: {write: (text: string) => {messages.push(text); return true;}}},
+    relayAutostartStatus: async (options: RelayAutostartOptions) => startup.relayAutostartStatus({...options, ...isolated}),
+    inspectOwnedRelayAutostart: async (options: RelayAutostartOptions, inspection: {allowLegacy?: boolean}) =>
+      startup.inspectOwnedRelayAutostart({...options, ...isolated}, inspection),
+    discardUnfinishedRelayStartup: async (options: RelayAutostartOptions & {version: string}) =>
+      startup.discardUnfinishedRelayStartup({...options, ...isolated}),
+    enableRelayAutostart: async (options: Parameters<typeof startup.enableRelayAutostart>[0]) => {
+      f.calls.push('autostart'); return startup.enableRelayAutostart({...options, ...isolated});
+    },
+    registry: async () => [{workspaceId: 'fixture_first', organizationId: 'org_fixture', path: workspace,
+      routeHash: 'route', repositoryRemoteHash: 'remote'}],
+    selectDeviceWorkspace: () => ({workspaceId: 'fixture_first', routeHash: 'route', repositoryRemoteHash: 'remote'}),
+    loadOrganizationPolicy: async () => ({serverAuthorization: {workspaceId: 'fixture_first'}}),
+    loadVerifiedWorkspacePolicy: async () => undefined,
+  });
+  const files = async () => Promise.all([unit, receipt].map(path => readFile(path, 'utf8').catch(() => null)));
+  return {...f, home, unit, wanted, commands, messages, secret, files,
+    resume: async () => (await caller('bootstrap', f.dependencies))(f.flags)};
+}
+
+test('resume removes the registration that a failed earlier setup left and serves without autostart', async t => {
+  const f = await resumeOverRegistration(t, {version: '0.2.238', manager: false});
+  const actual = await f.resume();
+  assert.deepEqual(await f.files(), [null, null], 'the unfinished unit and receipt no longer block setup');
+  assert.equal(actual.sharedRepositoryReady, true);
+  assert.equal((actual.relay as Record<string, unknown>).state, 'running');
+  assert.equal(actual.ok, false);
+  assert.equal(actual.stage, 'autostart_pending');
+  const autostart = actual.autostart as Record<string, unknown>;
+  assert.equal(autostart.skipped, true);
+  assert.equal(autostart.reason, 'systemd_user_unavailable');
+  assert.ok(f.commands.every(command => command.join(' ') === 'systemctl --user show-environment'), 'only the read-only question is asked');
+  assert.doesNotMatch(JSON.stringify({actual, messages: f.messages}), /sk-fixture/);
+});
+
+test('resume keeps every startup registration it cannot prove that a failed setup left', async t => {
+  for (const [name, keep, error] of [
+    ['enabled, and its manager does not answer here', async f => {
+      await mkdir(dirname(f.wanted), {recursive: true}); await writeFile(f.wanted, '');
+    }, /^Error: systemd_user_unavailable: the owned startup manager is unavailable\.$/],
+    // A relay ran under it, so it was enabled once and is now paused or disabled.
+    ['disabled after a relay ran', async f => {
+      await mkdir(join(f.home, 'relay', 'repositories', 'fixture_first'), {recursive: true});
+    }, /^Error: systemd_user_unavailable: the owned startup manager is unavailable\.$/],
+    ['modified by hand', async f => {
+      await writeFile(f.unit, `${await readFile(f.unit, 'utf8')}# local change\n`);
+    }, /^Error: autostart_conflict: /],
+  ] as [string, (f: Awaited<ReturnType<typeof resumeOverRegistration>>) => Promise<void>, RegExp][]) {
+    const f = await resumeOverRegistration(t, {version: '0.2.238', manager: false});
+    await keep(f);
+    const before = await f.files();
+    await assert.rejects(f.resume(), error, name);
+    assert.deepEqual(await f.files(), before, name);
+    assert.ok(!f.calls.includes('relay'), name);
+  }
+});
+
+test('resume leaves a working autostart untouched', async t => {
+  for (const version of ['0.2.239', '0.2.238']) {
+    const f = await resumeOverRegistration(t, {version, manager: true});
+    await mkdir(dirname(f.wanted), {recursive: true}); await writeFile(f.wanted, '');
+    const before = await f.files();
+    if (version === '0.2.239') assert.equal((await f.resume()).ok, true);
+    // An older working registration still goes through the supported upgrade.
+    else await assert.rejects(f.resume(), /^Error: relay_runtime_upgrade_required: /);
+    assert.deepEqual(await f.files(), before, version);
+    assert.ok(f.commands.every(command => command.includes('is-enabled')), 'nothing is reloaded, enabled or stopped');
   }
 });
 

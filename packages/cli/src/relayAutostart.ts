@@ -505,6 +505,24 @@ async function discardUnfinishedLinuxRegistration(options: RelayAutostartOptions
   return true;
 }
 
+/** A resume has no setup-reference preflight, so it clears the same unfinished registration itself. It changes nothing
+ * it cannot prove a failed setup left: the owned receipt and unit of another version, never enabled, no manager that
+ * answers, and no relay ever run from this home. A paused or disabled registration has run one, so it is kept. */
+export async function discardUnfinishedRelayStartup(options: RelayAutostartOptions & { version: string }): Promise<boolean> {
+  if ((options.platform || process.platform) !== 'linux') return false;
+  // An invalid receipt is kept; the startup check that follows reports it.
+  const registration = await readRegistration(options).catch(() => null);
+  if (registration?.backend !== 'systemd-user' || registration.policy === null || registration.version === options.version) return false;
+  const stat = await lstat(unitPath(options.userHome || homedir())).catch(() => null);
+  if (!stat?.isFile() || stat.isSymbolicLink() || stat.size > 32_768 || !await ownsStartupFile(options, registration, true)) return false;
+  // Only a running relay writes these; releases up to 0.2.119 wrote just the second one.
+  for (const record of ['repositories', 'last-successful-poll.json']) {
+    if (await lstat(join(options.home, 'relay', record))
+      .then(() => true, (error: NodeJS.ErrnoException) => error.code !== 'ENOENT')) return false;
+  }
+  return discardUnfinishedLinuxRegistration(options);
+}
+
 export async function enableRelayAutostart(options: RelayAutostartOptions & {
   workspace: string; launcher: string; policy: string | null; version: string;
   preserveStandardAnchor?: boolean;
