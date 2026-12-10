@@ -56,7 +56,7 @@ import { currentRepositoryRelayFailure, repositoryRelayObservationReady, runRegi
   appendRepositoryRelayFailureHistory, currentRepositoryRelayFailureHistory, recentRepositoryRelayFailure,
   isolateRelayEvidenceStage, type RepositoryRelayFailureHistory, type RepositoryRelayObservation } from './repositoryRelaySupervisor.js';
 import { relayOpenFailureRemedyForHost } from './relayOpenFailure.js';
-import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, enableRelayAutostart, inspectOwnedRelayAutostart, relayAutostartStatus, relayAutostartTelemetry, startRelayAutostart, startupPreflightFailure, stopRelayAutostart } from './relayAutostart.js';
+import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, enableRelayAutostart, inspectOwnedRelayAutostart, relayAutostartStatus, relayAutostartTelemetry, startRelayAutostart, startupPreflightFailure, stopRelayAutostart, type RelayAutostartState } from './relayAutostart.js';
 import { runOwnedContainerEntrypoint, inspectOwnedContainerStartup, readContainerProcessIdentity } from './containerRelayLifecycle.js';
 import { readWorkspaceRegistry } from './workspaceRegistry.js';
 import { appendRecoveredWorkspace, applyRegistryRecoveryFile, inspectRegistryRecoveryFile,
@@ -2485,7 +2485,10 @@ async function startRelayDaemon(policyPath: string) {
         organizationId?: string; deviceId?: string; standardRepositories?: boolean }).catch(() => null);
     if (!Number.isSafeInteger(pid) || pid < 1 || binding?.pid !== pid) return false;
     if (binding.version !== VERSION || !binding.standardRepositories) {
-      throw new Error('relay_runtime_upgrade_required: safely stop and upgrade the existing startup-anchor relay; do not retarget a working receiver.');
+      // relay upgrade needs an owned startup entry; a relay started after a skipped autostart has none.
+      throw new Error(startup.backend === null
+        ? 'relay_runtime_upgrade_required: this relay runs without autostart; stop it with .dharma/bin/dharma relay stop in the repository, then run setup again.'
+        : 'relay_runtime_upgrade_required: safely stop and upgrade the existing startup-anchor relay; do not retarget a working receiver.');
     }
     if (binding.organizationId !== config.organizationId || binding.deviceId !== config.deviceId) {
       throw new Error('relay_workspace_conflict: the active supervisor belongs to another enrollment.');
@@ -3921,12 +3924,34 @@ async function bootstrap(flags: Map<string, string | boolean>, hostScope?: Boots
       repository: onboarded,
     };
   }
+  const autostartResumeArguments = `bootstrap --resume --complete --portal-url ${hqUrl} --organization-id ${organizationId} --workspace . --policy-revision ${policyRevision}`
+    + (joinedBindingId ? ` --join-repository-binding-id ${joinedBindingId} --join-source-fingerprint ${joinedFingerprint}` : '');
+  const autostartResumeCommand = `dharma ${autostartResumeArguments}`;
+  // Linux without a systemd user manager that answers (WSL without systemd, a container,
+  // a su or sudo shell, a private session bus): enableRelayAutostart wrote nothing, so
+  // the relay starts detached below and the receipt says autostart was skipped.
+  const skipUnavailableAutostart = (error: unknown): RelayAutostartState & {skipped: true; enableCommand: string; message: string} => {
+    if (hostScope || process.platform !== 'linux'
+      || !/^systemd_user_unavailable:/.test(String((error as {message?: unknown} | null)?.message ?? ''))) throw error;
+    // The pinned launcher needs no PATH entry; stopping the detached relay first leaves the
+    // registered service as the only owner; the provider is named, as no agent session is assumed.
+    const enableCommand = `.dharma/bin/dharma relay stop && .dharma/bin/dharma ${autostartResumeArguments} --provider ${provider}`;
+    // WSL stops a distribution without systemd soon after its last terminal closes.
+    const wsl = Boolean(process.env.WSL_DISTRO_NAME);
+    const message = 'Autostart was skipped: this user\'s systemd user manager did not answer, so the relay runs now without autostart'
+      + (wsl ? ', only while this WSL distribution keeps running (usually while a WSL terminal stays open),' : '')
+      + ' and does not start again by itself after it stops or the machine restarts. To enable autostart, '
+      + (wsl ? 'turn on systemd in /etc/wsl.conf, run wsl --shutdown from Windows, then run this in the repository: '
+        : 'run this in the repository from a session where systemctl --user works (sign in directly rather than through su or sudo): ')
+      + enableCommand;
+    process.stderr.write(`${message}\n`);
+    return {state: 'unavailable', backend: 'systemd-user', reason: 'systemd_user_unavailable',
+      skipped: true, enableCommand, message};
+  };
   const {launcher, autostart} = flags.has('no-relay-daemon')
     ? {launcher: await step(() => installStableRepositoryLauncher(workspace, [provider])),
       autostart: {state: 'disabled' as const, backend: null}}
-    : await step(() => withOnboardingStage('autostart', String(onboarded.workspaceId || ''),
-      `dharma bootstrap --resume --complete --portal-url ${hqUrl} --organization-id ${organizationId} --workspace . --policy-revision ${policyRevision}`
-        + (joinedBindingId ? ` --join-repository-binding-id ${joinedBindingId} --join-source-fingerprint ${joinedFingerprint}` : ''),
+    : await step(() => withOnboardingStage('autostart', String(onboarded.workspaceId || ''), autostartResumeCommand,
       () => withRelayStartupMutation(async () => {
         const home = dharmaHome();
         await assertBootstrapStartupAnchor(organizationId, config.deviceId, step);
@@ -3936,7 +3961,8 @@ async function bootstrap(flags: Map<string, string | boolean>, hostScope?: Boots
         const autostart = await step(() => enableRelayAutostart({ home, workspace, policy: resolve(workspace, '.dharma', 'approved-policy.json'),
           launcher: resolve(workspace, process.platform === 'win32' ? launcher.windows : launcher.shell),
           version: VERSION, preserveStandardAnchor: true,
-          codexHome: process.platform === 'linux' && provider === 'codex' ? process.env.CODEX_HOME : undefined }));
+          codexHome: process.platform === 'linux' && provider === 'codex' ? process.env.CODEX_HOME : undefined })
+          .catch(skipUnavailableAutostart));
         return {launcher, autostart};
       })));
   let sharedRepositoryReady = onboarded.sharedRepositoryReady === true;
