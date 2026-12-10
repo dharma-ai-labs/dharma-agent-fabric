@@ -6,6 +6,7 @@ import { basename, join, posix } from 'node:path';
 import test from 'node:test';
 import * as startup from './relayAutostart.js';
 import type { RelayAutostartOptions } from './relayAutostart.js';
+import { classifyCodexSetupFailure } from './codexSetupDiagnostic.js';
 import {
   disableRelayAutostart, enableRelayAutostart, linuxRelayUnit,
   relayAutostartStatus, windowsRelayStartupScript,
@@ -234,6 +235,9 @@ for (const policy of [null, '/fixtures/repository/.dharma/approved-policy.json']
     await enableRelayAutostart(options);
     const unit = join(root, '.config', 'systemd', 'user', 'dharma-agent-fabric.service');
     const receipt = join(options.home, 'relay', 'autostart.json');
+    // systemctl --user enable links the unit here; a real enabled registration has this link.
+    await mkdir(join(root, '.config', 'systemd', 'user', 'default.target.wants'), { recursive: true });
+    await writeFile(join(root, '.config', 'systemd', 'user', 'default.target.wants', 'dharma-agent-fabric.service'), '');
     const before = await Promise.all([unit, receipt].map(path => readFile(path, 'utf8')));
     calls.length = 0;
     if (policy === null) await startupPreflight({ ...options, version: '0.2.175' });
@@ -893,8 +897,147 @@ test('failed OS registration remains unavailable instead of reporting completion
     policy: join(root, 'repo', '.dharma', 'approved-policy.json'), version: '0.2.102',
     run: async () => { throw new Error('No systemd user bus'); },
   };
-  await assert.rejects(enableRelayAutostart(options), /No systemd user bus/);
-  assert.equal((await relayAutostartStatus(options)).state, 'unavailable');
+  await assert.rejects(enableRelayAutostart(options), /^Error: systemd_user_unavailable: /);
+  assert.equal((await relayAutostartStatus(options)).state, 'disabled');
+});
+
+test('a first Linux registration asks the user manager before writing and writes nothing when it does not answer', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dharma-unreachable-manager-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const calls: string[][] = [];
+  let reachable = false;
+  // The user manager's environment and its error output may hold exported secrets.
+  const secret = 'OPENAI_API_KEY=sk-fixture-private-value';
+  const options = {
+    platform: 'linux' as const, home: join(root, 'dharma'), userHome: root,
+    workspace: linuxWorkspace(root, 'repo'), launcher: join(root, 'repo', '.dharma', 'bin', 'dharma'),
+    policy: join(root, 'repo', '.dharma', 'approved-policy.json'), version: '0.2.238', wslHost: {context: async () => null},
+    run: async (file: string, args: string[]) => {
+      calls.push([file, ...args]);
+      // The failure a fresh VM showed when systemd --user was not running.
+      if (!reachable) throw Object.assign(new Error(`Command failed: systemctl --user show-environment\n${secret}\n`
+        + 'Failed to connect to bus: Process org.freedesktop.systemd1 exited with status 1'), {code: 1, stdout: secret, stderr: secret});
+      return {stdout: args.includes('show-environment') ? `${secret}\n` : args.includes('is-enabled') ? 'enabled\n' : ''};
+    },
+  };
+  await assert.rejects(enableRelayAutostart(options), (error: Error) => {
+    assert.equal(error.message, 'systemd_user_unavailable: the systemd user manager did not answer; no startup entry was written.');
+    // Native setup diagnostics read a fixed category from the cause, never the manager's text.
+    assert.ok(error.cause instanceof Error);
+    assert.equal(error.cause.message, 'setup_runtime_startup_unconfirmed');
+    assert.doesNotMatch(JSON.stringify({message: error.message, cause: error.cause.message, stack: error.stack}), /sk-fixture/);
+    assert.deepEqual(classifyCodexSetupFailure(new Error(`agent_fabric_onboarding_autostart: ${error.message}`, {cause: error}),
+      'bootstrap'), {schema: 'dharma.codex-setup-failure-diagnostic/v1', stage: 'autostart',
+      category: 'setup_runtime_startup_unconfirmed'});
+    return true;
+  });
+  assert.deepEqual(calls, [['systemctl', '--user', 'show-environment']], 'no reload, enable or start without a manager');
+  await assert.rejects(readFile(join(root, '.config', 'systemd', 'user', 'dharma-agent-fabric.service')), {code: 'ENOENT'});
+  await assert.rejects(readFile(join(options.home, 'relay', 'autostart.json')), {code: 'ENOENT'});
+  // Nothing was left behind, so a later setup from a working session registers normally.
+  reachable = true; calls.length = 0;
+  const enabled = await enableRelayAutostart(options);
+  assert.equal(enabled.state, 'enabled');
+  assert.deepEqual(calls.slice(0, 3), [['systemctl', '--user', 'show-environment'],
+    ['systemctl', '--user', 'daemon-reload'], ['systemctl', '--user', 'enable', 'dharma-agent-fabric.service']]);
+  const written = await Promise.all([join(root, '.config', 'systemd', 'user', 'dharma-agent-fabric.service'),
+    join(options.home, 'relay', 'autostart.json')].map(path => readFile(path, 'utf8')));
+  assert.doesNotMatch(JSON.stringify({enabled, written}), /sk-fixture/, 'the manager environment is never kept');
+});
+
+test('setup removes an unfinished earlier Linux registration that its user manager never loaded', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dharma-unfinished-registration-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const calls: string[][] = [];
+  let reachable = true;
+  const options = {
+    platform: 'linux' as const, home: join(root, 'dharma'), userHome: root, workspace: '/fixtures/repo',
+    launcher: '/fixtures/repo/.dharma/bin/dharma', policy: '/fixtures/repo/.dharma/approved-policy.json',
+    version: '0.2.238', wslHost: {context: async () => null},
+    run: async (file: string, args: string[]) => {
+      calls.push([file, ...args]);
+      if (!reachable) throw new Error('Failed to connect to bus: Process org.freedesktop.systemd1 exited with status 1');
+      return {stdout: args.includes('is-enabled') ? 'enabled\n' : ''};
+    },
+  };
+  // Earlier releases wrote these owned files, then stopped at daemon-reload before enabling the unit.
+  await enableRelayAutostart(options);
+  const unit = join(root, '.config', 'systemd', 'user', 'dharma-agent-fabric.service');
+  const receipt = join(options.home, 'relay', 'autostart.json');
+  const wantsDirectory = join(root, '.config', 'systemd', 'user', 'default.target.wants');
+  const wanted = join(wantsDirectory, 'dharma-agent-fabric.service');
+  const before = await Promise.all([unit, receipt].map(path => readFile(path, 'utf8')));
+  const next = {...options, version: '0.2.239'};
+  // An enabled unit is kept even when its manager does not answer here, as in a su shell.
+  reachable = false; calls.length = 0;
+  await mkdir(wantsDirectory, {recursive: true});
+  await writeFile(wanted, '');
+  await assert.rejects(startupPreflight(next), /relay_runtime_upgrade_required/);
+  assert.deepEqual(calls, []);
+  await rm(wanted);
+  // A manager that answers keeps the supported upgrade path.
+  reachable = true; calls.length = 0;
+  await assert.rejects(startupPreflight(next), /relay_runtime_upgrade_required/);
+  assert.deepEqual(await Promise.all([unit, receipt].map(path => readFile(path, 'utf8'))), before);
+  // A unit that was never enabled under a manager that does not answer can never run: remove exactly it.
+  reachable = false; calls.length = 0;
+  await startupPreflight(next);
+  assert.deepEqual(calls, [['systemctl', '--user', 'show-environment']]);
+  await assert.rejects(readFile(unit), {code: 'ENOENT'});
+  await assert.rejects(readFile(receipt), {code: 'ENOENT'});
+  await assert.rejects(enableRelayAutostart(next), /^Error: systemd_user_unavailable: /);
+  // A foreign or modified unit is never removed.
+  reachable = true;
+  await enableRelayAutostart(options);
+  await writeFile(unit, `${before[0]}# local change\n`);
+  reachable = false;
+  await assert.rejects(startupPreflight(next), /autostart_conflict/);
+  assert.equal(await readFile(unit, 'utf8'), `${before[0]}# local change\n`);
+});
+
+test('resume cleanup keeps each registration it cannot prove that a failed setup left', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dharma-resume-cleanup-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  let home = 0;
+  for (const [name, change] of [
+    ['a failed setup left it', {removed: true}],
+    ['the same version wrote it', {version: '0.2.238'}],
+    ['it serves Demo repositories only', {policy: null}],
+    ['another platform', {platform: 'darwin' as const}],
+    ['its manager answers', {reachable: true}],
+    ['a relay ran under it', {record: ['repositories', 'fixture', 'last-session-open.json']}],
+    // Releases up to 0.2.119 wrote only this record.
+    ['a relay of an older release ran under it', {record: ['last-successful-poll.json']}],
+  ] as [string, {removed?: boolean; version?: string; policy?: null; platform?: NodeJS.Platform; reachable?: boolean;
+    record?: string[]}][]) {
+    const userHome = join(root, String(home++));
+    let reachable = true;
+    const options = {
+      platform: 'linux' as const, home: join(userHome, 'dharma'), userHome, workspace: '/fixtures/repo',
+      launcher: '/fixtures/repo/.dharma/bin/dharma',
+      policy: change.policy === null ? null : '/fixtures/repo/.dharma/approved-policy.json',
+      version: '0.2.238', wslHost: {context: async () => null},
+      run: async (_file: string, args: string[]) => {
+        if (!reachable) throw new Error('Failed to connect to bus');
+        return {stdout: args.includes('is-enabled') ? 'enabled\n' : ''};
+      },
+    };
+    await enableRelayAutostart(options);
+    const paths = [join(userHome, '.config', 'systemd', 'user', 'dharma-agent-fabric.service'),
+      join(options.home, 'relay', 'autostart.json')];
+    const files = () => Promise.all(paths.map(path => readFile(path, 'utf8').catch(() => null)));
+    const before = await files();
+    if (change.record) {
+      const record = join(options.home, 'relay', ...change.record);
+      await mkdir(join(record, '..'), {recursive: true});
+      await writeFile(record, '{}');
+    }
+    reachable = change.reachable === true;
+    const discarded = await startup.discardUnfinishedRelayStartup({...options,
+      platform: change.platform ?? 'linux', version: change.version ?? '0.2.239'});
+    assert.equal(discarded, change.removed === true, name);
+    assert.deepEqual(await files(), change.removed ? [null, null] : before, name);
+  }
 });
 
 test('registration refuses to replace an unmanaged user startup entry', async () => {

@@ -11,7 +11,7 @@ import ts from 'typescript';
 // No fixture starts a daemon, accesses credentials, or contacts the platform.
 async function fixture(options: {host?: boolean; sourceClaim?: boolean; noRelay?: boolean; withdraw?: boolean; conflict?: boolean; previousVersion?: string;
   supervisorRunning?: boolean; wslHost?: boolean; hostRunning?: boolean; partial?: boolean;
-  resume?: boolean; legacyGrant?: boolean; supervisorBinding?: 'foreign' | 'unknown' | 'old'} = {}) {
+  resume?: boolean; legacyGrant?: boolean; supervisorBinding?: 'foreign' | 'unknown' | 'old'; noStartup?: boolean} = {}) {
   const baseline = process.env.DHARMA_BOOTSTRAP_ORDER_BASELINE_SHA;
   if (baseline && !/^[a-f0-9]{40}$/.test(baseline)) throw new Error('bootstrap_order_baseline_invalid');
   const source = baseline ? (await promisify(execFile)('git', ['show', `${baseline}:packages/cli/src/index.ts`], {
@@ -56,7 +56,7 @@ async function fixture(options: {host?: boolean; sourceClaim?: boolean; noRelay?
     resolve: (...parts: string[]) => parts.join('/'), assertBootstrapHostSource: async () => {},
     relayProcessState: async () => running ? 'running' : 'stopped',
     relaySupervisorProcessState: async () => running ? 'running' : 'stopped',
-    relayAutostartStatus: async () => options.wslHost
+    relayAutostartStatus: async () => options.noStartup ? {state: 'disabled', backend: null} : options.wslHost
       ? {state: 'enabled', backend: 'systemd-user', restartCoverage: 'wsl-host-logon', hostLifecycle: hostRunning ? 'running' : 'registered'}
       : {backend: 'container-entrypoint'},
     startRelayAutostart: async () => {
@@ -99,6 +99,7 @@ async function fixture(options: {host?: boolean; sourceClaim?: boolean; noRelay?
       if (options.previousVersion) return {state: 'enabled', backend: 'systemd-user', version: options.previousVersion};
       return {state: 'disabled', backend: null};
     },
+    discardUnfinishedRelayStartup: async () => false,
     inspectOwnedRelayAutostart: async () => ({workspace, policy: policyPath, version: options.previousVersion}),
     readDeviceConfig: async () => ({organizationId: 'org_demo', deviceId: 'device'}),
     registry: async () => [{workspaceId: 'workspace', organizationId: 'org_demo', path: workspace}],
@@ -159,6 +160,18 @@ test('pending WSL host cannot adopt foreign, unconfirmed, or older supervisors',
     await assert.rejects(f.run(),expected);
     assert.equal(f.effects.includes('start'),false);
   }
+});
+
+test('an older relay running without autostart names the stop-and-rerun path, not an upgrade it cannot use', async () => {
+  // relay upgrade needs an owned startup entry; a relay started after a skipped autostart has none.
+  const f = await fixture({host: false, noStartup: true, supervisorRunning: true, supervisorBinding: 'old'});
+  await assert.rejects(f.run(), error => {
+    assert.ok(error instanceof Error);
+    assert.equal(error.message, 'relay_runtime_upgrade_required: this relay runs without autostart; '
+      + 'stop it with .dharma/bin/dharma relay stop in the repository, then run setup again.');
+    return true;
+  });
+  assert.equal(f.effects.includes('start'), false);
 });
 
 test('generic completion rechecks WSL host liveness instead of accepting cached registration', async () => {

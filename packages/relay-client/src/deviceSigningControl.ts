@@ -108,6 +108,11 @@ async function waitInLine(namespace:string,deadline:number,fence:HostOperationFe
     if(onStop)stop!.removeEventListener('abort',onStop);}
 }
 const hash=(v:unknown)=>'sha256:'+createHash('sha256').update(canonicalize(v)).digest('hex');
+/** This OS user's signing-control lock folder: a fixed local path, whatever HOME, TMPDIR or DHARMA_HOME say. */
+export function signingControlLockDirectory(user:{homedir:string;username:string}=userInfo()):string{
+  const root=process.platform==='win32'?resolve(user.homedir,'AppData','Local','Temp'):'/tmp';
+  return resolve(root,'dharma-signing-controls-'+hash({home:user.homedir,user:user.username}).slice(7,39));
+}
 const denied=():never=>{throw Error('device_signing_control_unavailable');};
 
 /** Serialization, not device, source, consent or task authority. Native turns,
@@ -135,8 +140,7 @@ export async function withDeviceSigningControl<T>(input:{config:{hqUrl:string;or
     await parent.lease.assertHeld();
     const result=await work(parent.lease);await fence?.assert();await parent.lease.assertHeld();return result;
   }
-  const root=process.platform==='win32'?resolve(user.homedir,'AppData','Local','Temp'):'/tmp';
-  const path=resolve(root,'dharma-signing-controls-'+userHash.slice(0,32),namespace.slice(7)+'.lock');
+  const path=resolve(signingControlLockDirectory(user),namespace.slice(7)+'.lock');
   const explicit=input.timeoutMs!==undefined;
   const leaveLine=await waitInLine(namespace,started+(explicit?timeout:DEVICE_SIGNING_LINE_WAIT_MS),fence);
   let release:EnrollmentAnchorLockRelease;

@@ -3,7 +3,8 @@ import { createHash, createPublicKey, generateKeyPairSync, randomBytes, randomUU
 import { mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import {userInfo} from 'node:os';
-import {acquireEnrollmentAnchorLock} from './enrollmentAnchorLock.js';
+import {acquireEnrollmentAnchorLock,reclaimStoppedOwnerMarkers} from './enrollmentAnchorLock.js';
+export type {AnchorLockReclaim} from './enrollmentAnchorLock.js';
 import {
   canonicalize,
   refreshActionDecisionAcknowledgement,
@@ -25,7 +26,7 @@ import {commitSigningRecoveryJournal,resumeSigningRecoveryJournal,type SigningRe
 import {checkedRecoveryHostContext,retrieveSigningRecoveryDelivery,type RecoverExpiredDeviceSigningTrustInput} from './signingRecoveryClient.js';
 import {planSigningRecovery} from './signingRecoveryPlan.js';
 import {handBackDeviceSigningControl,insideCallerSigningControlHold,insideDeviceSigningControlHold,outsideDeviceSigningControl,
-  withDeviceSigningControl} from './deviceSigningControl.js';
+  signingControlLockDirectory,withDeviceSigningControl} from './deviceSigningControl.js';
 export {withDeviceSigningControl,withDeviceSigningLineSignal,withSigningControlPerSend,type DeviceSigningControlLease}
   from './deviceSigningControl.js';
 export {SigningRecoveryClientError,type SigningRecoveryClientPhase,type RecoverExpiredDeviceSigningTrustInput} from './signingRecoveryClient.js';
@@ -556,6 +557,21 @@ export interface ActiveSkillAuthorizationAnchor {
   expiresAt: string | null;
 }
 
+// Use a stable OS-user path even when callers override HOME, TMPDIR or DHARMA_HOME.
+function enrollmentLockDirectory(identity = userInfo()) {
+  const user = createHash('sha256').update(identity.homedir + ':' + identity.username).digest('hex').slice(0, 32);
+  const temporaryRoot = process.platform === 'win32' ? resolve(identity.homedir, 'AppData', 'Local', 'Temp') : '/tmp';
+  return resolve(temporaryRoot, `dharma-enrollment-locks-${user}`);
+}
+
+/**
+ * For `dharma relay stop`, once it has confirmed these relay processes ended: removes the recovery markers and
+ * candidates they left in this OS user's signing-control and enrollment lock folders, and records each reclaim.
+ */
+export function reclaimStoppedRelayLockMarkers(pids: number[]) {
+  return reclaimStoppedOwnerMarkers([signingControlLockDirectory(), enrollmentLockDirectory()], pids);
+}
+
 // The namespace follows the OS user and protected legacy account, rather than
 // DHARMA_HOME/configPath. Different configured homes share the same anchor lock.
 async function withEnrollmentAnchorLock<T>(config: DeviceConfig, fence: HostOperationFence | undefined,
@@ -566,12 +582,8 @@ async function withEnrollmentAnchorLock<T>(config: DeviceConfig, fence: HostOper
 
 async function withEnrollmentAnchorLockUnderControl<T>(config: DeviceConfig, fence: HostOperationFence | undefined,
   operation: () => Promise<T>): Promise<T> {
-  const identity = userInfo();
-  const user = createHash('sha256').update(identity.homedir + ':' + identity.username).digest('hex').slice(0, 32);
   const account = legacyEnrollmentAnchorAccountFor(config.hqUrl, config.organizationId);
-  // Use a stable OS-user path even when callers override HOME, TMPDIR or DHARMA_HOME.
-  const temporaryRoot = process.platform === 'win32' ? resolve(identity.homedir, 'AppData', 'Local', 'Temp') : '/tmp';
-  const path = resolve(temporaryRoot, `dharma-enrollment-locks-${user}`, `${account}.lock`);
+  const path = resolve(enrollmentLockDirectory(), `${account}.lock`);
   let release: (() => Promise<void>) | undefined;
   try {
     release = await acquireEnrollmentAnchorLock(path, fence);
