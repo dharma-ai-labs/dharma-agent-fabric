@@ -380,7 +380,8 @@ export async function assertRelayStartupOwnership(options: RelayAutostartOptions
     || !registration || !await ownsStartupFile(options, registration, true)) {
     throw new Error('autostart_conflict: the user startup entry is not owned by this enrollment.');
   }
-  if (options.version && registration.policy !== null && registration.version !== options.version) {
+  if (options.version && registration.policy !== null && registration.version !== options.version
+    && !await discardUnfinishedLinuxRegistration(options)) {
     throw new Error('relay_runtime_upgrade_required: upgrade the existing startup anchor before connecting another repository.');
   }
   await assertWslHostPreflight(options);
@@ -476,6 +477,32 @@ export async function relayAutostartStatus(options: RelayAutostartOptions): Prom
         : registration.backend === 'systemd-user' ? 'systemd_user_unavailable'
         : registration.backend === 'launchd-user' ? 'launchd_user_unavailable' : 'task_scheduler_unavailable' };
   }
+}
+
+/** Read-only: the same manager call daemon-reload needs. Its output and error text are never kept. */
+async function assertSystemdUserManager(run: Runner) {
+  try { await run('systemctl', ['--user', 'show-environment']); }
+  catch {
+    throw new Error('systemd_user_unavailable: the systemd user manager did not answer; no startup entry was written.',
+      {cause: new Error('setup_runtime_startup_unconfirmed')});
+  }
+}
+
+// Releases before this check wrote the unit and receipt, then ran daemon-reload. Where no
+// user manager answered, that failed before `systemctl --user enable`, so the owned unit was
+// never linked and can never run, yet it blocks every later setup. Remove exactly those two
+// files. An enabled unit is kept: its manager may answer in another session (su, sudo).
+async function discardUnfinishedLinuxRegistration(options: RelayAutostartOptions): Promise<boolean> {
+  const userHome = options.userHome || homedir();
+  const wanted = join(userHome, '.config', 'systemd', 'user', 'default.target.wants', UNIT_NAME);
+  if (await lstat(wanted).then(() => true, (error: NodeJS.ErrnoException) => error.code !== 'ENOENT')) return false;
+  try {
+    await assertSystemdUserManager(options.run || defaultRunner);
+    return false;
+  } catch { /* No manager answers: the unit was never loaded. */ }
+  await rm(unitPath(userHome), { force: true });
+  await rm(registrationPath(options.home), { force: true });
+  return true;
 }
 
 export async function enableRelayAutostart(options: RelayAutostartOptions & {
@@ -582,9 +609,14 @@ export async function enableRelayAutostart(options: RelayAutostartOptions & {
     if (loaded && !previous) throw new Error('autostart_conflict: LaunchAgent exists without an ownership receipt.');
     if (loaded) await run('/bin/launchctl', ['bootout', `${macDomain(options)}/${MAC_LABEL}`]);
   }
+  const contents = startupContents(options, registration);
+  // A first Linux registration needs a systemd user manager that answers. WSL without
+  // systemd, containers, su or sudo shells and private session buses have none, and
+  // daemon-reload then fails after the unit is written. Ask first and write nothing.
+  if (backend === 'systemd-user' && !previous) await assertSystemdUserManager(run);
   await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
   await mkdir(dirname(registrationPath(options.home)), { recursive: true, mode: 0o700 });
-  await writeFile(destination, startupContents(options, registration), { mode: 0o600 });
+  await writeFile(destination, contents, { mode: 0o600 });
   await writeFile(registrationPath(options.home), `${JSON.stringify(registration, null, 2)}\n`, { mode: 0o600 });
   // A rollback restores the task action that the restored release owns, for the
   // Windows task and for the WSL host task.
