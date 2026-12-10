@@ -293,3 +293,12 @@ test('CLI pins provider-adapters published with the Codex npm-bin fallback for l
   assert.equal(runner.dependencies[provider.name], provider.version);
   assert.equal(cli.dependencies[provider.name], provider.version);
 });
+
+test('CLI pins relay-client published with the reclaim of a recovery marker whose owner has stopped', async () => {
+  const manifest = async workspace => JSON.parse(await readFile(resolve(sourceRoot, 'packages', workspace, 'package.json'), 'utf8'));
+  const [cli, relay] = await Promise.all(['cli', 'relay-client'].map(manifest));
+  // relay-client 0.2.42 is on npm without reclaimStoppedRelayLockMarkers, which this CLI imports for `relay stop`.
+  // 0.2.43 adds it and reclaims such a marker when a relay starts.
+  assert.ok(relay.version.localeCompare('0.2.43', undefined, {numeric: true}) >= 0, `relay-client ${relay.version} has no marker reclaim`);
+  assert.equal(cli.dependencies[relay.name], relay.version);
+});
