@@ -462,19 +462,19 @@ const chatgptCaptureManifest = () => {
 test('393-F3: the chatgpt profile reference holds exactly the catalog chatgptProfile tools, in catalog order', () => {
   const catalog = realCatalog();
   const profile = catalog.tools.filter(tool => tool.chatgptProfile === true).map(tool => tool.name);
-  assert.equal(profile.length, 17);
+  assert.equal(profile.length, 16);
   assert.deepEqual(referenceFromCatalog(catalog, { profile: 'chatgpt' }).tools.map(tool => tool.name), profile);
   assert.equal(referenceFromCatalog(catalog).tools.length, catalog.tools.length, 'no profile keeps the full reference');
   assert.throws(() => referenceFromCatalog(catalog, { profile: 'gemini' }), /unknown_profile/);
 });
 
-test('393-F3: a 17-tool ChatGPT-client capture is compatible with --profile chatgpt and incompatible without it', () => {
+test('393-F3: a 16-tool ChatGPT-client capture is compatible with --profile chatgpt and incompatible without it', () => {
   const manifest = chatgptCaptureManifest();
   const profiled = runVerifierArgs(manifest, ['--profile', 'chatgpt']);
   assert.equal(profiled.status, 0, profiled.stderr);
   const receipt = JSON.parse(profiled.stdout);
   assert.equal(receipt.verdict, 'compatible');
-  assert.equal(receipt.referenceToolCount, 17);
+  assert.equal(receipt.referenceToolCount, 16);
   const full = runVerifierArgs(manifest, []);
   assert.equal(full.status, 1);
   const fullReceipt = JSON.parse(full.stdout);

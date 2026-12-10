@@ -84,8 +84,8 @@ test('the submission declares exactly the ChatGPT profile, with no merge or depl
   // The filter is live in production since platform #1909: the docs must say so.
   assert.match(checklist, /^- \[x\] The ChatGPT app is not given merge or deployment tools in practice\..*server-side filter.*#1909/m,
     'the checklist marks the filter item done, citing platform #1909');
-  assert.match(paragraphStarting(readme, 'The hosted server registers 65 tools'), /a ChatGPT connection sees only the 17-tool/,
-    'README.md must say ChatGPT is served the 17-tool profile');
+  assert.match(paragraphStarting(readme, 'The hosted server registers 65 tools'), /a ChatGPT connection sees only the 16-tool/,
+    'README.md must say ChatGPT is served the 16-tool profile');
   for (const [name, text] of [['README.md', readme], ['PUBLICATION_CHECKLIST.md', checklist]]) {
     assert.doesNotMatch(text, /must not be submitted|filter ships|not yet what ChatGPT sees|lists all 65 tools to every client/,
       `${name} still says the ChatGPT filter has not shipped`);
@@ -756,11 +756,12 @@ test('no package, skill or doc text claims there is no shell at all, only no dir
   }
   assert.deepEqual(problems, []);
   const shellCase = submission.negative_test_cases.find(testCase => /shell/.test(testCase.user_prompt));
-  assert.match(shellCase.expected_output, /The app has no direct shell or file-upload tool\./);
-  assert.match(shellCase.expected_output, sandbox, 'the shell negative case says what a dispatched agent may do');
+  // 1.0.6: the ChatGPT app has no task-dispatch tool, so its shell case names none.
+  assert.match(shellCase.expected_output, /The app has no direct shell, file-upload or task-dispatch tool\./);
+  assert.doesNotMatch(shellCase.expected_output, /dispatch_task|Task dispatch hands/, 'the shell negative case names no tool outside the app');
   const guideRow = guide.split('\n').find(line => line.startsWith('| Use Dharma to run any shell command')) ?? '';
-  assert.match(guideRow, /There is no direct shell or file-upload tool\./);
-  assert.match(guideRow, sandbox);
+  assert.match(guideRow, /There is no direct shell, file-upload or task-dispatch tool in this app\./);
+  assert.doesNotMatch(guideRow, /Task dispatch hands/);
   for (const [name, text] of [['README.md', readme], ['DATA_AND_SECURITY.md', dataAndSecurity], ['PUBLICATION_CHECKLIST.md', checklist],
     [CONTROL_AGENT_SKILL, skillText(CONTROL_AGENT_SKILL)]]) {
     assert.match(text.replace(/\s+/g, ' '), sandbox, `${name} says what a dispatched agent may do`);
