@@ -25,10 +25,9 @@ function record(value: unknown, keys: string[]) {
   return Object.fromEntries(Object.entries(descriptors).map(([key, descriptor]) => [key, descriptor.value]));
 }
 
-function text(value: unknown, maximum: number) {
-  requireFact(typeof value === 'string' && value.length > 0 && value.length <= maximum
-    && value.trim() === value && !CONTROL.test(value));
-  return value;
+/** Nothing was sent: the input or the role catalog rules the question out before dispatch. */
+function notSent(reason: string): never {
+  throw new Error(`Repository question not sent: ${reason}`);
 }
 
 function replyText(value: unknown) {
@@ -44,16 +43,33 @@ export async function askRepositoryRoleQuestion(input: {
   question: string;
   targetEndpointId?: string;
 }) {
-  requireFact(CATEGORY.test(input.category));
-  const question = text(input.question, 2_000);
+  if (!CATEGORY.test(input.category)) {
+    notSent('the category must be lowercase words joined by hyphens, such as documentation.');
+  }
+  const { question } = input;
+  if (question.length < 1 || question.length > 2_000 || question.trim() !== question || CONTROL.test(question)) {
+    notSent('the question must be one line of 1 to 2000 characters with no space at either end.');
+  }
   const observed = await discoverRepositoryRoleMetadata(input.transport, input.scope, input.category);
   const discovery = observed.discovery as { peers: Array<{ endpointId: string; workspaceId: string; provider: string }> } | null;
-  requireFact(discovery && discovery.peers.length > 0);
-  const peers = discovery.peers.filter(peer => peer.endpointId !== input.scope.endpointId);
+  requireFact(discovery);
+  // Every endpoint of this workspace is on this device, and HQ refuses a question to the sending device.
+  const isLocal = (peer: { endpointId: string; workspaceId: string }) => peer.endpointId === input.scope.endpointId
+    || peer.workspaceId === input.scope.workspaceId;
+  const peers = discovery.peers.filter(peer => !isLocal(peer));
   const target = input.targetEndpointId
     ? peers.find(peer => peer.endpointId === input.targetEndpointId)
     : peers.sort((left, right) => left.endpointId.localeCompare(right.endpointId))[0];
-  requireFact(target);
+  if (!target) {
+    const otherDevice = 'Repository questions go to an endpoint on another device; `dharma --help` names the route to another agent on this device.';
+    if (input.targetEndpointId === input.scope.endpointId
+      || discovery.peers.some(peer => peer.endpointId === input.targetEndpointId && isLocal(peer))) {
+      notSent(`the target endpoint is in this workspace. ${otherDevice}`);
+    }
+    notSent(`${input.targetEndpointId ? 'the target endpoint does not list' : 'no other endpoint on this repository lists'} `
+      + `category "${input.category}". Run \`dharma repositories role-discover --workspace-id ${input.scope.workspaceId}\` `
+      + `without --category to see the registered categories. ${otherDevice}`);
+  }
   const response = record(await input.transport.signedPost('/agent-fabric/repository-questions', {
     workspaceId: input.scope.workspaceId, repositoryBindingId: input.scope.repositoryBindingId,
     repositoryAgentId: input.scope.repositoryAgentId, targetEndpointId: target.endpointId,
