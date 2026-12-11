@@ -270,6 +270,11 @@ test('the documented AppArmor profile is the file CI installs, and the host requ
     }
     assert.match(text, /any\s+local\s+user\s+or\s+program\s+can\s+run\s+bubblewrap/i, `${path} says anyone can run bubblewrap`);
     assert.match(text, /no\s+capabilities\s+and\s+cannot\s+create\s+user\s+namespaces/, `${path} says what the programs bubblewrap starts are denied`);
+    // Code loaded into bubblewrap itself (LD_PRELOAD, a debugger) keeps bubblewrap's grants; the child profile covers
+    // only the programs bubblewrap starts.
+    assert.doesNotMatch(text, /cannot\s+be\s+used\s+to\s+give\s+another\s+program/, `${path} overstates the child profile`);
+    assert.match(text, /`LD_PRELOAD`/, `${path} says code loaded into bubblewrap keeps its grants`);
+    assert.match(text, /dpkg-statoverride/, `${path} says how to let only the relay's user run bubblewrap`);
     // The profile is the fix only when the probe names it: AppArmor's restriction is the only cause.
     assert.match(text, /neither\s+`max_user_namespaces=0`\s+nor\s+`unprivileged_userns_clone=0`/, `${path} gives the probe's full condition`);
   }

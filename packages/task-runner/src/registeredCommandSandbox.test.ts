@@ -317,7 +317,11 @@ test('the AppArmor user-namespace restriction gets the bwrap-dharma profile fix,
   assert.match(result.fix, /\/etc\/apparmor\.d\/bwrap-dharma/);
   assert.match(result.fix, /sudo apparmor_parser -r \/etc\/apparmor\.d\/bwrap-dharma/);
   assert.doesNotMatch(result.fix, /\/usr\/bin\/bwrap only/, 'any local user can run bubblewrap');
-  assert.match(result.fix, /Any local user can run bubblewrap with it; the programs bubblewrap starts get no capabilities and cannot create user namespaces\./);
+  assert.match(result.fix, /Any local user can run bubblewrap with it\./);
+  // Code a local user loads into bubblewrap itself keeps bubblewrap's grants, so the fix line points at what
+  // the profile allows and does not present the profile as the safe contrast to the system-wide setting.
+  assert.match(result.fix, /Read what the profile allows there first\./);
+  assert.doesNotMatch(result.fix, /lifts the restriction for every program/);
   assert.match(result.fix, /Do not set kernel\.apparmor_restrict_unprivileged_userns=0/);
   // The status schema caps the fix line at 500 characters.
   assert.ok(result.fix.length <= 500, `fix is ${result.fix.length} characters`);
