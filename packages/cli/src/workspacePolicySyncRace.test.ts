@@ -33,7 +33,7 @@ const COMPILED = ['materializeWorkspacePolicy', 'workspaceAuthorizationStatePath
 
 // capabilities: the serverCapabilities value HQ returns. Absent: an older HQ without the field.
 // excludePaths: the evidence paths HQ signs. Absent: the fixed list every other turn signs.
-type Turn = {issuedAt: string; revision?: string; excludePaths?: string[]; unreachable?: boolean; signed?: () => void;
+type Turn = {issuedAt: string; revision?: string; excludePaths?: readonly string[]; unreachable?: boolean; signed?: () => void;
   respond?: Promise<void>; capabilities?: unknown};
 type Hooks = {rename?: (from: string, to: string) => void | Promise<void>; contended?: (lockPath: string) => void;
   probe?: () => Promise<void>; signing?: () => Promise<void>; request?: () => Promise<void>; lock?: (lockPath: string) => Promise<void>;
@@ -89,7 +89,7 @@ async function fixture(t: {after(fn: () => Promise<void>): void}, turns: Turn[],
   };
   const item = {workspaceId: WORKSPACE, organizationId: ORGANIZATION, name: 'demo', path: workspace,
     routeHash: `sha256:${'a'.repeat(64)}`, repositoryRemoteHash: `sha256:${'b'.repeat(64)}`, status: 'active'};
-  const authorization = (issuedAt: string, revision = 'signed-test-policy', excludePaths = ['**/.env', '**/*.key'],
+  const authorization = (issuedAt: string, revision = 'signed-test-policy', excludePaths: readonly string[] = ['**/.env', '**/*.key'],
     expiresAt = new Date(Date.now() + 86_400_000).toISOString()) => {
     const unsigned = {schema: 'dharma.workspace-policy-authorization/v1', organizationId: ORGANIZATION, workspaceId: WORKSPACE,
       policy: {revision, evidence: {automaticDisclosure: {mode: 'customer_authorized_content',
