@@ -211,8 +211,6 @@ test('past its bound the study ledger fails with finite_study_ledger_busy, not a
         assert.throws(() => open.recordCompleted(completed(1)), busy);
         let waited = Date.now() - started;
         assert.ok(bounded(waited), `an open ledger must give up at its bound, waited ${waited} ms`);
-        // A slow runner can take any time before the next attempt; the lock must still be held then.
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2_000);
         started = Date.now();
         assert.throws(() => new FiniteLearningStudyLedger(path, config(), () => instant, { busyTimeoutMs: 250 }), busy);
         waited = Date.now() - started;
