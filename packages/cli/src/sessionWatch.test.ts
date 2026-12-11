@@ -19,14 +19,18 @@ import { frameSessionMessage, sessionMessageFrameKey } from './sessionMessageFra
 import { writeSessionStateFile, sessionStatePath, type LocalSessionAttachment, type SessionMessageTransport,
   type SessionMessagingHost } from './sessionNames.js';
 import {
+  codexQueueArguments,
   createCodexDeliveryPort,
   parseCodexRollout,
+  QUEUED_AFTER_INTERRUPT_HINT,
+  QUEUED_NOT_LOADED_HINT,
   sessionMessageFrameHeaderPrefix,
   sessionWatchCommand,
   watchCodexSessionOnce,
   type CodexDeliveryPort,
   type CodexQueueResult,
 } from './sessionWatch.js';
+import { readSessionWatchStatusRecord, WAKE_CONSENT } from './sessionWatchState.js';
 
 const ORG = 'org-hq';
 const START = Date.parse('2026-11-10T12:00:00.000Z');
@@ -576,4 +580,146 @@ test('watch --dry-run returns the name, thread and wake consent with no device r
     assert.equal(consented.allowWake, true);
     assert.equal(f.codex.calls.length, 0);
   } finally { await f.cleanup(); }
+});
+
+test('an interrupted last turn gets the interrupt hint, not queued_not_loaded; the next prompt releases the message (P2)', async () => {
+  const thread = randomUUID();
+  const interrupted = new Rollout(thread, START).started(START + 1, 't1').user(START + 2, 't1', 'a prompt').aborted(START + 3, 't1');
+  assert.equal(parseCodexRollout(interrupted.text(), thread).lastTurnInterrupted, true);
+  assert.equal(parseCodexRollout(interrupted.started(START + 4, 't2').text(), thread).lastTurnInterrupted, false, 'a new turn is open');
+  assert.equal(parseCodexRollout(interrupted.complete(START + 5, 't2').text(), thread).lastTurnInterrupted, false);
+  const f = await setup(fake => [ok(fake)]);
+  try {
+    const turn = randomUUID();
+    f.codex.rollout_.started(START - 5_000, turn).user(START - 4_900, turn, 'a prompt').aborted(START - 4_000, turn);
+    const message = f.platform.add('after an interrupt');
+    assert.deepEqual(actions(await f.tick()), ['queued']);
+    f.at(30_000);
+    assert.deepEqual(actions(await f.tick()), ['waiting']);
+    f.at(61_000);
+    const held = await f.tick();
+    assert.deepEqual(actions(held), ['queued_after_interrupt']);
+    assert.equal(held.entries[0]!.hint, QUEUED_AFTER_INTERRUPT_HINT);
+    assert.match(QUEUED_AFTER_INTERRUPT_HINT, /Send any prompt in that thread/);
+    assert.equal((await readSessionDeliveryReceipt(f.home, message.messageId))?.queuedNotLoadedAt, null,
+      'not recorded as not loaded: the thread may be open');
+    f.codex.drain(START + 70_000);
+    f.at(72_000);
+    assert.deepEqual(actions(await f.tick()), ['reported']);
+    assert.equal(f.codex.calls.length, 1, 'never re-queued');
+  } finally { await f.cleanup(); }
+  const idle = await setup(fake => [ok(fake)]);
+  try {
+    idle.platform.add('nobody loaded it');
+    await idle.tick();
+    idle.at(61_000);
+    const result = await idle.tick();
+    assert.deepEqual(actions(result), ['queued_not_loaded']);
+    assert.equal(result.entries[0]!.hint, QUEUED_NOT_LOADED_HINT);
+  } finally { await idle.cleanup(); }
+});
+
+test('the codex queue call is exact and never carries --no-daemon (codex 0.174.0 refuses it)', async () => {
+  const thread = randomUUID();
+  assert.deepEqual(codexQueueArguments({ file: '/opt/codex', args: [] }, thread, 'frame'), ['queue', '--thread', thread, '--message', 'frame']);
+  assert.deepEqual(codexQueueArguments({ file: process.execPath, args: ['/opt/codex.js'] }, thread, 'frame'),
+    ['/opt/codex.js', 'queue', '--thread', thread, '--message', 'frame']);
+  assert.throws(() => codexQueueArguments({ file: 'codex', args: ['--no-daemon'] }, thread, 'x'), /codex_queue_no_daemon_refused/);
+  const f = await setup(fake => [ok(fake)]);
+  try {
+    let transports = 0;
+    const host: SessionMessagingHost = { ...f.host, transport: async () => { transports += 1; return f.platform.transport(); } };
+    await assert.rejects(sessionWatchCommand(new Map<string, string | boolean>([['provider', 'codex'], ['allow-wake', true], ['once', true],
+      ['codex-command', '--no-daemon']]), host, () => f.codex), /codex_queue_no_daemon_refused/);
+    assert.equal(transports, 0, 'refused before any network call');
+  } finally { await f.cleanup(); }
+});
+
+test('receive-only (no wake consent): it polls and verifies, never runs codex queue and leaves the message queued for msg inbox', async () => {
+  const f = await setup(fake => [ok(fake)]);
+  try {
+    const message = f.platform.add('no wake');
+    const run = (entries: Array<[string, string | boolean]>) => sessionWatchCommand(new Map(entries), f.host, () => f.codex);
+    await assert.rejects(run([['provider', 'codex'], ['receive-only', true], ['allow-wake', true], ['once', true]]),
+      /session_watch_options_invalid/);
+    const result = await run([['provider', 'codex'], ['receive-only', true], ['once', true]]);
+    assert.equal(result.mode, 'receive_only');
+    assert.deepEqual(result.waiting, [message.messageId]);
+    assert.deepEqual(result.entries, []);
+    assert.match(String(result.consent), /msg inbox --name ef/);
+    assert.equal(f.codex.calls.length, 0, 'no codex queue call, so no turn is started');
+    assert.deepEqual(f.platform.messages.get(message.messageId)!.delivery, { state: 'queued' });
+    assert.deepEqual(f.platform.reports, []);
+    const plan = await run([['provider', 'codex'], ['receive-only', true], ['dry-run', true]]);
+    assert.equal(plan.mode, 'receive_only');
+    assert.equal(plan.wakeConsentRecorded, false);
+  } finally { await f.cleanup(); }
+});
+
+const consented = (attachment: LocalSessionAttachment): LocalSessionAttachment =>
+  ({ ...attachment, wake: { consentedAt: new Date(START).toISOString(), consent: WAKE_CONSENT } });
+/** On POSIX the supervisor is the parent; on Windows it is any live process. */
+const supervisorPid = () => String(process.platform === 'win32' ? process.pid : process.ppid);
+
+test('a relay-started watcher may wake only with the consent recorded at attach time', async () => {
+  const f = await setup(fake => [ok(fake)]);
+  try {
+    const run = (entries: Array<[string, string | boolean]>, signal?: AbortSignal) =>
+      sessionWatchCommand(new Map(entries), f.host, () => f.codex, signal);
+    await assert.rejects(run([['provider', 'codex'], ['name', 'ef'], ['allow-wake', true], ['supervisor-pid', supervisorPid()]]),
+      /session_watch_wake_consent_required/, 'the flag alone is not consent for a relay-started watcher');
+    for (const entries of [
+      [['provider', 'codex'], ['allow-wake', true], ['supervisor-pid', supervisorPid()]],
+      [['provider', 'codex'], ['name', 'ef'], ['allow-wake', true], ['once', true], ['supervisor-pid', supervisorPid()]],
+      [['provider', 'codex'], ['name', 'ef'], ['allow-wake', true], ['supervisor-pid', '0']],
+    ] as Array<Array<[string, string | boolean]>>) {
+      await assert.rejects(run(entries), /session_watch_options_invalid/, JSON.stringify(entries));
+    }
+    assert.equal(f.codex.calls.length, 0);
+    // The supervisor is gone (an orphaned watcher): it ends before any poll or queue call.
+    await writeSessionStateFile(sessionStatePath(f.home, 'attachments', 'ef.json'), consented(f.attachment));
+    f.platform.add('never delivered by an orphan');
+    const orphan = await run([['provider', 'codex'], ['name', 'ef'], ['allow-wake', true], ['supervisor-pid', '2147483646']]);
+    assert.equal(orphan.reason, 'supervisor_gone');
+    assert.equal(f.codex.calls.length, 0);
+  } finally { await f.cleanup(); }
+});
+
+async function until(check: () => Promise<boolean>, ms = 10_000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { if (await check()) return; await new Promise(done => setTimeout(done, 25)); }
+  assert.fail('condition not reached in time');
+}
+
+test('a running watcher holds its name lock for life, records its last delivery and stops when its attachment changes', async () => {
+  const f = await setup(fake => [ok(fake)]);
+  const controller = new AbortController();
+  try {
+    await writeSessionStateFile(sessionStatePath(f.home, 'attachments', 'ef.json'), consented(f.attachment));
+    const message = f.platform.add('looped');
+    const loop = sessionWatchCommand(new Map<string, string | boolean>([['provider', 'codex'], ['name', 'ef'], ['allow-wake', true],
+      ['interval-ms', '1000'], ['supervisor-pid', supervisorPid()]]), f.host, () => f.codex, controller.signal);
+    await until(async () => (await readSessionWatchStatusRecord(f.home, 'ef'))?.lastTickAt != null);
+    assert.equal(f.codex.calls.length, 1);
+    // A second watcher for the name, looping or --once, is refused while this one runs.
+    await assert.rejects(sessionWatchCommand(new Map<string, string | boolean>([['provider', 'codex'], ['allow-wake', true], ['once', true]]),
+      f.host, () => f.codex), /session_watch_already_running/);
+    await assert.rejects(sessionWatchCommand(new Map<string, string | boolean>([['provider', 'codex'], ['allow-wake', true]]),
+      f.host, () => f.codex), /session_watch_already_running/);
+    f.codex.drain(START + 1_000);
+    f.at(2_000);
+    await until(async () => (await readSessionWatchStatusRecord(f.home, 'ef'))?.lastDelivery?.messageId === message.messageId);
+    const status = await readSessionWatchStatusRecord(f.home, 'ef');
+    assert.equal(status?.mode, 'wake');
+    assert.equal(status?.pid, process.pid);
+    assert.equal(status?.lastDelivery?.outcome, 'processed');
+    assert.equal(f.platform.reports.length, 1);
+    // Attaching again without --allow-wake withdraws the consent: the running wake watcher ends at its next pass.
+    await writeSessionStateFile(sessionStatePath(f.home, 'attachments', 'ef.json'), { ...f.attachment, revision: 2 });
+    const result = await loop;
+    assert.equal(result.reason, 'attachment_changed');
+    assert.equal(f.codex.calls.length, 1, 'exactly one codex queue call');
+    f.at(9_000);
+    assert.deepEqual(actions(await f.tick()), [], 'the lock is released when the loop ends');
+  } finally { controller.abort(); await f.cleanup(); }
 });
