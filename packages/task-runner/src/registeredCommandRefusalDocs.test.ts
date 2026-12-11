@@ -4,9 +4,11 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
-// The runner and the relay refuse every task that names registered commands.
-// Text that tells a reader or a dispatching agent to fill in commands, or that
-// says remote tasks run registered commands, must say so too.
+// The runner and the relay refuse every task that names registered commands
+// unless the command sandbox is usable and the task's network is deny. Text
+// that tells a reader or a dispatching agent to fill in commands, or that says
+// remote tasks run registered commands, must say so too, and must not say the
+// path is inactive once the sandbox exists.
 
 const REFUSAL_CODE = 'registered_commands_refused';
 
@@ -44,8 +46,10 @@ test('the plugin skill tells dispatching agents to leave command fields empty wh
   }
 });
 
-test('docs/06 marks default command authority and the command policy as not active in this release', () => {
+test('docs/06 ties default command authority and the command policy to the command sandbox', () => {
   const doc = read('docs/06-task-execution-and-a2a.md');
+  assert.doesNotMatch(doc, /not active in this release|Until command isolation exists|isolation work will re-enable/,
+    'docs/06 still says the command path is inactive although commands run inside the sandbox');
   assert.doesNotMatch(section(doc, '## Default authority'), /^- run approved repository commands;$/m,
     'Default authority still lists running approved repository commands as active');
   assert.ok(section(doc, '## Command policy').includes(REFUSAL_CODE),
@@ -56,4 +60,16 @@ test('the root README security boundary does not say remote tasks run registered
   const boundary = section(read('README.md'), '## Security boundary');
   assert.doesNotMatch(boundary, /remote tasks use isolated worktrees and registered commands;/);
   assert.ok(boundary.includes(REFUSAL_CODE), `the security boundary must name ${REFUSAL_CODE}`);
+});
+
+// allowedCommandArgv: [] removes only Claude's Bash tools. Codex keeps its own
+// shell under its own sandbox setting, so no text may say that the provider as
+// such gets no command tools or cannot run commands during its turn.
+test('the docs do not claim that every provider loses command tools for command tasks', () => {
+  for (const path of ['docs/06-task-execution-and-a2a.md', 'docs/10-security-privacy-and-threat-model.md', 'packages/task-runner/README.md']) {
+    const text = read(path).replace(/\s+/g, ' ');
+    assert.doesNotMatch(text, /[Tt]he provider gets no command tools/, `${path} says every provider gets no command tools`);
+    assert.doesNotMatch(text, /cannot run unsandboxed during the provider's turn/, `${path} says no command can run during the provider's turn`);
+    assert.match(text, /Codex keeps its own shell/, `${path} must say that Codex keeps its own shell`);
+  }
 });
