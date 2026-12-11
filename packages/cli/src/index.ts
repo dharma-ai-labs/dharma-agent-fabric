@@ -136,9 +136,12 @@ import { retainNamedSessionRepositoryState } from './namedSessionRepositoryState
 import { codexTaskExportUpload, syncNamedSessionTaskExports } from './namedSessionTaskExportSync.js';
 import type { RepositoryPackageSnapshot } from './repositoryPackage.js';
 import { readNamedSessionPackageContent, readNamedSessionRepositoryContext, verifyNamedSessionVisibleSkill } from './namedSessionPackageGate.js';
-import { sessionNamesCommand, type SessionMessagingHost } from './sessionNames.js';
+import { listSessionAttachments, readSessionDirectory, sessionNamesCommand, type SessionMessagingHost } from './sessionNames.js';
 import { readSessionMessageStdin, sessionMessageCommand } from './sessionMessageCommands.js';
 import { sessionWatchCommand } from './sessionWatch.js';
+import { codexQueueWatcherView, writeSessionWatchRecord } from './sessionWatchState.js';
+import { codexQueueWatchPlan, relayVerifiedCodexPath, startCodexQueueWatcherProcess, superviseCodexQueueWatchers,
+  type CodexQueueWatchPlan } from './codexQueueWatchers.js';
 import { claudeHookCommand, readHookStdin } from './claudeSessionHook.js';
 import { openCodexAppServerTransport } from '@dharma-ai-labs/agent-fabric-provider-adapters/experimental/codex-transport';
 import { readCodexPublicContext } from '@dharma-ai-labs/agent-fabric-provider-adapters/experimental/codex-session';
@@ -2638,7 +2641,10 @@ async function relaySupervise(flags: Map<string, string | boolean>): Promise<Out
     services.push(standard);
     const sessions = policyPath ? superviseNamedSessions(controller.signal) : Promise.resolve();
     services.push(sessions);
-    const [demoResult, standardResult] = await Promise.all([demo, standard, sessions]);
+    // One `sessions watch` per codex_queue name attached on this device: automatic receive needs no manual step.
+    const codexWatchers = policyPath ? superviseRelayCodexQueueWatchers(controller.signal) : Promise.resolve();
+    services.push(codexWatchers);
+    const [demoResult, standardResult] = await Promise.all([demo, standard, sessions, codexWatchers]);
     return { ok: true, stopped: true, ...standardResult, demo: demoResult };
   } finally {
     controller.abort();
@@ -2656,6 +2662,39 @@ async function relaySupervise(flags: Map<string, string | boolean>): Promise<Out
     if (binding?.pid === process.pid) await rm(bindingPath, { force: true });
     await releaseLease();
   }
+}
+
+/** The relay supervisor's codex_queue watchers. The platform directory is read at most once a minute, and only while a
+ * codex_queue name is attached here; when it cannot be read, the local attachments decide, and a definitive 401 or 403
+ * (a revoked device) stops every watcher. */
+async function superviseRelayCodexQueueWatchers(signal: AbortSignal) {
+  let directory: { at: number; states: Map<string, string> | null; revoked: boolean } | null = null;
+  const plan = async (): Promise<CodexQueueWatchPlan> => {
+    const config = await readDeviceConfig();
+    const attachments = (await listSessionAttachments(dharmaHome())).filter(item => item.delivery === 'codex_queue');
+    const device = config ? { organizationId: config.organizationId, deviceId: config.deviceId } : null;
+    if (!device || !attachments.length) return codexQueueWatchPlan({ attachments, device, directory: null });
+    if (!directory || Date.now() - directory.at >= 60_000) {
+      try {
+        const rows = await readSessionDirectory(await client());
+        directory = { at: Date.now(), states: new Map(rows.map(row => [row.name, row.state])), revoked: false };
+      } catch (error) {
+        const failure = error as { status?: unknown; definitive?: unknown } | null;
+        directory = { at: Date.now(), states: directory?.states ?? null,
+          revoked: failure?.definitive === true && (failure.status === 401 || failure.status === 403) };
+      }
+    }
+    return codexQueueWatchPlan({ attachments, device, directory: directory.states, revoked: directory.revoked });
+  };
+  const home = dharmaHome();
+  await superviseCodexQueueWatchers({ signal, plan,
+    start: async target => startCodexQueueWatcherProcess({ execPath: process.execPath, entry: fileURLToPath(import.meta.url),
+      target, codexCommand: await relayVerifiedCodexPath(), supervisorPid: process.pid, env: relayChildEnvironment(), home }),
+    record: async (name, value) => {
+      const at = new Date().toISOString();
+      await writeSessionWatchRecord(home, name, 'supervisor', { schema: 'dharma.session-watch-supervisor/v1', name, ...value,
+        supervisorPid: process.pid, since: at, updatedAt: at });
+    } });
 }
 
 async function superviseNamedSessions(signal: AbortSignal) {
@@ -10915,6 +10954,13 @@ export async function run(argv: string[], captureContext?: AssignedCaptureComman
       const config = JSON.parse(await readFile(configPath(), 'utf8')) as DeviceConfig;
       const status: Record<string, unknown> = { version: VERSION, enrolled: true, relay, supervisor, autostart, reconnect,
         ...(recentRelayFailures.length ? { recentRelayFailures } : {}) };
+      // Each codex_queue name attached here: its relay watcher's state, wake mode and last delivery.
+      try {
+        const attachments = (await listSessionAttachments(dharmaHome())).filter(item => item.delivery === 'codex_queue');
+        if (attachments.length) {
+          status.sessionWatchers = await Promise.all(attachments.map(item => codexQueueWatcherView(dharmaHome(), item)));
+        }
+      } catch { status.sessionWatchers = { state: 'unavailable' }; }
       if (flags.has('verbose') || flags.has('diagnostic')) {
         const relayPid = await readFile(resolve(dharmaHome(), 'relay', 'relay.pid'), 'utf8')
           .then(value => Number(value.trim())).catch(() => 0);
