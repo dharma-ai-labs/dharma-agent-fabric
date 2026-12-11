@@ -54,7 +54,8 @@ import { currentRepositoryRelayFailure, repositoryRelayObservationReady, runRegi
   selectRepositoryRelayRegistrations, serializeRelayWork, waitForRelayRefresh,
   repositoryRelayFailureReceipt, repositoryRelayTimestampMs, retrySigningControlBusy, withRepositoryRelayStage,
   appendRepositoryRelayFailureHistory, currentRepositoryRelayFailureHistory, recentRepositoryRelayFailure,
-  isolateRelayEvidenceStage, type RepositoryRelayFailureHistory, type RepositoryRelayObservation } from './repositoryRelaySupervisor.js';
+  isolateRelayEvidenceStage, REPOSITORY_RELAY_FAILURE_CODES, repositoryRelayFailureRemedy,
+  type RepositoryRelayFailureHistory, type RepositoryRelayObservation } from './repositoryRelaySupervisor.js';
 import { relayOpenFailureRemedyForHost } from './relayOpenFailure.js';
 import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, discardUnfinishedRelayStartup, enableRelayAutostart, inspectOwnedRelayAutostart, relayAutostartStatus, relayAutostartTelemetry, startRelayAutostart, startupPreflightFailure, stopRelayAutostart, type RelayAutostartState } from './relayAutostart.js';
 import { runOwnedContainerEntrypoint, inspectOwnedContainerStartup, readContainerProcessIdentity } from './containerRelayLifecycle.js';
@@ -6790,8 +6791,28 @@ async function renewWorkspacePolicyAuthorizationForRelay(policyPath: string, wor
   try {
     return (await refreshVerifiedWorkspacePolicyWithServerCapabilities(policyPath, workspaceId, fabric, expired)).policy;
   } catch (error) {
-    if ((error as Error | undefined)?.message === 'workspace_policy_authorization_renewal_scope_changed') throw error;
+    // A typed failure, such as a scope change or a device signing lock failure, keeps its own code and retry.
+    if (REPOSITORY_RELAY_FAILURE_CODES.has(String((error as Error | undefined)?.message))) throw error;
     throw new Error('workspace_policy_authorization_renewal_failed', { cause: error });
+  }
+}
+
+// One minute's policy refresh in a running relay loop. A failed refresh is reported and
+// tried again the next minute while the held authorization is still current. Once it is
+// not, the loop stops here instead of running on it; the supervisor restarts the loop
+// with backoff and the start renews the authorization before any work.
+async function refreshRunningRelayWorkspacePolicy(input: { fabric: AgentFabricClient; workspace: WorkspaceRecord;
+  policyPath: string; held: OrganizationPolicy }): Promise<{ policy: OrganizationPolicy; fresh: boolean }> {
+  try {
+    await syncWorkspacePolicy(input.fabric, input.workspace, input.held.revision, true);
+    return { policy: await loadVerifiedWorkspacePolicy(input.policyPath, input.workspace.workspaceId), fresh: true };
+  } catch (error) {
+    process.stderr.write(`${JSON.stringify({ event: 'relay_policy_refresh_failed', workspaceId: input.workspace.workspaceId })}\n`);
+    const policy = await withRepositoryRelayStage('policy_verification', () =>
+      loadVerifiedWorkspacePolicy(input.policyPath, input.workspace.workspaceId).catch(() => {
+        throw new Error('workspace_policy_authorization_renewal_failed', { cause: error });
+      }));
+    return { policy, fresh: false };
   }
 }
 
@@ -10295,22 +10316,8 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
       if (stopping) break;
       await consumeSourceScan();
       if (Date.now() >= nextPolicyRefreshAt) {
-        try {
-          await syncWorkspacePolicy(fabric, canonicalWorkspace, policy.revision, true);
-          policy = await loadVerifiedWorkspacePolicy(policyPath, canonicalWorkspace.workspaceId);
-          evidencePolicyFresh = true;
-        } catch (error) {
-          evidencePolicyFresh = false;
-          process.stderr.write(`${JSON.stringify({ event: 'relay_policy_refresh_failed',
-            workspaceId: canonicalWorkspace.workspaceId })}\n`);
-          // The next minute tries again. Once the held authorization is no longer current, the
-          // loop ends here instead of running on it; the supervisor restarts it with backoff and
-          // the start renews the authorization before any work.
-          policy = await withRepositoryRelayStage('policy_verification', () =>
-            loadVerifiedWorkspacePolicy(policyPath, canonicalWorkspace.workspaceId).catch(() => {
-              throw new Error('workspace_policy_authorization_renewal_failed', { cause: error });
-            }));
-        }
+        ({ policy, fresh: evidencePolicyFresh } = await refreshRunningRelayWorkspacePolicy({
+          fabric, workspace: canonicalWorkspace, policyPath, held: policy }));
         nextPolicyRefreshAt = Date.now() + 60_000;
       }
       if (canonicalWorkspace.accessMode !== 'knowledge_only' && !sourceScanFlight
@@ -10893,7 +10900,8 @@ export async function run(argv: string[], captureContext?: AssignedCaptureComman
       : new Map<string, RepositoryRelayFailureHistory>();
     const recentRelayFailures = [...failureHistories].flatMap(([workspaceId, history]) => {
       const recent = recentRepositoryRelayFailure(history);
-      return recent ? [{ workspaceId, ...recent }] : [];
+      const remedy = repositoryRelayFailureRemedy(recent?.latest.failureCode, workspaceId);
+      return recent ? [{ workspaceId, ...recent, ...(remedy ? { remedy } : {}) }] : [];
     }).sort((a, b) => Date.parse(b.latest.at) - Date.parse(a.latest.at) || a.workspaceId.localeCompare(b.workspaceId));
     const reconnect = {
       state: relay !== 'running' ? (supervisor === 'running' ? (lastFailure ? 'failing' : 'restarting') : 'stopped')
