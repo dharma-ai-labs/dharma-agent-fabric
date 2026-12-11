@@ -90,5 +90,5 @@ test('maintainer text lives in the maintainer guide, not in the listing', () => 
   const guide = read(MAINTAINER_GUIDE);
   assert.match(guide, /^## Source parity$/m);
   assert.match(guide, /npm run plugin:skills:check/);
-  assert.match(guide, /Claude\/Grok `1\.0\.10`; Codex remains `0\.1\.1`/);
+  assert.match(guide, /Claude\/Grok `1\.0\.11`; Codex is `0\.1\.2`/);
 });
