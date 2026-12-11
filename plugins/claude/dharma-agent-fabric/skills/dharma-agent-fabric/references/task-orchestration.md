@@ -19,7 +19,7 @@ A task must state:
 - execution and billing mode;
 - maximum Dharma cost.
 
-Leave approved command names (`authority.commandIds`) and acceptance commands (`acceptanceCommandIds`) empty. In this release the local relay refuses any task that names registered commands, until command isolation exists: it posts one terminal `failed` event with the code `registered_commands_refused`, and nothing in the task runs.
+Leave approved command names (`authority.commandIds`) and acceptance commands (`acceptanceCommandIds`) empty unless the target device's local relay runs registered commands inside a usable operating-system command sandbox and the task's network is `deny`. Otherwise the local relay refuses any task that names registered commands: it posts one terminal `failed` event with the code `registered_commands_refused`, and nothing in the task runs.
 
 Default Git authority is `task_branch`. Never assume merge or deployment authority.
 
