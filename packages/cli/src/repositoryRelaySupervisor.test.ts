@@ -395,6 +395,47 @@ test('the relay connect timeout reaches the observation and the failure history'
     errorCode: 'relay_connect_timeout' }]);
 });
 
+// A workspace policy authorization the relay could not renew names itself in status, and never its cause.
+test('a workspace policy authorization renewal failure reaches the observation and the failure history', async () => {
+  for (const code of ['workspace_policy_authorization_renewal_failed', 'workspace_policy_authorization_renewal_scope_changed']) {
+    const events = await observedEvents(() => new Error(code, { cause: Error('private server text') }));
+    assert.deepEqual(events.map(event => (event as { failureCode?: string }).failureCode), [code]);
+    assert.doesNotMatch(JSON.stringify(events), /private/);
+    const record = historyOf(events as Record<string, unknown>[]) as { entries: unknown[] };
+    assert.deepEqual(record.entries, [{ at: new Date(1_790_000_000_000).toISOString(), stage: 'task_poll', failureCode: code }]);
+  }
+  // A renewal HQ refused keeps the refusal's safe class, so a revoked device reads differently from an outage.
+  const refused = () => new Error('workspace_policy_authorization_renewal_failed', { cause: Object.assign(
+    Error('device_revoked: private server text'), { status: 403, serverCode: 'device_revoked' }) });
+  const events = await observedEvents(refused);
+  assert.deepEqual(events.map(({ at: _at, ...event }: any) => event), [{ workspaceId: 'a', code: 'repository_relay_failed',
+    stage: 'task_poll', category: 'unexpected', failureCode: 'workspace_policy_authorization_renewal_failed',
+    httpStatus: 403, errorCode: 'device_revoked' }]);
+  assert.doesNotMatch(JSON.stringify(events), /private/);
+  assert.deepEqual((historyOf(events as Record<string, unknown>[]) as { entries: unknown[] }).entries, [{
+    at: new Date(1_790_000_000_000).toISOString(), stage: 'task_poll', failureCode: 'workspace_policy_authorization_renewal_failed',
+    httpStatus: 403, errorCode: 'device_revoked' }]);
+});
+
+test('a renewal that keeps failing backs its retry off to ten minutes after five in a row', async () => {
+  for (const code of ['workspace_policy_authorization_renewal_failed', 'workspace_policy_authorization_renewal_scope_changed']) {
+    const gaps = await failedSessionOpenStarts(() => Error(code), 7);
+    assert.equal(gaps.length, 7);
+    for (const gap of gaps.slice(0, 4)) assert.ok(gap <= 60_000, `${code}: short retry before the fifth failure: ${gaps}`);
+    for (const gap of gaps.slice(4)) assert.ok(gap >= 600_000 && gap <= 620_000, `${code}: ten-minute retry after five: ${gaps}`);
+  }
+});
+
+test('status names the next step for a renewal failure, and only for one', () => {
+  const workspaceId = '00000005-1111-4111-8111-111111111111';
+  const sync = `dharma workspace sync ${workspaceId} --policy-revision <revision> --apply`;
+  assert.ok(supervisor.repositoryRelayFailureRemedy('workspace_policy_authorization_renewal_scope_changed', workspaceId)?.endsWith(sync));
+  assert.ok(supervisor.repositoryRelayFailureRemedy('workspace_policy_authorization_renewal_failed', workspaceId)?.endsWith(sync));
+  for (const code of [undefined, 'connection_anchor_busy', 'private text']) {
+    assert.equal(supervisor.repositoryRelayFailureRemedy(code, workspaceId), undefined);
+  }
+});
+
 test('unsafe status and code values are dropped, and free text never becomes a code', async () => {
   for (const error of [Error('plain_lowercase_words'), Error('sk_live_token_value'),
     Object.assign(Error('x'), { code: 'C:/Users/someone/.secret' }), Object.assign(Error('x'), { code: 'has space' }),
