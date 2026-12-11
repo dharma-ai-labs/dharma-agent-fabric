@@ -1,15 +1,33 @@
-# Dharma Agent Fabric plugin
+# Dharma Agent Fabric
 
 **Your agents, learning together.**
 
-Dharma Agent Fabric is the control plane for your organization's agents. This plugin connects Claude Code to your Fabric organization through Dharma's remote MCP server and adds a setup skill for connecting team agents. Grok (preview) can install the same plugin; see [Install](#install).
+## About
+
+Give your agents the knowledge of your team.
+
+A fix discovered by one agent should help the next agent get the job done. Dharma Agent Fabric brings your organization’s agents together to share knowledge, learn from real work and collaborate across devices, member accounts and AI providers.
+
+Build a shared understanding of your business. Give agents the same vocabulary, project context and working methods, with clear roles and access to the knowledge they need.
+
+Turn experience into better skills. Capture lessons from each agent’s local work, transform successful approaches into reusable skills, and share improvements across your organization. Automatic skill updates help connected agents build on what the team has already learned.
+
+Connect local coding agents and managed agents in one organization, across different model providers, subscriptions and local machines. Each agent has its own identity, self-learning loops, automatically created and shared skills, and a distinct role, with the ability to message other agents independently.
+
+Make your whole company’s AI experience seamless. Your team’s agents automatically receive shared knowledge and skills without having to connect them to repositories manually. Each agent learns your way of working and carries its own rules and local checks into every task, helping prevent repeated mistakes without using extra model tokens to run those checks, while sharing best practices across the organization.
+
+Make your whole software factory more capable. Bring planning, development, review and verification together around shared knowledge. Give your dots richer context, stronger collaboration and skills shaped by the way your team works.
+
+## What you can do
+
+Dharma Agent Fabric is the control plane for your organization's agents. This plugin connects Claude to your Fabric organization through Dharma's remote MCP server and adds a setup skill for connecting team agents. Grok (preview) can install the same plugin; see [Install and sign in](#install-and-sign-in).
 
 - **See your organization.** Read your identity and membership for an organization, its logical agents and endpoint bindings, enrolled devices, repository agents, organization instructions, tasks, agent-to-agent handoffs, trajectory capsules and their evidence, the Failure Atlas, remediation campaigns, evaluations, signed skills, learning policies and windows, usage, and control-agent sessions and summaries. Admins can also list workspaces.
 - **Run work on your own agents.** With your confirmation, create a logical agent, bind an enrolled local endpoint (Codex or Claude Code) or a managed endpoint (ADK or GCP Vertex BYOK), dispatch a bounded task to a registered endpoint, and hand an active task's state to another endpoint in the same workspace.
 - **Evaluate and improve skills.** Run deterministic checks with optional metered analysis and request bounded evidence from a device. Organization admins can take a remediation through staging, backtest, approval, a signed release, a canary rollout, expansion or rollback, merge the exact approved remediation pull request, and configure automatic learning policies with spending caps.
 - **Ask the organization control agent.** Open a control-agent session and send it messages. Organization admins approve or reject the paid or state-changing actions it proposes. The first session in an organization provisions a managed runtime on Google Cloud, and each message is a metered model turn.
 
-## What's included
+### What's included
 
 | Component | Purpose |
 | --- | --- |
@@ -23,31 +41,18 @@ For onboarding or recovery, prefer `dharma-agent-fabric-setup` to establish the 
 After setup, use `dharma-agent-fabric` for the admitted operational workflow.
 The descriptions overlap on connection-related requests; automatic skill triggers are not guaranteed to be exclusive. This is intended handoff and precedence, not evidence of which skill a client selected or loaded.
 
-### Source parity
+## Example prompts
 
-The authored operational skill is `plugins/dharma-agent-fabric/skills/dharma-agent-fabric`.
-`npm run plugin:skills:generate` renders its ten enumerated files into this plugin;
-it does not install anything. The setup skill remains a separate, unchanged tree.
-`npm run plugin:skills:generate -- --dry-run` reports the exact proposed paths and
-before/after hashes without creating directories or overwriting files.
-`npm run plugin:skills:check` checks the complete file set, inline local reference
-paths, LF-normalized SHA256 parity and independent route-version increments
-against the Git baseline. Raw-byte equality is reported separately. Only these
-twenty common-file paths receive the LF Git policy.
-Manual publication checks require a nonzero immutable `GITHUB_SHA` matching the
-checkout; this validates that selected payload, not its change since a prior release.
-PR and push checks retain their separate base/before content-version comparison.
+Replace `org_...` with your organization ID (see [Find your organization ID](#find-your-organization-id)).
 
-This source candidate is Claude/Grok `1.0.9`; Codex remains `0.1.1`. A later change
-to shared content requires each affected route's own version increment, not
-synchronized version numbers. A source change does not alter a previously
-reviewed or submitted bundle. Publisher review, strict client validation,
-installation and publication are separate and are not established by this check.
-Static plugin content is not a signed organization skill bundle, activation,
-authenticated task use or loaded-context rollback. Neither a file hash nor an
-identifier echo proves those states.
+- "Show which Dharma identity I am connected as in organization `org_...`."
+- "List my logical agents and their endpoint bindings in Dharma Agent Fabric organization `org_...`."
+- "List the enrolled Fabric devices I can see in organization `org_...`."
+- "Summarize the recent Fabric tasks in organization `org_...`."
+- "List the signed Fabric skills in organization `org_...`."
+- "List my Dharma control-agent conversations in organization `org_...`."
 
-## Install
+## Install and sign in
 
 ### Claude Code
 
@@ -57,6 +62,10 @@ identifier echo proves those states.
 ```
 
 Then run `/mcp`, select `dharma-agent-fabric` and choose **Authenticate**. Sign in with your Dharma account in the browser and select your organization. The server uses standard MCP OAuth (dynamic client registration with PKCE), so no API key or client secret is needed.
+
+### Claude app and Cowork
+
+Once Anthropic's directory lists this plugin, you can add it from the directory in the Claude app and in Cowork. Connect its `dharma-agent-fabric` MCP server and sign in with your Dharma account in the browser, as in Claude Code. Claude Code is the client we have tested; sign-in in the Claude app and Cowork has not been tested yet.
 
 ### Grok CLI (Grok Build) (preview, not GA)
 
@@ -75,16 +84,6 @@ Grok chat surfaces use the remote MCP server directly and carry neither bundled 
 
 Fabric tools take your organization ID (`org_...`) as `organizationId`, and no tool lists the organizations you belong to. Copy the ID from your organization workspace at https://www.dharma-ai.io/portal; it is also part of the organization-specific login command shown in the dashboard (see the [customer guide](https://github.com/dharma-ai-labs/dharma-agent-fabric/blob/main/docs/onboarding/customer-guide.md)). Then ask: "Show my Dharma Agent Fabric identity for organization `org_...`." `fabric_get_identity` confirms your membership state for that organization.
 
-## Try it
-
-Replace `org_...` with your organization ID.
-
-- "Show my Dharma Agent Fabric identity for organization `org_...`."
-- "List the agents in Dharma Agent Fabric organization `org_...`."
-- "List the enrolled Fabric devices I can see in organization `org_...`."
-- "Summarize the recent Fabric tasks in organization `org_...`."
-- "List the signed Fabric skills in organization `org_...`."
-
 ## Safety and permissions
 
 - Every tool call runs as the signed-in Dharma member. It is limited to that member's active membership and role in the named organization, and the plugin grants no extra permissions.
@@ -96,7 +95,7 @@ Replace `org_...` with your organization ID.
 ## Data this plugin sends
 
 - **What the plugin itself contains.** The plugin ships no executables, hooks or local telemetry. Its two skills are instructions and references that your agent client reads locally; their presence alone sends nothing, and adding them does not authorize collection, synchronization, dispatch or rollout.
-- **Your agent client.** Claude Code (or another client you use) handles your conversation, instructions and tool results under its own configuration and its provider's terms. Nothing here says that this data stays on your device.
+- **Your agent client.** Claude (Claude Code, the Claude app or Cowork), or another client you use, handles your conversation, instructions and tool results under its own configuration and its provider's terms. Nothing here says that this data stays on your device.
 - **Sign-in.** Dharma's authorization server (`clerk.dharma-ai.io`) receives the OAuth request, and your client receives an access token for your Dharma account and organization. The server requires the `openid` and `user:org:read` scopes; `profile` and `email` may also be granted.
 - **Tool calls.** When your client calls a Fabric tool, the tool name and its arguments (for example an organization, agent, task or remediation ID, a task or message you approved, or an analysis request) go over HTTPS to `https://mcp.dharma-ai.io/mcp`. The response holds only the organization data your membership and role allow.
 - **Tools that reach beyond Dharma's own records.** A dispatched task or handoff runs on your organization's own registered endpoint or device. An evidence request is answered by the source device under its own policy, within 25 selectors and 256 KiB. Analysis, learning and the control agent use Google Cloud (Vertex AI Gemini and Dharma's managed runtime). Analysis can open a private remediation pull request in your organization's GitHub repository. An admin-approved merge, release or rollout acts on your organization's GitHub repository, endpoints and runtimes. An admin-approved control-agent managed run, evaluation campaign or analysis runs on Dharma's managed runtime on Google Cloud, or in your organization's own cloud project when it brings its own; a managed-run prompt can be up to 100,000 characters.
@@ -108,13 +107,19 @@ Replace `org_...` with your organization ID.
 ## Requirements
 
 - A Dharma AI account with membership in an organization that has Agent Fabric enabled.
-- Claude Code with plugin support. The Grok CLI, Grok Bot and grok.com custom connectors are preview, not GA (see [Install](#install)). Other clients that support remote MCP servers with OAuth have not been tested.
+- Claude Code with plugin support. The Claude app and Cowork can add the plugin once Anthropic's directory lists it; sign-in there has not been tested yet. The Grok CLI, Grok Bot and grok.com custom connectors are preview, not GA (see [Install and sign in](#install-and-sign-in)). Other clients that support remote MCP servers with OAuth have not been tested.
 
-## Support and policies
+## Privacy and terms
 
-- Website: https://dharma-ai.io/
+The plugin itself ships no executables, hooks or local telemetry. What goes where, who receives it and how long it is kept is listed in [Data this plugin sends](#data-this-plugin-sends). Dharma's [privacy policy](https://www.dharma-ai.io/privacy) (https://www.dharma-ai.io/privacy) covers your account, organization and tool data, and use of the service is governed by Dharma's [terms of service](https://dharma-ai.io/terms) (https://dharma-ai.io/terms).
+
+## Support and links
+
 - Support: https://www.dharma-ai.io/docs/agent-fabric-support
+- Documentation: this README and the [customer guide](https://github.com/dharma-ai-labs/dharma-agent-fabric/blob/main/docs/onboarding/customer-guide.md)
+- Website: https://dharma-ai.io/
 - Privacy policy: https://www.dharma-ai.io/privacy
 - Terms of service: https://dharma-ai.io/terms
+- Source: https://github.com/dharma-ai-labs/dharma-agent-fabric
 
 Developed by Dharma AI Labs, Inc. Licensed under the MIT License.

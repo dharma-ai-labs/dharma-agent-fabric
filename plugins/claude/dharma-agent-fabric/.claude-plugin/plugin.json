@@ -1,7 +1,8 @@
 {
   "name": "dharma-agent-fabric",
-  "version": "1.0.9",
-  "description": "Connect Claude Code to your Dharma Agent Fabric organization. Read your agents, devices, tasks, evidence, evaluations and signed skills, and, with your confirmation, dispatch tasks, run analyses and, as an admin, manage signed skill rollouts.",
+  "displayName": "Dharma Agent Fabric",
+  "version": "1.0.10",
+  "description": "Your agents, learning together. Connect Claude to your Dharma Agent Fabric organization. Read your agents, devices, tasks, evidence, evaluations and signed skills, and, with your confirmation, dispatch tasks, run analyses and, as an admin, manage signed skill rollouts.",
   "author": {
     "name": "Dharma AI Labs, Inc",
     "email": "nikita@dharma-ai.io",
@@ -10,7 +11,7 @@
   "homepage": "https://dharma-ai.io/",
   "repository": "https://github.com/dharma-ai-labs/dharma-agent-fabric",
   "license": "MIT",
-  "icon": "./assets/logo.png",
+  "icon": "./.claude-plugin/icon.png",
   "documentationUrl": "https://github.com/dharma-ai-labs/dharma-agent-fabric/tree/main/plugins/claude/dharma-agent-fabric#readme",
   "supportUrl": "https://www.dharma-ai.io/docs/agent-fabric-support",
   "privacyPolicyUrl": "https://www.dharma-ai.io/privacy",
@@ -19,6 +20,8 @@
     "agent-fabric",
     "agent-orchestration",
     "agent-evaluation",
+    "coding-agent",
+    "trajectory-analysis",
     "shared-knowledge",
     "skill-remediation",
     "a2a",
