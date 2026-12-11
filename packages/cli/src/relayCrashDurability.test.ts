@@ -503,9 +503,13 @@ test('the failure receipt schema admits both receipt forms and refuses text or a
     stamp({pid: null, exitCode: null, signal: null})]) {
     assert.equal(validate(receipt), true, JSON.stringify(validate.errors));
   }
-  for (const message of ['Device enrollment is not anchored in secure storage. Run dharma login again.',
-    'Workspace policy lost its server authorization. Run dharma workspace sync again.']) {
-    const coded = relayStartFailureReceipt({error: new Error(message), pid: 10, version, workspaceId: null});
+  // Relay start reads the credential store first at the policy check, so a store failure keeps its store code.
+  for (const error of [new Error('Device enrollment is not anchored in secure storage. Run dharma login again.'),
+    new Error('Workspace policy lost its server authorization. Run dharma workspace sync again.'),
+    Object.assign(new Error('Windows Credential Manager fresh read failed: read_response_invalid.'), {code: 'read_response_invalid'}),
+    Object.assign(new Error('Windows Credential Manager fresh read failed: read_timeout.'), {code: 'read_timeout'}),
+    new Error('Linux Secret Service failed: private detail')]) {
+    const coded = relayStartFailureReceipt({error, pid: 10, version, workspaceId: null});
     assert.notEqual(coded.code, 'relay_start_failed');
     assert.equal(validate(coded), true, JSON.stringify(validate.errors));
     assert.equal(validate(relayChildExitReceipt({previous: coded, exit: {pid: 10, exitCode: 1, signal: null},

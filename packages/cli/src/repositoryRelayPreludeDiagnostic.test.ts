@@ -228,6 +228,19 @@ for (const [failureCode, message] of policyVerificationFailures) {
   });
 }
 
+// The policy check is now the first read of the credential store and the enrollment lock. A store or lock
+// failure there keeps the code session open gives it, so status shows its remedy and the long retry applies.
+const STORE_AND_LOCK_CODES = new Set(['connection_identity_store_unavailable', 'connection_identity_store_busy',
+  'connection_anchor_lock_unavailable']);
+for (const [failureCode, error] of openFailures.filter(([code]) => STORE_AND_LOCK_CODES.has(code))) {
+  test(`a policy verification store or lock failure "${error().message.slice(0, 40)}" records ${failureCode}`, async () => {
+    const events = await observedFailure(error(), 'policy_verification');
+    assert.deepEqual(events, [{workspaceId:'workspace_a',at:AT0,code:'repository_relay_failed',stage:'policy_verification',
+      category:'unexpected',failureCode}]);
+    assert.doesNotMatch(JSON.stringify(events), /secret|sk_live|private|Users|tmp|Temp|lock\b/i);
+  });
+}
+
 test('a policy verification error outside those forms keeps no failure code', async () => {
   for (const message of ['Workspace policy does not match an enrolled organization and workspace.',
     'Device configuration does not match the secure enrollment anchor. Run dharma login again. C:/Users/someone/.secret',
