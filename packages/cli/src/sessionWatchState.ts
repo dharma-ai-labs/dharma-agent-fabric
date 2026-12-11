@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { dirname, resolve, win32 } from 'node:path';
 import { SESSION_NAME_PATTERN } from '@dharma-ai-labs/agent-fabric-contracts';
 import type { LocalSessionAttachment } from './sessionNames.js';
 
@@ -44,6 +44,12 @@ function watchPath(home: string, name: string, suffix: string) {
 }
 
 export function sessionWatchLockPath(home: string, name: string) { return watchPath(home, name, 'lock'); }
+
+/** `taskkill.exe` from System32, never a name resolved through the working folder (the relay's autostart runs in the
+ * workspace) or PATH. */
+export function windowsTaskkillPath(env: NodeJS.ProcessEnv = process.env): string {
+  return win32.join(env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+}
 
 /**
  * Runs `remove` while holding the name's takeover mutex (`<name>.lock.takeover`, created exclusively). A lock file is

@@ -5,7 +5,7 @@ import { providerLaunch, providerProcessEnvironment } from '@dharma-ai-labs/agen
 import { relayProviderUnsafePath } from './relayProviderGuard.js';
 import { relayRestartDelayMs } from './relaySupervisor.js';
 import type { LocalSessionAttachment } from './sessionNames.js';
-import { codexQueueWatchMode, releaseExitedWatcherLock, type CodexQueueWatchMode } from './sessionWatchState.js';
+import { codexQueueWatchMode, releaseExitedWatcherLock, windowsTaskkillPath, type CodexQueueWatchMode } from './sessionWatchState.js';
 
 /** One `sessions watch` per codex_queue name attached on this device, run and restarted by the relay supervisor. */
 export interface CodexQueueWatchTarget {
@@ -281,7 +281,7 @@ export function startCodexQueueWatcherProcess(input: { execPath: string; entry: 
     if (platform === 'win32') {
       // taskkill /t walks the live tree from the watcher, so it must run before the watcher itself is gone.
       await new Promise<void>(done => {
-        const killer = spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' });
+        const killer = spawn(windowsTaskkillPath(), ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' });
         killer.once('error', () => done());
         killer.once('exit', () => done());
       });

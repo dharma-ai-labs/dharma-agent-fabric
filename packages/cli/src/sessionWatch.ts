@@ -32,6 +32,7 @@ import {
   processAlive,
   receiveOnlyHint,
   WAKE_CONSENT,
+  windowsTaskkillPath,
   withSessionWatchLockMutex,
   writeSessionWatchRecord,
   type CodexQueueWatchMode,
@@ -206,16 +207,26 @@ let liveQueueCallsGuarded = false;
 function endLiveQueueCallsOnExit() {
   if (liveQueueCallsGuarded) return;
   liveQueueCallsGuarded = true;
-  process.once('exit', () => {
-    for (const child of liveQueueCalls) {
-      if (!child.pid) continue;
-      if (process.platform === 'win32') {
-        try { spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore', timeout: 5_000 }); } catch { /* best effort */ }
-      } else {
-        try { child.kill('SIGKILL'); } catch { /* already gone */ }
-      }
+  process.once('exit', () => endLiveQueueCalls(liveQueueCalls));
+}
+
+type QueueCallProcess = { pid?: number | undefined; exitCode: number | null; signalCode: NodeJS.Signals | null;
+  kill(signal?: NodeJS.Signals): boolean };
+
+/** Ends each call still running: its whole tree with System32 taskkill on Windows, SIGKILL on POSIX. A call whose
+ * process already ended is skipped: its pid may now belong to an unrelated process (and tree). */
+export function endLiveQueueCalls(calls: Iterable<QueueCallProcess>, platform: NodeJS.Platform = process.platform,
+  run: (file: string, args: string[]) => void = (file, args) => {
+    spawnSync(file, args, { windowsHide: true, stdio: 'ignore', timeout: 5_000 });
+  }, env: NodeJS.ProcessEnv = process.env): void {
+  for (const call of calls) {
+    if (!call.pid || call.exitCode !== null || call.signalCode !== null) continue;
+    if (platform === 'win32') {
+      try { run(windowsTaskkillPath(env), ['/pid', String(call.pid), '/t', '/f']); } catch { /* best effort */ }
+    } else {
+      try { call.kill('SIGKILL'); } catch { /* already gone */ }
     }
-  });
+  }
 }
 
 /** The real port: `codex queue --thread` with a 60 s kill, a read-only `queued_items` lookup and an
@@ -236,8 +247,10 @@ export function createCodexDeliveryPort(input: { codexHome: string; codexCommand
       // alive (taskkill /t cannot reach the binary once the wrapper is gone). On POSIX the binary stays in this
       // watcher's process group, which the relay ends with the watcher.
       const timer = setTimeout(() => {
+        // A wrapper that already ended: its pid may be reused, so nothing is signalled.
+        if (child.exitCode !== null || child.signalCode !== null) return;
         if (process.platform === 'win32' && child.pid) {
-          const killer = spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' });
+          const killer = spawn(windowsTaskkillPath(), ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' });
           killer.once('error', () => { try { child.kill('SIGKILL'); } catch { /* already gone */ } });
         } else child.kill('SIGKILL');
       }, input.timeoutMs ?? CODEX_QUEUE_TIMEOUT_MS);
