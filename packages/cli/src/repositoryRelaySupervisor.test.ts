@@ -395,6 +395,17 @@ test('the relay connect timeout reaches the observation and the failure history'
     errorCode: 'relay_connect_timeout' }]);
 });
 
+// A workspace policy authorization the relay could not renew names itself in status, and never its cause.
+test('a workspace policy authorization renewal failure reaches the observation and the failure history', async () => {
+  for (const code of ['workspace_policy_authorization_renewal_failed', 'workspace_policy_authorization_renewal_scope_changed']) {
+    const events = await observedEvents(() => new Error(code, { cause: Error('private server text') }));
+    assert.deepEqual(events.map(event => (event as { failureCode?: string }).failureCode), [code]);
+    assert.doesNotMatch(JSON.stringify(events), /private/);
+    const record = historyOf(events as Record<string, unknown>[]) as { entries: unknown[] };
+    assert.deepEqual(record.entries, [{ at: new Date(1_790_000_000_000).toISOString(), stage: 'task_poll', failureCode: code }]);
+  }
+});
+
 test('unsafe status and code values are dropped, and free text never becomes a code', async () => {
   for (const error of [Error('plain_lowercase_words'), Error('sk_live_token_value'),
     Object.assign(Error('x'), { code: 'C:/Users/someone/.secret' }), Object.assign(Error('x'), { code: 'has space' }),
