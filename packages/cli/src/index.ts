@@ -85,7 +85,7 @@ import {isIsolatedDeviceSession, runInIsolatedDeviceSession} from './connectionS
 import {admitSignedRequests, withClientSigningControl} from './signedRequestAdmission.js';
 import { resolveBootstrapRepositoryWorkspace } from './bootstrapRepositorySelection.js';
 import { receiveRepositoryPackageDelivery } from './repositoryPackageDelivery.js';
-import { nextSkillActivationResult, readRelaySkillActivationState, relaySkillActivationPath, repositoryReadinessPendingCode,
+import { nextSkillActivationResult, readActiveBundleOperation, readRelaySkillActivationState, relaySkillActivationPath, repositoryReadinessPendingCode,
   requireActiveSkillInstall, SkillActivationError, skillActivationErrorCode, type SkillActivationResult, type SkillActivationStage } from './skillActivationResult.js';
 import { selectInstalledRepositoryKnowledge } from './repositoryInstalledKnowledge.js';
 import { collectRepositorySourceRestoration } from './repositorySourceRestoration.js';
@@ -4064,7 +4064,9 @@ async function bootstrap(flags: Map<string, string | boolean>, hostScope?: Boots
         process.stderr.write(`Waiting for the shared repository package to install on this device (package ${progress.state}, `
           + `${Math.round(progress.elapsedMs / 1000)} s of ${Math.round(progress.maximumWaitMs / 1000)} s).\n`);
       }, explainPending: async () => repositoryReadinessPendingCode(
-        await readRelaySkillActivationState(dharmaHome(), workspaceId), provider, waitStartedAt) })));
+        await readRelaySkillActivationState(dharmaHome(), workspaceId), provider, waitStartedAt,
+        await readActiveBundleOperation(
+          await nativeSkillDirectoryForWorkspace({ provider, workspaceId, workspace }), workspaceId)) })));
     if (repositoryReadiness.code) {
       process.stderr.write(`The shared repository package did not install on this device: ${repositoryReadiness.code}.\n`);
     }

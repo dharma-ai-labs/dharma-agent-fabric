@@ -49,7 +49,8 @@ test('actual setup readiness wait explains a pending result from the relay recor
   const text = await source();
   const wait = text.slice(text.indexOf("withOnboardingStage('readiness', workspaceId, resumeCommand,"),
     text.indexOf("sharedRepositoryReady = repositoryReadiness.outcome === 'ready';"));
-  assert.match(wait, /explainPending: async \(\) => repositoryReadinessPendingCode\(\s*await readRelaySkillActivationState\(dharmaHome\(\), workspaceId\), provider, waitStartedAt\)/);
+  // N2 G1 (2026-12-11): the explanation also sees the provider's active bundle, so a clear baseline is named.
+  assert.match(wait, /explainPending: async \(\) => repositoryReadinessPendingCode\(\s*await readRelaySkillActivationState\(dharmaHome\(\), workspaceId\), provider, waitStartedAt,\s*await readActiveBundleOperation\(\s*await nativeSkillDirectoryForWorkspace\(\{ provider, workspaceId, workspace \}\), workspaceId\)\)/);
   const result = text.slice(text.indexOf("repositoryReadiness?.outcome === 'blocked' ? 'shared_repository_blocked' : 'shared_repository_pending'") - 200,
     text.indexOf('export function summarizeBootstrapOrganizationApi('));
   assert.match(result, /code: repositoryReadiness\.code/);

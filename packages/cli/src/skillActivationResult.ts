@@ -152,9 +152,31 @@ export async function readRelaySkillActivationState(home: string, workspaceId: s
   }
 }
 
+export type ActiveBundleOperation = { bundleId: string; operation: 'install' | 'clear' };
+
+/**
+ * The operation of the provider's active bundle for one workspace. It only explains a pending readiness
+ * wait: it verifies no signature and grants nothing, and an unreadable or inconsistent release reads as null.
+ */
+export async function readActiveBundleOperation(nativeSkillDirectory: string,
+  workspaceId: string): Promise<ActiveBundleOperation | null> {
+  if (!IDENTIFIER.test(workspaceId) || workspaceId.includes('..')) return null;
+  try {
+    const managed = resolve(nativeSkillDirectory, '.dharma-managed', 'workspaces', workspaceId);
+    const [pointer, authorization] = await Promise.all([readFile(resolve(managed, 'ACTIVE_BUNDLE'), 'utf8'),
+      readFile(resolve(managed, 'active', 'AUTHORIZATION.json'), 'utf8')]);
+    const bundle = JSON.parse(authorization) as { bundleId?: unknown; operation?: unknown };
+    const bundleId = pointer.trim();
+    if (!IDENTIFIER.test(bundleId) || bundle.bundleId !== bundleId) return null;
+    return bundle.operation === 'install' || bundle.operation === 'clear' ? { bundleId, operation: bundle.operation } : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The reason a shared repository package is still pending, from results recorded since the wait began. */
 export function repositoryReadinessPendingCode(state: RelaySkillActivationState | null, provider: string,
-  sinceMs: number): string {
+  sinceMs: number, active: ActiveBundleOperation | null = null): string {
   const result = state?.providers[provider];
   if (!result || !(Date.parse(result.at) >= sinceMs)) {
     // A failure observed before the wait, carried by every empty poll the relay made since.
@@ -163,5 +185,7 @@ export function repositoryReadinessPendingCode(state: RelaySkillActivationState 
   }
   if (result.outcome === 'failed') return result.errorCode ?? 'install_failed';
   if (result.outcome === 'no_rollout') return 'rollout_not_offered';
+  // HQ's current release for this repository is its clear baseline, usually after an automatic rollback.
+  if (active?.operation === 'clear' && active.bundleId === result.bundleId) return 'repository_release_cleared';
   return 'installed_bundle_lacks_repository_knowledge';
 }
