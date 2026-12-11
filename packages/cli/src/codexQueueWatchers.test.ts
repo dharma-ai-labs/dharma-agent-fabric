@@ -78,7 +78,9 @@ function harness() {
   let release!: () => void;
   let cycles = 0;
   const waits: Array<() => void> = [];
-  const supervisor = superviseCodexQueueWatchers({
+  let supervisor: Promise<{ starts: number; restarts: number }> | undefined;
+  // Started by ready(), after the test has set the first plan, so the first pass sees it.
+  const launch = () => superviseCodexQueueWatchers({
     signal: controller.signal,
     plan: async () => plan,
     start: async target => {
@@ -105,14 +107,15 @@ function harness() {
   });
   const passed = () => new Promise<void>(done => { release = done; });
   return {
-    supervisor, handles, records, controller,
+    get supervisor() { return supervisor!; },
+    handles, records, controller,
     set plan(value: CodexQueueWatchPlan | null) { plan = value; },
     set failStart(value: string | null) { failStart = value; },
     at(ms: number) { clock = ms; },
     get cycles() { return cycles; },
     /** Lets the supervisor run one more pass and waits until it is waiting again. */
     async pass() { const next = passed(); waits.splice(0).forEach(finish => finish()); await next; },
-    async ready() { if (cycles === 0) await passed(); },
+    async ready() { const next = passed(); supervisor ??= launch(); await next; },
   };
 }
 

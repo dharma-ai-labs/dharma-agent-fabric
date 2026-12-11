@@ -208,7 +208,7 @@ function endLiveQueueCallsOnExit() {
   liveQueueCallsGuarded = true;
   process.once('exit', () => {
     for (const child of liveQueueCalls) {
-      if (!child.pid || child.exitCode !== null || child.signalCode !== null) continue;
+      if (!child.pid) continue;
       if (process.platform === 'win32') {
         try { spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore', timeout: 5_000 }); } catch { /* best effort */ }
       } else {
@@ -232,7 +232,15 @@ export function createCodexDeliveryPort(input: { codexHome: string; codexCommand
       let stdout = '';
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', (chunk: string) => { if (stdout.length < 65_536) stdout += chunk; });
-      const timer = setTimeout(() => child.kill('SIGKILL'), input.timeoutMs ?? CODEX_QUEUE_TIMEOUT_MS);
+      // On Windows the npm codex is a node wrapper around the native binary: end the whole tree while the wrapper is
+      // alive (taskkill /t cannot reach the binary once the wrapper is gone). On POSIX the binary stays in this
+      // watcher's process group, which the relay ends with the watcher.
+      const timer = setTimeout(() => {
+        if (process.platform === 'win32' && child.pid) {
+          const killer = spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' });
+          killer.once('error', () => { try { child.kill('SIGKILL'); } catch { /* already gone */ } });
+        } else child.kill('SIGKILL');
+      }, input.timeoutMs ?? CODEX_QUEUE_TIMEOUT_MS);
       child.once('error', error => { clearTimeout(timer); liveQueueCalls.delete(child); fail(error); });
       child.once('close', (code, signal) => {
         clearTimeout(timer);
