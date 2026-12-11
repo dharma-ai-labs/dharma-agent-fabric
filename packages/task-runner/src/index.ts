@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, type Dirent, type Stats } from 'node:fs';
-import { lstat, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, relative, resolve } from 'node:path';
 import type { KeyObject } from 'node:crypto';
@@ -636,6 +636,12 @@ interface PinnedRepository {
   startingAttributes?: Map<string, { id: string; sha256: string | null }>;
   /** The submodule folders of the starting commit and a digest of what each held right after the checkout. */
   gitlinks?: Map<string, string>;
+  /**
+   * A relay-owned copy of the worktree index, made right after the checkout and before any task code
+   * ran. The write-scope listings read it instead of the worktree index, which a provider can write:
+   * assume-unchanged and skip-worktree flags, forged stat data or staged entries there would hide changes.
+   */
+  index?: string;
 }
 
 async function readOptionalFile(path: string): Promise<Buffer | null> {
@@ -717,8 +723,9 @@ async function assertRepositoryPinned(pinned: PinnedRepository): Promise<void> {
 // turns off external diff and text-conversion drivers.
 async function relayGit(repository: string, argv: string[], isolation: RelayGitIsolation,
   options: { requireCompleteOutput?: boolean; pinned?: PinnedRepository; operator?: boolean; input?: string;
-    maximumOutputBytes?: number } = {}) {
-  const { pinned, requireCompleteOutput, operator, input, maximumOutputBytes } = options;
+    maximumOutputBytes?: number; writeScope?: boolean } = {}) {
+  const { pinned, requireCompleteOutput, operator, input, maximumOutputBytes, writeScope } = options;
+  if (writeScope && !pinned?.index) throw new Error('Write-scope check has no pinned index.');
   let globalOptions: string[] = [];
   if (pinned) {
     await assertRepositoryPinned(pinned);
@@ -743,7 +750,7 @@ async function relayGit(repository: string, argv: string[], isolation: RelayGitI
     cwd: isolation.home,
     timeoutMs: 30_000,
     childEnvironment: operator ? operatorGitEnvironment(process.env, process.platform)
-      : relayGitEnvironment(process.env, process.platform, isolation),
+      : { ...relayGitEnvironment(process.env, process.platform, isolation), ...(writeScope ? { GIT_INDEX_FILE: pinned!.index! } : {}) },
     ...(requireCompleteOutput ? { requireCompleteOutput } : {}),
     ...(input === undefined ? {} : { input }),
     ...(maximumOutputBytes === undefined ? {} : { maximumOutputBytes }),
@@ -769,8 +776,10 @@ function gitPathList(output: string): string[] {
   return output.split('\0').filter(Boolean);
 }
 
-const ATTRIBUTES_PATHSPEC = ':(glob)**/.gitattributes';
-const IGNORE_RULES_PATHSPEC = ':(glob)**/.gitignore';
+// `icase`: on a case-insensitive file system Git reads `.GITIGNORE` or `.GITATTRIBUTES` as the
+// folder's file, so every case variant counts.
+const ATTRIBUTES_PATHSPEC = ':(glob,icase)**/.gitattributes';
+const IGNORE_RULES_PATHSPEC = ':(glob,icase)**/.gitignore';
 
 function stagedAttributes(output: string): Map<string, string> {
   const entries = new Map<string, string>();
@@ -866,14 +875,22 @@ async function pinGitlinks(pinned: PinnedRepository, startingCommit: string): Pr
   }
 }
 
+/** Copies the worktree index right after the checkout, before any task code runs (see `PinnedRepository.index`). */
+async function pinIndex(pinned: PinnedRepository): Promise<void> {
+  const index = resolve(pinned.isolation.scratch, `index-${randomUUID()}`);
+  await copyFile(resolve(pinned.gitDir, 'index'), index);
+  pinned.index = index;
+}
+
 /**
- * Runs a write-scope `ls-files` listing. Git skips a folder it cannot open with only a warning on
- * standard error and exit code 0, so any standard error output fails the check closed.
+ * Runs a write-scope `ls-files` listing against the pinned index. Git skips a folder it cannot open
+ * with only a warning on standard error and exit code 0, so any standard error output fails the check
+ * closed.
  */
 async function writeScopeListing(worktree: string, argv: string[], pinned: PinnedRepository,
   maximumOutputBytes?: number): Promise<string[]> {
   const result = await relayGit(worktree, argv, pinned.isolation,
-    { requireCompleteOutput: true, pinned, ...(maximumOutputBytes === undefined ? {} : { maximumOutputBytes }) });
+    { requireCompleteOutput: true, pinned, writeScope: true, ...(maximumOutputBytes === undefined ? {} : { maximumOutputBytes }) });
   if (result.exitCode !== 0) throw new Error(`Git operation failed: ${result.stderr.slice(0, 500)}`);
   if (result.stderr.trim()) {
     throw new Error(`Write-scope check failed: Git reported a problem while listing files: ${result.stderr.trim().slice(0, 500)}`);
@@ -899,7 +916,7 @@ const TOOL_CACHE_FOLDERS = new Set(['.pytest_cache', '.mypy_cache', '.ruff_cache
  */
 async function assertIgnoreRulesTrusted(worktree: string, trackedChanges: string[], writePaths: string[],
   pinned: PinnedRepository): Promise<void> {
-  const isIgnoreFile = (path: string) => path === '.gitignore' || path.endsWith('/.gitignore');
+  const isIgnoreFile = (path: string) => path.toLowerCase() === '.gitignore' || path.toLowerCase().endsWith('/.gitignore');
   const untracked = await writeScopeListing(worktree, ['ls-files', '-z', '--others', '--', IGNORE_RULES_PATHSPEC], pinned);
   const changed = new Set([...trackedChanges.filter(isIgnoreFile), ...untracked]);
   const folders = [...new Set([...changed].map(path => path.slice(0, -'.gitignore'.length).replace(/\/$/, '')))]
@@ -911,14 +928,16 @@ async function assertIgnoreRulesTrusted(worktree: string, trackedChanges: string
   // `-z` output needs the paths on standard input. Git still reads each line as a pathspec, so the
   // `./` prefix keeps a folder name such as `:dist` from being read as pathspec magic for `dist`.
   const result = await relayGit(worktree, ['check-ignore', '-v', '-z', '--stdin'], pinned.isolation,
-    { requireCompleteOutput: true, pinned, input: folders.map(folder => `./${folder}\0`).join('') });
+    { requireCompleteOutput: true, pinned, writeScope: true, input: folders.map(folder => `./${folder}\0`).join('') });
   if (result.exitCode !== 0 && result.exitCode !== 1) throw new Error(`Git operation failed: ${result.stderr.slice(0, 500)}`);
   // Each match is four fields: source file, line number, pattern, path.
   const fields = result.stdout.split('\0');
   const ignored = new Set<string>();
+  // Git names the rule file by the case it looked for, which can differ from the case on disk.
+  const changedFiles = new Set([...changed].map(path => path.toLowerCase()));
   for (let index = 0; index + 3 < fields.length; index += 4) {
     const [source, , pattern, path] = fields.slice(index, index + 4) as [string, string, string, string];
-    if (!pattern.startsWith('!') && !changed.has(source)) ignored.add(path.replace(/^\.\//, ''));
+    if (!pattern.startsWith('!') && !changedFiles.has(source.toLowerCase())) ignored.add(path.replace(/^\.\//, ''));
   }
   const unignored = folders.find(folder => !ignored.has(folder));
   if (unignored !== undefined) throw refuse(unignored);
@@ -945,7 +964,7 @@ async function assertNoUnlistedEntries(worktree: string, writePaths: string[], a
   if (candidates.length > 0) {
     // As in assertIgnoreRulesTrusted, the `./` prefix keeps a folder name from being read as pathspec magic.
     const result = await relayGit(worktree, ['check-ignore', '-z', '--stdin'], pinned.isolation,
-      { requireCompleteOutput: true, pinned, input: candidates.map(folder => `./${folder}\0`).join(''),
+      { requireCompleteOutput: true, pinned, writeScope: true, input: candidates.map(folder => `./${folder}\0`).join(''),
         maximumOutputBytes: 256 * 1024 * 1024 });
     if (result.exitCode !== 0 && result.exitCode !== 1) throw new Error(`Git operation failed: ${result.stderr.slice(0, 500)}`);
     for (const path of gitPathList(result.stdout)) ignoredFolders.add(path.replace(/^\.\//, ''));
@@ -975,10 +994,12 @@ async function assertNoUnlistedEntries(worktree: string, writePaths: string[], a
 
 async function assertTaskWriteScope(worktree: string, startingCommit: string, writePaths: string[],
   actor: 'Provider' | 'Acceptance command', pinned: PinnedRepository): Promise<void> {
-  const trackedChanges = await gitOutput(worktree, [
-    'diff', '--name-only', '-z', '--diff-filter=ACDMRTUXB', startingCommit, '--',
-  ], pinned.isolation, pinned);
-  const trackedPaths = gitPathList(trackedChanges);
+  // --no-renames: a rename would list only its new name, which can be inside the write paths.
+  const tracked = await relayGit(worktree, [
+    'diff', '--name-only', '-z', '--no-renames', '--diff-filter=ACDMRTUXB', startingCommit, '--',
+  ], pinned.isolation, { requireCompleteOutput: true, pinned, writeScope: true });
+  if (tracked.exitCode !== 0) throw new Error(`Git operation failed: ${tracked.stderr.slice(0, 500)}`);
+  const trackedPaths = gitPathList(tracked.stdout);
   const changedPaths = [...trackedPaths,
     ...await writeScopeListing(worktree, ['ls-files', '-z', '--others', '--exclude-standard'], pinned)];
   if (changedPaths.some(path => !pathWithinPolicy(path, writePaths))) {
@@ -1770,6 +1791,7 @@ export async function executeTask(input: {
   }
 
   if (!contained) {
+    let pinnedIndex: string | undefined;
     try {
       await mkdir(worktreeRoot, { recursive: true, mode: 0o700 });
       await rm(worktree, { recursive: true, force: true });
@@ -1780,6 +1802,8 @@ export async function executeTask(input: {
       const startingCommit = (await gitOutput(worktree, ['rev-parse', 'HEAD'], gitIsolation, pinnedRepository)).trim();
       await pinAttributes(pinnedRepository, startingCommit);
       await pinGitlinks(pinnedRepository, startingCommit);
+      await pinIndex(pinnedRepository);
+      pinnedIndex = pinnedRepository.index;
     const assertArtifactCurrent = () => {
       if (input.signal?.aborted) throw new Error('required_artifact_interrupted');
       if (remainingTaskMs() <= 0) throw new Error('required_artifact_expired');
@@ -1926,6 +1950,8 @@ export async function executeTask(input: {
         stderrSha256: `sha256:${createHash('sha256').update(String(error)).digest('hex')}`,
         stdout: '', stderr: error instanceof Error ? error.message : String(error),
       });
+    } finally {
+      if (pinnedIndex) await rm(pinnedIndex, { force: true });
     }
   }
   if (receiptRequired && !contained && status === 'completed' && input.task.authority.network !== 'deny'
