@@ -12,6 +12,8 @@ import { processAlive, windowsTaskkillPath } from './sessionWatchState.js';
 test('taskkill is always System32\\taskkill.exe under SystemRoot, never a name looked up in the working folder or PATH', () => {
   assert.equal(windowsTaskkillPath({ SystemRoot: 'D:\\Win' }), 'D:\\Win\\System32\\taskkill.exe');
   assert.equal(windowsTaskkillPath({}), 'C:\\Windows\\System32\\taskkill.exe');
+  assert.equal(windowsTaskkillPath({ SYSTEMROOT: 'E:\\Win' }), 'E:\\Win\\System32\\taskkill.exe');
+  assert.equal(windowsTaskkillPath({ SystemRoot: 'Windows' }), 'C:\\Windows\\System32\\taskkill.exe', 'a relative SystemRoot is not used');
 });
 
 test('on exit only calls still running are ended; a call whose process already ended is never signalled (its pid may be reused)', () => {
@@ -64,7 +66,7 @@ test('Windows: a timed-out codex queue is ended as a whole tree, the native chil
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dharma-queue-timeout-')));
   try {
     const port = createCodexDeliveryPort({ codexHome: root, codexCommand: { file: process.execPath, args: [await wrapperScript(root)] },
-      timeoutMs: 1_500 });
+      timeoutMs: 4_000 });
     const result = await port.queue(randomUUID(), 'frame');
     assert.notEqual(result.exitCode, 0);
     const [wrapper, native] = [await pidIn(join(root, 'wrapper.pid')), await pidIn(join(root, 'native.pid'))];
@@ -73,7 +75,7 @@ test('Windows: a timed-out codex queue is ended as a whole tree, the native chil
   } finally {
     for (const file of ['wrapper.pid', 'native.pid']) {
       const pid = await pidIn(join(root, file));
-      if (pid > 0) { try { process.kill(pid); } catch { /* already ended */ } }
+      if (pid > 0 && !await gone(pid)) { try { process.kill(pid); } catch { /* already ended */ } }
     }
     await rm(root, { recursive: true, force: true });
   }
@@ -104,7 +106,7 @@ test('a watcher process that exits ends the codex queue call it is running (the 
   } finally {
     for (const file of ['wrapper.pid', 'native.pid']) {
       const pid = await pidIn(join(root, file));
-      if (pid > 0) { try { process.kill(pid, 'SIGKILL'); } catch { /* already ended */ } }
+      if (pid > 0 && !await gone(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* already ended */ } }
     }
     await rm(root, { recursive: true, force: true });
   }

@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { lstat, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { providerLaunch, providerProcessEnvironment } from '@dharma-ai-labs/agent-fabric-provider-adapters';
@@ -280,11 +280,9 @@ export function startCodexQueueWatcherProcess(input: { execPath: string; entry: 
     if (exitedNow || !child.pid) return;
     if (platform === 'win32') {
       // taskkill /t walks the live tree from the watcher, so it must run before the watcher itself is gone.
-      await new Promise<void>(done => {
-        const killer = spawn(windowsTaskkillPath(), ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' });
-        killer.once('error', () => done());
-        killer.once('exit', () => done());
-      });
+      // Synchronous: while taskkill runs this process holds the watcher's handle, so its pid cannot be reused meanwhile.
+      try { spawnSync(windowsTaskkillPath(), ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore', timeout: 10_000 }); }
+      catch { /* confirmed below */ }
       if (!exitedNow) { try { child.kill(signal); } catch { /* confirmed below */ } }
       return;
     }

@@ -246,14 +246,9 @@ export function createCodexDeliveryPort(input: { codexHome: string; codexCommand
       // On Windows the npm codex is a node wrapper around the native binary: end the whole tree while the wrapper is
       // alive (taskkill /t cannot reach the binary once the wrapper is gone). On POSIX the binary stays in this
       // watcher's process group, which the relay ends with the watcher.
-      const timer = setTimeout(() => {
-        // A wrapper that already ended: its pid may be reused, so nothing is signalled.
-        if (child.exitCode !== null || child.signalCode !== null) return;
-        if (process.platform === 'win32' && child.pid) {
-          const killer = spawn(windowsTaskkillPath(), ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' });
-          killer.once('error', () => { try { child.kill('SIGKILL'); } catch { /* already gone */ } });
-        } else child.kill('SIGKILL');
-      }, input.timeoutMs ?? CODEX_QUEUE_TIMEOUT_MS);
+      // The same synchronous path as the exit handler: a wrapper that already ended is skipped (its pid may be reused),
+      // and taskkill runs to completion while this process still holds the wrapper's handle, so its pid stays reserved.
+      const timer = setTimeout(() => endLiveQueueCalls([child]), input.timeoutMs ?? CODEX_QUEUE_TIMEOUT_MS);
       child.once('error', error => { clearTimeout(timer); liveQueueCalls.delete(child); fail(error); });
       child.once('close', (code, signal) => {
         clearTimeout(timer);

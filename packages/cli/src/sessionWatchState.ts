@@ -48,7 +48,9 @@ export function sessionWatchLockPath(home: string, name: string) { return watchP
 /** `taskkill.exe` from System32, never a name resolved through the working folder (the relay's autostart runs in the
  * workspace) or PATH. */
 export function windowsTaskkillPath(env: NodeJS.ProcessEnv = process.env): string {
-  return win32.join(env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+  const root = env.SystemRoot || env.SYSTEMROOT || '';
+  // A relative value would resolve against the working folder again.
+  return win32.join(win32.isAbsolute(root) ? root : 'C:\\Windows', 'System32', 'taskkill.exe');
 }
 
 /**
