@@ -69,7 +69,7 @@ A standard remote task may:
 - push a task branch to an approved remote;
 - produce evidence and artifacts.
 
-Running approved repository commands is not active in this release. Until command isolation exists, a task that names registered commands is refused with `registered_commands_refused` (see step 9 of the worktree lifecycle).
+Approved repository commands run only inside the operating-system command sandbox (see step 9 of the worktree lifecycle). A task that names registered commands on a host without a usable sandbox, or with network authority other than `deny`, is refused with `registered_commands_refused`.
 
 It may not by default:
 
@@ -94,7 +94,7 @@ It may not by default:
 6. Record base commit, worktree path, provider version, policy revision, and skill bundle.
 7. Start the provider through its task adapter.
 8. Stream normalized events and bounded progress.
-9. Run acceptance commands after the provider stops, each inside an operating-system sandbox. A task that names registered commands (`authority.commands` or `acceptance.commands`) runs only on Linux or WSL2 with a usable bubblewrap sandbox and network authority `deny`. The local relay checks this right after it polls the task, with a live sandbox probe for that task. Otherwise it posts one terminal `failed` event with `{phase: 'preflight', code: 'registered_commands_refused', reason}`, never posts `started`, and keeps polling; the task runner refuses the same tasks before step 1. The provider gets no command tools for such a task. The sandbox shows the command only read-only system folders, the relay's Node binary and npm package and the task worktree (the only writable folder), with no network, an empty home and temporary folder, and no other processes. See the task-runner package README for the reasons, fix lines and limits.
+9. Run acceptance commands after the provider stops, each inside an operating-system sandbox. A task that names registered commands (`authority.commands` or `acceptance.commands`) runs only on Linux or WSL2 with a usable bubblewrap sandbox and network authority `deny`. The local relay checks this right after it polls the task, with a live sandbox probe for that task. Otherwise it posts one terminal `failed` event with `{phase: 'preflight', code: 'registered_commands_refused', reason}`, never posts `started`, and keeps polling; the task runner refuses the same tasks before step 1. Claude gets no command tools for such a task. Codex keeps its own shell under its own sandbox setting, which limits writes and network but not reads; that shell is outside this boundary. The sandbox shows the command only read-only system folders, the relay's Node binary and npm package and the task worktree (the only writable folder), with no network, an empty home and temporary folder, and no other processes. See the task-runner package README for the reasons, fix lines and limits.
 10. Commit only when policy and task require it.
 11. Push only the task branch.
 12. Preserve or delete the worktree according to result and retention policy.
@@ -129,7 +129,7 @@ export DHARMA_CLAUDE_MODEL=claude-sonnet-5
 
 ## Command policy
 
-Not active in this release. Until command isolation exists, the task runner and the local relay refuse any task that names registered commands, with the code `registered_commands_refused`, so no registered or acceptance command runs. This section describes the command path that the isolation work will re-enable.
+Registered and acceptance commands run only inside the operating-system command sandbox (step 9 of the worktree lifecycle). Where the sandbox is not usable, or the task's network authority is not `deny`, the task runner and the local relay refuse any task that names registered commands, with the code `registered_commands_refused`, so no registered or acceptance command runs.
 
 A task does not receive unrestricted shell text. It receives one of:
 

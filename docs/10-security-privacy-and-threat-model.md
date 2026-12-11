@@ -100,16 +100,19 @@ registered commands are refused before the provider starts when the host has no
 usable sandbox (macOS, native Windows, WSL1, containers, hosts without
 bubblewrap or user namespaces) or when the task's network authority is not
 `deny`. There is no opt-out. A sandbox that fails to start fails the task; the
-command is never re-run on the host. The provider gets no command tools for
-these tasks, so the same commands cannot run unsandboxed during the provider's
-turn. The relay's own Git checks after a command use repository paths pinned
+command is never re-run on the host. Claude gets no command tools for these
+tasks, so it cannot run the same commands unsandboxed during its turn. Codex
+keeps its own shell under its own sandbox setting (see the residuals). The
+relay's own Git checks after a command use repository paths pinned
 before the provider ran, check the pointer bytes, and turn off external diff
 and text-conversion drivers.
 
 **Residuals:**
 
-- The provider process is a trusted component, not a sandboxed one. The Codex
-  provider runs under its own sandbox setting; other providers' own tools are
+- The provider process is a trusted component, not a sandboxed one. Codex keeps
+  its own shell under its own sandbox setting, which limits writes and network
+  but not reads, so code it runs during its turn, including code the task wrote,
+  can read what the relay's user can read. Other providers' own tools are
   outside this boundary.
 - Kernel flaws in namespaces or bubblewrap are out of scope.
 - No seccomp filter yet. On bubblewrap below 0.8.0 (for example Ubuntu 22.04),

@@ -66,10 +66,11 @@ with the probe result or the reason and fix line.
 
 ### Provider command tools
 
-When a task names registered commands, the provider gets no command tools
-(`allowedCommandArgv` is empty). For Claude tasks this means no `Bash(...)`
-tools: the commands run only in the sandboxed acceptance loop after the
-provider stops. Every named command must still resolve in the policy the relay
+When a task names registered commands, `allowedCommandArgv` is empty. For
+Claude tasks this means no `Bash(...)` tools: the commands run only in the
+sandboxed acceptance loop after the provider stops. Codex keeps its own shell
+under its own sandbox setting, which limits writes and network but not reads;
+that shell is outside this boundary (see docs/10, T11 residuals). Every named command must still resolve in the policy the relay
 loaded before the provider started; the workspace policy file is not read again.
 
 ### The sandbox
