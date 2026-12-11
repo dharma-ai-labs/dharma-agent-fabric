@@ -17,7 +17,8 @@ const TRUST_MESSAGES = new Set([
   'Interrupted server signing keyset installation could not be verified. Run dharma login again.']);
 // The workspace policy check runs before session open and reads the same secure enrollment anchor.
 const POLICY_AUTHORIZATION_MISSING = 'Workspace policy lost its server authorization. Run dharma workspace sync again.';
-export type PolicyVerificationFailureCode = 'connection_trust_requires_recovery' | 'workspace_policy_authorization_missing';
+export type PolicyVerificationFailureCode = 'connection_trust_requires_recovery' | 'workspace_policy_authorization_missing'
+  | 'connection_identity_store_unavailable' | 'connection_identity_store_busy' | 'connection_anchor_lock_unavailable';
 // Codes the secure-store package sets on a failed credential read. An unreadable answer needs the user;
 // a helper that timed out or went away is transient and keeps the normal short retry.
 const STORE_UNREADABLE_CODES = new Set(['read_response_invalid', 'read_response_too_large']);
@@ -52,6 +53,11 @@ export function relayOpenFailureCode(error: unknown): RelayOpenFailureCode | und
 
 /** The code for a workspace policy check failure, at relay start or at the policy_verification stage. */
 export function policyVerificationFailureCode(error: unknown): PolicyVerificationFailureCode | undefined {
+  // The policy check is the first read of the credential store and the enrollment lock, so their
+  // failures keep the codes session open gives them.
+  const open = relayOpenFailureCode(error);
+  if (open === 'connection_identity_store_unavailable' || open === 'connection_identity_store_busy'
+    || open === 'connection_anchor_lock_unavailable') return open;
   const message = field(error, 'message');
   if (typeof message !== 'string') return undefined;
   if (TRUST_MESSAGES.has(message)) return 'connection_trust_requires_recovery';
