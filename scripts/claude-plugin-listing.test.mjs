@@ -46,9 +46,14 @@ test('the directory icon is at .claude-plugin/icon.png and is the cleaned Dharma
   assert.ok(!icon.equals(readFileSync(resolve(repository, PLUGIN, 'assets/logo.png'))), 'not the icon with the sparkle');
 });
 
+// The OpenAI About names OpenAI's dots product; the Claude listing says agents instead.
+const CLAUDE_ABOUT_WORDING = [['Give your dots ', 'Give your agents ']];
+
 test('the README opens with the approved About, verbatim and in order, before any other section', () => {
   const text = readme();
-  const paragraphs = openai().longDescription.split('\n\n');
+  const paragraphs = CLAUDE_ABOUT_WORDING
+    .reduce((about, [from, to]) => about.replace(from, to), openai().longDescription)
+    .split('\n\n');
   assert.equal(paragraphs.length, 7);
   assert.match(text, /^# Dharma Agent Fabric\n\n\*\*Your agents, learning together\.\*\*\n\n## About\n/);
   const about = sections(text).About;
@@ -58,7 +63,7 @@ test('the README opens with the approved About, verbatim and in order, before an
     assert.ok(at > previous, `About paragraph missing or out of order: ${paragraph}`);
     previous = at;
   }
-  assert.doesNotMatch(text, /ChatGPT|OpenAI/);
+  assert.doesNotMatch(text, /ChatGPT|OpenAI|\bdots\b/);
 });
 
 test('the README covers features, example prompts, setup and sign-in, data handling, privacy, support and links', () => {
