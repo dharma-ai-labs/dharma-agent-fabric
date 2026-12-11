@@ -22,6 +22,7 @@ import {
   type PolledSessionMessage,
   type SessionDeliveredReport,
 } from './sessionMessageClient.js';
+import { readSessionDeliveryReceipt } from './sessionDeliveryReceipt.js';
 import { frameSessionMessage } from './sessionMessageFrame.js';
 import {
   assertSessionFlags,
@@ -352,9 +353,10 @@ async function send(flags: Map<string, string | boolean>, host: SessionMessaging
 }
 
 async function inbox(flags: Map<string, string | boolean>, host: SessionMessagingHost) {
-  assertSessionFlags(flags, ['name', 'dry-run', 'json'], ['dry-run', 'json'], OPTIONS_INVALID);
+  assertSessionFlags(flags, ['name', 'include-handed', 'dry-run', 'json'], ['include-handed', 'dry-run', 'json'], OPTIONS_INVALID);
   if (flags.has('name') && !SESSION_NAME_PATTERN.test(String(flags.get('name')))) throw new Error(OPTIONS_INVALID);
   const name = flags.get('name') as string | undefined;
+  const includeHanded = flags.get('include-handed') === true;
   const planned = await localAttachment(host.home, name, null);
   // The plan does not poll: that is a network call. It names the session a real inbox would pull for.
   if (dryRun(flags)) return { ok: true, stage: 'plan', effects: false, action: 'inbox', channel: 'manual_pull', name: planned.name };
@@ -373,8 +375,20 @@ async function inbox(flags: Map<string, string | boolean>, host: SessionMessagin
   const { accepted, refused } = await receiveSessionMessages(host, attachment, transport, device, { includeDelivered: true });
   const messages = [];
   const reportFailed: Array<{ messageId: string; code: string }> = [];
+  const handedToCodex: Array<{ messageId: string; from: string; sentAt: string; state: string }> = [];
   let reported = false;
   for (const { message, frame, queued } of accepted) {
+    // A watcher already handed it to Codex (its thread runs it, or will once open): pulling it here too would run it
+    // twice. It is listed, not pulled or reported; --include-handed pulls it anyway (for a Codex queue that was cleared).
+    let handed: string | null = null;
+    try {
+      const state = (await readSessionDeliveryReceipt(host.home, message.messageId))?.state ?? null;
+      handed = state === 'submitting' || state === 'queued' || state === 'observed' ? state : null;
+    } catch { handed = null; }
+    if (handed && queued && !includeHanded) {
+      handedToCodex.push({ messageId: message.messageId, from: message.sender.name, sentAt: message.createdAt, state: handed });
+      continue;
+    }
     // Recorded before it is shown: a manual pull stops any later automatic delivery of this message.
     // A failed report is not shown (the message stays queued and comes back on the next inbox), and every
     // message already recorded delivered is still shown. A message the platform already lists as delivered
@@ -388,13 +402,17 @@ async function inbox(flags: Map<string, string | boolean>, host: SessionMessagin
       continue;
     }
     messages.push({ messageId: message.messageId, from: message.sender.name, to: message.recipient.name,
-      sentAt: message.createdAt, replyTo: message.replyTo, delivery, frame });
+      sentAt: message.createdAt, replyTo: message.replyTo, delivery, frame, ...(handed ? { handedToCodex: true } : {}) });
   }
   if (reported) await flushOutbox();
   // Failed requests are removed only now, when nothing above can throw: a failed poll or write shows them next time.
   await clearShownFailures(host.home, outbox.values());
-  return { ok: true, channel: 'manual_pull', name: attachment.name, messages, reportFailed, refused, outbox: [...outbox.values()] };
+  return { ok: true, channel: 'manual_pull', name: attachment.name, messages, reportFailed, refused, outbox: [...outbox.values()],
+    ...(handedToCodex.length ? { handedToCodex, hint: HANDED_TO_CODEX_HINT } : {}) };
 }
+
+const HANDED_TO_CODEX_HINT = 'Already handed to Codex by the watcher: it runs in the attached thread (open the thread in Codex if it '
+  + 'waits). msg inbox --include-handed pulls it here as well, and then it can run twice.';
 
 async function received(flags: Map<string, string | boolean>, host: SessionMessagingHost) {
   const messageId = text(flags, 'message');

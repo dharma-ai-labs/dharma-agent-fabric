@@ -32,6 +32,7 @@ async function fixture(serviceError?: string, service: 'relay' | 'session' = 're
     runDemoSupervisor: async (options: {signal: AbortSignal}) => {signal = options.signal; return {};},
     superviseRelay: async () => {if (serviceError && service === 'relay') throw new Error(serviceError); return {restarts: 0};},
     superviseNamedSessions: async () => {if (serviceError && service === 'session') throw new Error(serviceError);},
+    superviseRelayCodexQueueWatchers: async () => {},
     readFile: async () => JSON.stringify({pid: runtime.pid}),
     rm: async () => {events.push('binding-removed');},
   };
