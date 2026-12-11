@@ -776,7 +776,7 @@ test('a wake pass re-reads the attachment before each codex queue call', async (
   } finally { await f.cleanup(); }
 });
 
-test('msg inbox marks a message a watcher already handed to Codex, so a manual pull is not mistaken for the only copy', async () => {
+test('msg inbox does not pull a message a watcher already handed to Codex (it would run twice) unless --include-handed', async () => {
   const f = await setup(fake => [ok(fake)]);
   try {
     const handed = f.platform.add('queued into Codex');
@@ -784,8 +784,13 @@ test('msg inbox marks a message a watcher already handed to Codex, so a manual p
     const fresh = f.platform.add('never handed over');
     const { sessionMessageCommand } = await import('./sessionMessageCommands.js');
     const inbox = await sessionMessageCommand('inbox', new Map([['name', 'ef']]), f.host);
-    const listed = new Map((inbox.messages as Array<{ messageId: string; handedToCodex?: boolean }>).map(item => [item.messageId, item]));
-    assert.equal(listed.get(handed.messageId)?.handedToCodex, true);
-    assert.equal(listed.get(fresh.messageId)?.handedToCodex, undefined);
+    assert.deepEqual((inbox.messages as Array<{ messageId: string }>).map(item => item.messageId), [fresh.messageId]);
+    assert.deepEqual((inbox.handedToCodex as Array<{ messageId: string; state: string }>).map(item => [item.messageId, item.state]),
+      [[handed.messageId, 'queued']]);
+    assert.match(String(inbox.hint), /--include-handed/);
+    assert.deepEqual(f.platform.messages.get(handed.messageId)!.delivery, { state: 'queued' }, 'not reported manual_pull');
+    const forced = await sessionMessageCommand('inbox', new Map<string, string | boolean>([['name', 'ef'], ['include-handed', true]]), f.host);
+    const listed = (forced.messages as Array<{ messageId: string; handedToCodex?: boolean }>).find(item => item.messageId === handed.messageId);
+    assert.equal(listed?.handedToCodex, true);
   } finally { await f.cleanup(); }
 });

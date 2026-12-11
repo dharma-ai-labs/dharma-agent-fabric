@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { SESSION_NAME_PATTERN } from '@dharma-ai-labs/agent-fabric-contracts';
 import type { LocalSessionAttachment } from './sessionNames.js';
@@ -45,14 +45,37 @@ function watchPath(home: string, name: string, suffix: string) {
 
 export function sessionWatchLockPath(home: string, name: string) { return watchPath(home, name, 'lock'); }
 
+/**
+ * Runs `remove` while holding the name's takeover mutex (`<name>.lock.takeover`, created exclusively). A lock file is
+ * only ever created with an exclusive open, and only ever removed by someone other than its holder under this mutex,
+ * after reading it again: so a stale takeover and the release of an exited watcher's lock can never remove a lock that
+ * a live watcher has just taken, and the lock path is never emptied while a live watcher holds it. Returns false when
+ * the mutex is busy. A mutex left by a process that died inside it (a few milliseconds of work) is stale after 30 s.
+ */
+export async function withSessionWatchLockMutex(home: string, name: string, remove: () => Promise<boolean>): Promise<boolean> {
+  const path = `${sessionWatchLockPath(home, name)}.takeover`;
+  for (let attempt = 0; ; attempt += 1) {
+    try { await (await open(path, 'wx', 0o600)).close(); break; } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || attempt > 0) return false;
+      try { if (Date.now() - (await stat(path)).mtimeMs < 30_000) return false; } catch { /* gone: try again */ }
+      await rm(path, { force: true });
+    }
+  }
+  try { return await remove(); } finally { await rm(path, { force: true }); }
+}
+
 /** Removes the name's lock when it still names `pid`, a watcher process the caller saw exit. A force-killed watcher
  * cannot remove its own lock, and a later process given the same pid would otherwise hold the name forever. */
 export async function releaseExitedWatcherLock(home: string, name: string, pid: number): Promise<void> {
   const path = sessionWatchLockPath(home, name);
-  try {
-    const holder = JSON.parse(await readFile(path, 'utf8')) as { pid?: unknown };
-    if (holder.pid === pid) await rm(path, { force: true });
-  } catch { /* no lock, or not readable: nothing to release */ }
+  await withSessionWatchLockMutex(home, name, async () => {
+    try {
+      const holder = JSON.parse(await readFile(path, 'utf8')) as { pid?: unknown };
+      if (holder.pid !== pid) return false;
+    } catch { return false; }
+    await rm(path, { force: true });
+    return true;
+  });
 }
 
 /** Private atomic write: a temp file in the same directory, then rename. */

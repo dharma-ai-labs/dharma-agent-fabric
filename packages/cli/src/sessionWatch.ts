@@ -1,6 +1,6 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import type { KeyObject } from 'node:crypto';
-import { link, mkdir, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -32,6 +32,7 @@ import {
   processAlive,
   receiveOnlyHint,
   WAKE_CONSENT,
+  withSessionWatchLockMutex,
   writeSessionWatchRecord,
   type CodexQueueWatchMode,
   type SessionWatchStatusRecord,
@@ -198,6 +199,25 @@ export function codexQueueArguments(command: { file: string; args: string[] }, t
   return [...command.args, 'queue', '--thread', threadId, '--message', message];
 }
 
+/** `codex queue` calls this process is running. When the process exits (a crash included) it ends them with their trees,
+ * so no call outlives the watcher that made it and commits after a restarted watcher has already queued again. */
+const liveQueueCalls = new Set<ChildProcess>();
+let liveQueueCallsGuarded = false;
+function endLiveQueueCallsOnExit() {
+  if (liveQueueCallsGuarded) return;
+  liveQueueCallsGuarded = true;
+  process.once('exit', () => {
+    for (const child of liveQueueCalls) {
+      if (!child.pid || child.exitCode !== null || child.signalCode !== null) continue;
+      if (process.platform === 'win32') {
+        try { spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore', timeout: 5_000 }); } catch { /* best effort */ }
+      } else {
+        try { child.kill('SIGKILL'); } catch { /* already gone */ }
+      }
+    }
+  });
+}
+
 /** The real port: `codex queue --thread` with a 60 s kill, a read-only `queued_items` lookup and an
  * incremental rollout reader. Every read fails closed. */
 export function createCodexDeliveryPort(input: { codexHome: string; codexCommand: { file: string; args: string[] };
@@ -207,13 +227,16 @@ export function createCodexDeliveryPort(input: { codexHome: string; codexCommand
     queue: (threadId, message) => new Promise<CodexQueueResult>((done, fail) => {
       const child = spawn(input.codexCommand.file, codexQueueArguments(input.codexCommand, threadId, message),
         { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+      endLiveQueueCallsOnExit();
+      liveQueueCalls.add(child);
       let stdout = '';
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', (chunk: string) => { if (stdout.length < 65_536) stdout += chunk; });
       const timer = setTimeout(() => child.kill('SIGKILL'), input.timeoutMs ?? CODEX_QUEUE_TIMEOUT_MS);
-      child.once('error', error => { clearTimeout(timer); fail(error); });
+      child.once('error', error => { clearTimeout(timer); liveQueueCalls.delete(child); fail(error); });
       child.once('close', (code, signal) => {
         clearTimeout(timer);
+        liveQueueCalls.delete(child);
         done({ exitCode: code ?? (signal ? 137 : null), stdout });
       });
     }),
@@ -274,18 +297,17 @@ export async function withSessionWatchLock<T>(home: string, name: string, run: (
       let holder: { pid?: unknown } | null = null;
       try { seen = await readFile(path, 'utf8'); holder = JSON.parse(seen) as { pid?: unknown }; } catch { holder = null; }
       if (seen === null || holder === null || processAlive(holder.pid)) throw new Error('session_watch_already_running');
-      // Two takers can both find the same dead holder. Move the file aside first and check it is still the one read:
-      // if another taker's fresh lock was moved instead, put it back and give way.
-      const aside = `${path}.${token}.stale`;
-      try { await rename(path, aside); } catch { throw new Error('session_watch_already_running'); }
-      let moved: string | null = null;
-      try { moved = await readFile(aside, 'utf8'); } catch { moved = null; }
-      if (moved !== seen) {
-        try { await link(aside, path); } catch { /* a third lock exists: that one stands */ }
-        await rm(aside, { force: true });
-        throw new Error('session_watch_already_running');
-      }
-      await rm(aside, { force: true });
+      // Removed only under the takeover mutex and only if it is still the dead holder's file: two takers (or a taker and
+      // the relay releasing an exited watcher's lock) never remove a lock another watcher has just taken. The new lock
+      // is then created exclusively, so at most one of them gets it.
+      const removed = await withSessionWatchLockMutex(home, name, async () => {
+        let current: string | null = null;
+        try { current = await readFile(path, 'utf8'); } catch { current = null; }
+        if (current !== null && current !== seen) return false;
+        await rm(path, { force: true });
+        return true;
+      });
+      if (!removed) throw new Error('session_watch_already_running');
     }
   }
   try { return await run(); } finally {
@@ -388,8 +410,8 @@ async function watchPass(input: WatchPassInput) {
           entries.push({ messageId, action: 'uncertain' });
           continue;
         }
-        // A `codex queue` can commit until its 60 s kill (or later, if the watcher that ran it died and left it
-        // running): no second call before then.
+        // A `codex queue` can commit until its 60 s kill (a watcher that exits ends its calls first): no second
+        // call before then.
         if (now.getTime() - Date.parse(receipt.submittedAt ?? now.toISOString()) < CODEX_QUEUE_TIMEOUT_MS) {
           await save({ ...receipt, emptyReads: reads });
           entries.push({ messageId, action: 'reconciling' });
