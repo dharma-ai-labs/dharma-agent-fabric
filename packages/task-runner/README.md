@@ -182,6 +182,14 @@ and after each command):
   starts `git status` inside a submodule folder that the task turned into a
   repository with its own filters. A changed submodule commit is still
   reported when Git can resolve it.
+- Lists changes in the write-scope check against a relay-owned copy of the
+  worktree index made right after `git worktree add` (`GIT_INDEX_FILE`), never
+  the worktree index, which the provider can write: assume-unchanged or
+  skip-worktree flags, stat data or staged entries there cannot hide a change.
+  `git diff` runs with `--no-renames`, so a file moved from outside the write
+  paths into them is listed under both names. `.gitignore` and `.gitattributes`
+  files count in every case (`.GITIGNORE`), because a case-insensitive file
+  system reads them as the folder's file.
 - Checks submodule folders in the write-scope check: `git diff` and
   `git ls-files --others` never look inside a submodule folder, so the relay
   records what each submodule folder of the starting commit held right after
