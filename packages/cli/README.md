@@ -249,6 +249,11 @@ codes only. When setup ends with `shared_repository_pending`, the result's
 - `approval_required`: the release is R3 or R4. Install it with
   `dharma skills sync --approval-id <evaluation-authorization-id>`.
 - `rollout_not_offered`: HQ offered no release to this endpoint.
+- `repository_release_cleared`: HQ's current release for this repository is
+  its clear baseline, which carries no skills, usually because every newer
+  release was rolled back automatically. With the relay stopped, a repository
+  owner reviews `dharma repositories restore --workspace-id <id> --dry-run`,
+  applies that plan with `--apply`, and then resumes setup.
 - `installed_bundle_lacks_repository_knowledge`: a release installed but it
   carries no shared repository knowledge.
 - `install_failed[:<errno>]` or `preparation_failed[:<errno>]`: a local failure.
