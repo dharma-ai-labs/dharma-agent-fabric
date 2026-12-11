@@ -597,6 +597,73 @@ test('relay and setup refuse a private-group provider directory that an ACL open
   });
 });
 
+// GA clean-host finding (8x5=40), CLI 0.2.231 on 2026-12-11: Node from the official tarball under ~/.local/node-v24, then
+// npm i -g @openai/codex, under Ubuntu's umask 0002. npm leaves codex.js and the package directories 0775, owned by the
+// user's own private group. The relay guard ran that codex; setup refused it with relay_startup_codex_path_invalid, as
+// the codex executable's byte check still refused any group write bit. Setup now holds the codex executable to the same
+// private-group rule as its directories; another member, a shared group, an ACL or a world write bit stay refused, and
+// setup's error names the entry and the chmod that fixes it.
+async function npmCodexUnderPrivateGroup(local: string) {
+  const node = join(local, 'node-v24'), bin = join(node, 'bin'), pkg = join(node, 'lib', 'node_modules', '@openai', 'codex');
+  await mkdir(bin, {recursive: true}); await mkdir(join(pkg, 'bin'), {recursive: true});
+  const codex = join(pkg, 'bin', 'codex.js');
+  await writeFile(codex, '#!/bin/sh\nexit 0\n');
+  await symlink(join('..', 'lib', 'node_modules', '@openai', 'codex', 'bin', 'codex.js'), join(bin, 'codex'));
+  // The tarball's own directories keep 0755; npm creates the package directories and the bin file under the umask.
+  for (const path of [node, bin, join(node, 'lib'), join(node, 'lib', 'node_modules')]) await chmod(path, 0o755);
+  for (const path of [join(node, 'lib', 'node_modules', '@openai'), pkg, join(pkg, 'bin'), codex]) await chmod(path, 0o775);
+  return {bin, codex};
+}
+
+test('setup accepts an npm-installed codex whose 0775 executable and directories belong to the user\'s own private group', {skip: process.platform !== 'linux'}, async () => {
+  const launchers = await import('./repositoryLaunchers.js' as string) as ProviderPathChecks;
+  await privateGroupHost(async ({local, accounts}) => {
+    const {bin} = await npmCodexUnderPrivateGroup(local);
+    const own = await accounts('<user>:x:<gid>:');
+    assert.equal(await launchers.providerFirstOnPathUnsafe('codex', {searchPath: bin, accounts: own}), false, 'relay');
+    assert.equal(await launchers.resolveRepositoryProviderDirectory({provider: 'codex', searchPath: bin, accounts: own}), bin, 'setup');
+    assert.equal(await launchers.providerUnsafePathDiagnosis('codex', {searchPath: bin, accounts: own}), null, 'status');
+  });
+});
+
+test('setup still refuses a group-writable codex executable another user can write, and names the chmod that fixes it', {skip: process.platform !== 'linux'}, async t => {
+  const launchers = await import('./repositoryLaunchers.js' as string) as ProviderPathChecks;
+  await privateGroupHost(async ({local, accounts}) => {
+    const {bin, codex} = await npmCodexUnderPrivateGroup(local);
+    // Only codex.js is group-writable here, so it is the entry each refusal names.
+    await chmod(local, 0o755);
+    for (const path of [dirname(dirname(dirname(codex))), dirname(dirname(codex)), dirname(codex)]) await chmod(path, 0o755);
+    const remedy = `chmod go-w '${codex}'`;
+    for (const [groups, otherUsers, why] of [
+      ['<user>:x:<gid>:alice', '', 'another member'],
+      ['staff:x:<gid>:', '', 'not named after the user'],
+      ['<user>:x:<gid>:', 'alice:x:4242:<gid>::/home/alice:/bin/sh\n', "another user's primary group"],
+      ['other:x:1:', '', 'the group is not listed'],
+    ] as const) {
+      const shared = await accounts(groups, otherUsers);
+      assert.equal(await launchers.providerFirstOnPathUnsafe('codex', {searchPath: bin, accounts: shared}), true, `relay: ${why}`);
+      await assert.rejects(launchers.resolveRepositoryProviderDirectory({provider: 'codex', searchPath: bin, accounts: shared}),
+        (error: Error) => error.message.startsWith('relay_startup_codex_path_invalid: ') && error.message.includes(remedy)
+          && error.message.endsWith('pass --provider <codex|claude|agy|hermes>.'), `setup: ${why}`);
+      assert.equal((await launchers.providerUnsafePathDiagnosis('codex', {searchPath: bin, accounts: shared}))?.path, codex, `status: ${why}`);
+    }
+    const own = await accounts('<user>:x:<gid>:');
+    await chmod(codex, 0o777);
+    assert.equal(await launchers.providerFirstOnPathUnsafe('codex', {searchPath: bin, accounts: own}), true, 'relay: world-writable');
+    await assert.rejects(launchers.resolveRepositoryProviderDirectory({provider: 'codex', searchPath: bin, accounts: own}),
+      (error: Error) => error.message.startsWith('relay_startup_codex_path_invalid: ') && error.message.includes(remedy),
+      'setup: world-writable');
+    await chmod(codex, 0o775);
+    assert.equal(await launchers.resolveRepositoryProviderDirectory({provider: 'codex', searchPath: bin, accounts: own}), bin, 'setup: private group');
+    if (!await grantOtherUserByAcl(codex)) {t.skip('this host cannot write a POSIX ACL'); return;}
+    assert.equal((await lstat(codex)).mode & 0o777, 0o775, 'the ACL mask shows as the group bits');
+    assert.equal(await launchers.providerFirstOnPathUnsafe('codex', {searchPath: bin, accounts: own}), true, 'relay: behind an ACL');
+    await assert.rejects(launchers.resolveRepositoryProviderDirectory({provider: 'codex', searchPath: bin, accounts: own}),
+      (error: Error) => error.message.startsWith('relay_startup_codex_path_invalid: ') && error.message.includes(remedy),
+      'setup: behind an ACL');
+  });
+});
+
 test('the unsafe-path diagnosis names the failing entry and the command that fixes it', {skip: process.platform !== 'linux'}, async () => {
   const launchers = await import('./repositoryLaunchers.js' as string) as ProviderPathChecks;
   await privateGroupHost(async ({local, bin, accounts}) => {
