@@ -70,8 +70,45 @@ When a task names registered commands, `allowedCommandArgv` is empty. For
 Claude tasks this means no `Bash(...)` tools: the commands run only in the
 sandboxed acceptance loop after the provider stops. Codex keeps its own shell
 under its own sandbox setting, which limits writes and network but not reads;
-that shell is outside this boundary (see docs/10, T11 residuals). Every named command must still resolve in the policy the relay
-loaded before the provider started; the workspace policy file is not read again.
+that shell is outside this boundary (see docs/10, T11 residuals). Every named
+command must still resolve in the policy the relay loaded before the provider
+started; no command lookup reads the workspace policy file again.
+
+### Command policy snapshot
+
+For command lookups, the relay reads `<workspace>/.dharma/approved-policy.json`
+once per task, at admission, before the skill activation lock, `started` and the
+provider. It then calls `snapshotRegisteredCommandPolicy(task, policy)`: a copy
+of the policy entries for the commands the task names in `authority.commands`,
+with the task ID, organization ID and policy revision, frozen at every level. It
+passes the copy to `executeTask({ commandPolicy })`. The runner checks that the
+copy belongs to this task (task ID, organization, revision) and is frozen, or it
+fails before any worktree or process starts. Every command lookup, before and
+after the provider, reads only this copy. A caller that passes no copy gets one
+taken from `policy` before anything runs.
+
+The provider runs unsandboxed as the relay user, so it can rewrite the policy
+file or the workspace launchers (`.dharma/bin/dharma`, `.dharma/bin/dharma.cmd`)
+while it runs. That changes nothing for the task it runs in: its commands come
+from the copy taken at admission. A registered command cannot change them at
+all: the sandbox does not show the workspace, only the task worktree.
+
+What this does not cover: the registered commands in the policy file are local
+operator configuration, not part of the server-signed workspace authorization,
+and nothing pins them. The next task reads the file as it is then. A pin kept on
+this host would not help, because the provider runs as the same user and could
+rewrite the pin as well. Closing this needs the registered commands inside the
+server-signed authorization.
+
+### Other routes to a registered command
+
+- `remediation_smoke` tasks are tasks like any other. They pass the same
+  admission and their commands run in the same sandbox.
+- Skill smoke checks start only from the operator's
+  `dharma skills sync --smoke-command <id>`. No task field names one, the task
+  path installs no skill, and the relay's automatic skill activation passes no
+  smoke command. A smoke check runs in the installed bundle's folder, on the
+  host, outside the sandbox.
 
 ### The sandbox
 
@@ -182,6 +219,14 @@ and after each command):
   starts `git status` inside a submodule folder that the task turned into a
   repository with its own filters. A changed submodule commit is still
   reported when Git can resolve it.
+- Lists changes in the write-scope check against a relay-owned copy of the
+  worktree index made right after `git worktree add` (`GIT_INDEX_FILE`), never
+  the worktree index, which the provider can write: assume-unchanged or
+  skip-worktree flags, stat data or staged entries there cannot hide a change.
+  `git diff` runs with `--no-renames`, so a file moved from outside the write
+  paths into them is listed under both names. `.gitignore` and `.gitattributes`
+  files count in every case (`.GITIGNORE`), because a case-insensitive file
+  system reads them as the folder's file.
 - Checks submodule folders in the write-scope check: `git diff` and
   `git ls-files --others` never look inside a submodule folder, so the relay
   records what each submodule folder of the starting commit held right after
@@ -250,7 +295,15 @@ What this does not cover:
 - No seccomp filter yet. On bubblewrap below 0.8.0, nested user namespaces are
   not blocked.
 - Skill smoke checks (`dharma skills sync --smoke-command`) are an operator
-  command, outside this sandbox.
+  command, outside this sandbox. No task starts one (see "Other routes to a
+  registered command").
+- The registered commands in the approved policy file are not server-signed or
+  pinned; a later task reads the file as it is then (see "Command policy
+  snapshot").
+- After a completed task with a skill bundle, the relay reads the workspace
+  policy file again, after the provider ran, for the content-transmission check
+  before it uploads the task's trajectory. That read decides only whether
+  evidence is uploaded; it never supplies a command or its argv.
 
 ## Receipt-required tasks
 
