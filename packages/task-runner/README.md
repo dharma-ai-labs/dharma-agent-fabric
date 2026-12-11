@@ -89,9 +89,16 @@ can create user namespaces and use capabilities inside them for its own setup.
 Every program bubblewrap starts runs under the stacked child profile
 `bwrap-dharma-child`: it gets no capabilities and cannot create user
 namespaces, even when bubblewrap is asked to keep capabilities (`--cap-add`).
-That fits the relay, which always passes `--cap-drop ALL`. bubblewrap's own
-setup code stays open to every local user. The profile follows AppArmor's
-`bwrap-userns-restrict` profile.
+That fits the relay, which always passes `--cap-drop ALL`. It does not cover
+code a local user loads into bubblewrap itself, for example with `LD_PRELOAD`
+or a debugger: that code runs under bubblewrap's own grants and can create user
+namespaces with capabilities inside them. As with AppArmor's own bubblewrap
+profile, installing it comes close to lifting the restriction for any local
+user who sets out to get around it. Install it only where every local user is
+trusted, or let only the relay's user run bubblewrap
+(`sudo dpkg-statoverride --update --add root <group> 0750 /usr/bin/bwrap`,
+with the relay's user in that group; the probe accepts that mode). The profile
+follows AppArmor's `bwrap-userns-restrict` profile.
 
 ```text
 # Dharma Agent Fabric command sandbox, for hosts where kernel.apparmor_restrict_unprivileged_userns=1
