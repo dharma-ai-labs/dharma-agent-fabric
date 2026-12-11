@@ -18,7 +18,9 @@ Anthropic's directory reads the listing from the plugin's `.claude-plugin/plugin
   Claude, and the listing claims no client or surface that has not been tested.
 - The marketplace entry in `.claude-plugin/marketplace.json` overrides the display
   fields of `plugin.json`, so its `displayName`, `description` and `version` must match.
-- The directory icon is `.claude-plugin/icon.png`, a copy of `assets/logo.png`.
+- The directory icon is `.claude-plugin/icon.png`, a copy of the cleaned Dharma mark used by the
+  Codex and OpenAI listing (`plugins/dharma-agent-fabric/assets/logo.png`). The plugin's own
+  `assets/logo.png` is the older icon with a faint sparkle; the directory does not use it.
 - Keep maintainer text, such as the source-parity notes below, out of the plugin README.
 
 `npm run plugin:claude:listing:check` enforces these rules. Each release that

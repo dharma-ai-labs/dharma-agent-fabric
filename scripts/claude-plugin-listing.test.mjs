@@ -37,11 +37,13 @@ test('display name and short description match the approved Codex and OpenAI lis
   assert.equal(entry().description, plugin.description);
 });
 
-test('the directory icon is at .claude-plugin/icon.png and is the released logo', () => {
+// The cleaned Dharma mark, as in the Codex and OpenAI listing: the older Claude assets/logo.png carries a faint sparkle.
+test('the directory icon is at .claude-plugin/icon.png and is the cleaned Dharma mark of the Codex listing', () => {
   assert.equal(manifest().icon, './.claude-plugin/icon.png');
   const icon = readFileSync(resolve(repository, PLUGIN, '.claude-plugin/icon.png'));
   assert.ok(icon.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), 'a PNG file');
-  assert.ok(icon.equals(readFileSync(resolve(repository, PLUGIN, 'assets/logo.png'))));
+  assert.ok(icon.equals(readFileSync(resolve(repository, 'plugins/dharma-agent-fabric', codex().logo))));
+  assert.ok(!icon.equals(readFileSync(resolve(repository, PLUGIN, 'assets/logo.png'))), 'not the icon with the sparkle');
 });
 
 test('the README opens with the approved About, verbatim and in order, before any other section', () => {

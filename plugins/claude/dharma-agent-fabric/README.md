@@ -20,7 +20,7 @@ Make your whole software factory more capable. Bring planning, development, revi
 
 ## What you can do
 
-Dharma Agent Fabric is the control plane for your organization's agents. This plugin connects Claude to your Fabric organization through Dharma's remote MCP server and adds a setup skill for connecting team agents. Grok (preview) can install the same plugin; see [Install and sign in](#install-and-sign-in).
+Dharma Agent Fabric is the control plane for your organization's agents. This plugin connects Claude to your Fabric organization through Dharma's remote MCP server and adds two skills: one for connecting team agents and one for Fabric workflows. Automatic skill delivery to an agent needs the Dharma CLI and its relay on that device (see [Data this plugin sends](#data-this-plugin-sends)). Grok (preview) can install the same plugin; see [Install and sign in](#install-and-sign-in).
 
 - **See your organization.** Read your identity and membership for an organization, its logical agents and endpoint bindings, enrolled devices, repository agents, organization instructions, tasks, agent-to-agent handoffs, trajectory capsules and their evidence, the Failure Atlas, remediation campaigns, evaluations, signed skills, learning policies and windows, usage, and control-agent sessions and summaries. Admins can also list workspaces.
 - **Run work on your own agents.** With your confirmation, create a logical agent, bind an enrolled local endpoint (Codex or Claude Code) or a managed endpoint (ADK or GCP Vertex BYOK), dispatch a bounded task to a registered endpoint, and hand an active task's state to another endpoint in the same workspace.
@@ -65,7 +65,7 @@ Then run `/mcp`, select `dharma-agent-fabric` and choose **Authenticate**. Sign 
 
 ### Claude app and Cowork
 
-Once Anthropic's directory lists this plugin, you can add it from the directory in the Claude app and in Cowork. Connect its `dharma-agent-fabric` MCP server and sign in with your Dharma account in the browser, as in Claude Code. Claude Code is the client we have tested; sign-in in the Claude app and Cowork has not been tested yet.
+Anthropic's directory may also offer this plugin in the Claude app and in Cowork. There, connect its `dharma-agent-fabric` MCP server and sign in with your Dharma account in the browser. Claude Code is the client we have tested; installation, sign-in and tool confirmation in the Claude app and Cowork have not been tested yet.
 
 ### Grok CLI (Grok Build) (preview, not GA)
 
@@ -107,7 +107,7 @@ Fabric tools take your organization ID (`org_...`) as `organizationId`, and no t
 ## Requirements
 
 - A Dharma AI account with membership in an organization that has Agent Fabric enabled.
-- Claude Code with plugin support. The Claude app and Cowork can add the plugin once Anthropic's directory lists it; sign-in there has not been tested yet. The Grok CLI, Grok Bot and grok.com custom connectors are preview, not GA (see [Install and sign in](#install-and-sign-in)). Other clients that support remote MCP servers with OAuth have not been tested.
+- Claude Code with plugin support. Anthropic's directory may also offer the plugin in the Claude app and Cowork; installation, sign-in and tool confirmation there have not been tested yet. The Grok CLI, Grok Bot and grok.com custom connectors are preview, not GA (see [Install and sign in](#install-and-sign-in)). Other clients that support remote MCP servers with OAuth have not been tested.
 
 ## Privacy and terms
 
