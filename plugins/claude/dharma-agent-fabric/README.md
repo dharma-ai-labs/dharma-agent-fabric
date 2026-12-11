@@ -16,7 +16,7 @@ Connect local coding agents and managed agents in one organization, across diffe
 
 Make your whole company’s AI experience seamless. Your team’s agents automatically receive shared knowledge and skills without having to connect them to repositories manually. Each agent learns your way of working and carries its own rules and local checks into every task, helping prevent repeated mistakes without using extra model tokens to run those checks, while sharing best practices across the organization.
 
-Make your whole software factory more capable. Bring planning, development, review and verification together around shared knowledge. Give your dots richer context, stronger collaboration and skills shaped by the way your team works.
+Make your whole software factory more capable. Bring planning, development, review and verification together around shared knowledge. Give your agents richer context, stronger collaboration and skills shaped by the way your team works.
 
 ## What you can do
 
