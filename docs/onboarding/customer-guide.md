@@ -412,11 +412,16 @@ Know what it allows before you install it. Any local user or program can run
 bubblewrap, and with this profile bubblewrap can create user namespaces and use
 capabilities inside them to set up its sandbox. The programs bubblewrap starts
 run under a child profile: they get no capabilities and cannot create user
-namespaces, even when bubblewrap is asked to keep capabilities. So bubblewrap
-cannot be used to give another program what the restriction takes away, but
-bubblewrap's own setup code is open to every local user. If you do not trust
-every local user, weigh that before you install it. The profile follows
-AppArmor's `bwrap-userns-restrict` profile.
+namespaces, even when bubblewrap is asked to keep capabilities. That covers the
+programs bubblewrap starts, not code a local user loads into bubblewrap itself,
+for example with `LD_PRELOAD` or a debugger: that code runs under bubblewrap's
+own grants and can create user namespaces with capabilities inside them. So,
+as with AppArmor's own bubblewrap profile, installing this profile comes close
+to lifting the restriction for any local user who sets out to get around it.
+Install it only where you trust every local user, or let only the relay's user
+run bubblewrap: create a group for it, add the relay's user, and run
+`sudo dpkg-statoverride --update --add root <group> 0750 /usr/bin/bwrap`. The
+profile follows AppArmor's `bwrap-userns-restrict` profile.
 
 ```text
 # Dharma Agent Fabric command sandbox, for hosts where kernel.apparmor_restrict_unprivileged_userns=1
