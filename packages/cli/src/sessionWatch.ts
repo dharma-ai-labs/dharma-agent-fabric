@@ -27,6 +27,15 @@ import {
   type SessionMessageTransport,
   type SessionMessagingHost,
 } from './sessionNames.js';
+import {
+  codexQueueWatchMode,
+  processAlive,
+  receiveOnlyHint,
+  WAKE_CONSENT,
+  writeSessionWatchRecord,
+  type CodexQueueWatchMode,
+  type SessionWatchStatusRecord,
+} from './sessionWatchState.js';
 
 /** S1 6.1, 6.4 and 4.5. */
 export const CODEX_QUEUE_TIMEOUT_MS = 60_000;
@@ -40,6 +49,9 @@ export interface CodexRolloutView {
   find(key: string): { turnId: string; outcome: SessionMessageDeliveryOutcome | null } | null;
   /** When the thread last became idle; null while a turn is open (busy). */
   idleSince: Date | null;
+  /** The thread is idle and its last turn ended with `turn_aborted` (an interrupt). Codex then holds queued input
+   * until the next user turn instead of starting one. */
+  lastTurnInterrupted?: boolean;
 }
 /** The only Codex operations the watcher uses: `codex queue --thread`, a read-only queue-row lookup
  * and the attached thread's rollout. There is deliberately no `exec resume` (S1 3.2). */
@@ -63,6 +75,7 @@ export class CodexRolloutTracker {
   #lines = 0;
   #openTurn: string | null = null;
   #idleSince: Date | null = null;
+  #lastEnded: 'complete' | 'aborted' | null = null;
   readonly #turns = new Map<string, { ended: 'complete' | 'aborted' | null; realUsers: number }>();
   readonly #keys = new Map<string, string>();
   constructor(readonly threadId: string) {}
@@ -101,12 +114,13 @@ export class CodexRolloutTracker {
       this.#openTurn = turnId;
       this.#turns.set(turnId, { ended: null, realUsers: 0 });
       this.#idleSince = null;
+      this.#lastEnded = null;
     } else if ((kind === 'task_complete' || kind === 'turn_aborted') && (turnId ?? this.#openTurn)) {
       const id = (turnId ?? this.#openTurn)!;
       const turn = this.#turns.get(id) ?? { ended: null, realUsers: 0 };
       turn.ended = kind === 'task_complete' ? 'complete' : 'aborted';
       this.#turns.set(id, turn);
-      if (this.#openTurn === id) { this.#openTurn = null; this.#idleSince = at; }
+      if (this.#openTurn === id) { this.#openTurn = null; this.#idleSince = at; this.#lastEnded = turn.ended; }
     } else if (record.type === 'response_item' && kind === 'message' && payload.role === 'user') {
       const metadata = payload.internal_chat_message_metadata_passthrough as Record<string, unknown> | undefined;
       const id = typeof metadata?.turn_id === 'string' ? metadata.turn_id : this.#openTurn;
@@ -131,6 +145,7 @@ export class CodexRolloutTracker {
     const keys = new Map(this.#keys);
     return {
       idleSince: this.#idleSince,
+      lastTurnInterrupted: this.#openTurn === null && this.#lastEnded === 'aborted',
       find(key) {
         const turnId = keys.get(key.toLowerCase());
         if (!turnId) return null;
@@ -173,8 +188,14 @@ export function defaultCodexCommand(env: Record<string, string | undefined>): { 
   }
   return { file: 'codex', args: [] };
 }
-function codexCommand(path: string) {
+export function codexCommand(path: string) {
   return /\.(c|m)?js$/i.test(path) ? { file: process.execPath, args: [resolve(path)] } : { file: path, args: [] };
+}
+
+/** The exact `codex queue` call. codex-cli 0.174.0 refuses `--no-daemon` on `codex queue`, so it is never added. */
+export function codexQueueArguments(command: { file: string; args: string[] }, threadId: string, message: string): string[] {
+  if (command.file === '--no-daemon' || command.args.includes('--no-daemon')) throw new Error('codex_queue_no_daemon_refused');
+  return [...command.args, 'queue', '--thread', threadId, '--message', message];
 }
 
 /** The real port: `codex queue --thread` with a 60 s kill, a read-only `queued_items` lookup and an
@@ -184,7 +205,7 @@ export function createCodexDeliveryPort(input: { codexHome: string; codexCommand
   const trackers = new Map<string, { path: string; offset: number; tracker: CodexRolloutTracker }>();
   return {
     queue: (threadId, message) => new Promise<CodexQueueResult>((done, fail) => {
-      const child = spawn(input.codexCommand.file, [...input.codexCommand.args, 'queue', '--thread', threadId, '--message', message],
+      const child = spawn(input.codexCommand.file, codexQueueArguments(input.codexCommand, threadId, message),
         { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
       let stdout = '';
       child.stdout.setEncoding('utf8');
@@ -263,16 +284,15 @@ export async function withSessionWatchLock<T>(home: string, name: string, run: (
   }
 }
 
-function processAlive(pid: unknown) {
-  if (!Number.isSafeInteger(pid) || (pid as number) <= 0) return false;
-  try { process.kill(pid as number, 0); return true; } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
 export type SessionWatchAction = 'queued' | 'submitted_unconfirmed' | 'waiting' | 'reconciling' | 'queued_not_loaded'
-  | 'observed_turn_open' | 'reported' | 'already_delivered' | 'uncertain' | 'error';
-export interface SessionWatchEntry { messageId: string; action: SessionWatchAction; outcome?: SessionMessageDeliveryOutcome; code?: string }
+  | 'queued_after_interrupt' | 'observed_turn_open' | 'reported' | 'already_delivered' | 'uncertain' | 'error';
+export interface SessionWatchEntry { messageId: string; action: SessionWatchAction; outcome?: SessionMessageDeliveryOutcome;
+  code?: string; hint?: string }
+
+export const QUEUED_NOT_LOADED_HINT = 'Codex has the message queued, but no running Codex has this thread open. '
+  + 'Open the thread in Codex; the queued message then runs.';
+export const QUEUED_AFTER_INTERRUPT_HINT = 'Codex has the message queued, but the last turn in this thread was interrupted, so Codex '
+  + 'waits for the next user turn. Send any prompt in that thread (open it first if it is not open) and the queued message runs after it.';
 
 /** One watcher pass for one attached Codex name. Per message: reconcile (receipt, pending row, rollout)
  * before any queue call; `codex queue --thread` only when there is no trace; `delivered` with channel
@@ -285,7 +305,17 @@ export async function watchCodexSessionOnce(input: {
   return withSessionWatchLock(input.host.home, input.attachment.name, () => watchPass(input));
 }
 
-async function watchPass(input: Parameters<typeof watchCodexSessionOnce>[0]) {
+type WatchPassInput = Parameters<typeof watchCodexSessionOnce>[0];
+
+/** Receive-only pass (no wake consent): poll and verify for the name, keep each verified message on this device, and
+ * leave it queued on the platform for `dharma msg inbox`. It never runs `codex queue`, so it never starts a turn. */
+async function receiveOnlyPass(input: WatchPassInput) {
+  const { accepted, refused } = await receiveSessionMessages(input.host, input.attachment, input.transport, input.device);
+  return { ok: true, name: input.attachment.name, mode: 'receive_only' as const, entries: [] as SessionWatchEntry[],
+    waiting: accepted.map(item => item.message.messageId), refused, outbox: [] };
+}
+
+async function watchPass(input: WatchPassInput) {
   const { host, attachment, port, transport } = input;
   const threadId = attachment.threadId!;
   const { accepted, refused } = await receiveSessionMessages(host, attachment, transport, input.device);
@@ -320,8 +350,13 @@ async function watchPass(input: Parameters<typeof watchCodexSessionOnce>[0]) {
         const since = Math.max(Date.parse(receipt?.queuedAt ?? receipt?.submittedAt ?? now.toISOString()),
           rollout.idleSince?.getTime() ?? Number.POSITIVE_INFINITY);
         if (receipt && pending === true && rollout.idleSince && now.getTime() - since >= NOT_LOADED_IDLE_MS) {
-          if (!receipt.queuedNotLoadedAt) await save({ ...receipt, queuedNotLoadedAt: now.toISOString() });
-          entries.push({ messageId, action: 'queued_not_loaded' });
+          if (rollout.lastTurnInterrupted) {
+            // The thread may well be open: Codex holds queued input after an interrupt (not a load problem).
+            entries.push({ messageId, action: 'queued_after_interrupt', hint: QUEUED_AFTER_INTERRUPT_HINT });
+          } else {
+            if (!receipt.queuedNotLoadedAt) await save({ ...receipt, queuedNotLoadedAt: now.toISOString() });
+            entries.push({ messageId, action: 'queued_not_loaded', hint: QUEUED_NOT_LOADED_HINT });
+          }
         } else entries.push({ messageId, action: 'waiting' });
         continue;
       }
@@ -357,55 +392,115 @@ async function watchPass(input: Parameters<typeof watchCodexSessionOnce>[0]) {
   // Parked requests whose post was uncertain last time; a message still queued stays parked.
   let outbox: Awaited<ReturnType<typeof flushSessionOutbox>> = [];
   try { outbox = (await flushSessionOutbox(host.home, transport)).filter(item => item.action !== 'parked'); } catch { outbox = []; }
-  return { ok: true, name: attachment.name, entries, refused, outbox };
+  return { ok: true, name: attachment.name, mode: 'wake' as const, entries, refused, outbox };
 }
 
-const WAKE_CONSENT = 'Delivering with codex queue into an idle thread starts a turn with nobody at the keyboard (auto-wake). '
-  + 'Messages are framed as untrusted text; the session still acts only with its own permissions.';
+/** The fields that decide what a watcher may do. Any change (re-attach, a withdrawn wake consent, another thread or
+ * device, a removed attachment) ends a running loop, so it never delivers under an attachment that is gone. */
+function attachmentFingerprint(attachment: LocalSessionAttachment | null) {
+  return attachment ? JSON.stringify([attachment.bindingId, attachment.threadId ?? null, attachment.revision, attachment.pending,
+    attachment.organizationId, attachment.deviceId, codexQueueWatchMode(attachment), attachment.wake?.consentedAt ?? null]) : null;
+}
 
-/** `dharma sessions watch --provider codex [--name <n>] --allow-wake [--once] [--interval-ms <ms>]`. */
+/** The relay supervisor that started this watcher is still there: on POSIX it is still the parent (an orphan is
+ * re-parented), on Windows the process still exists. */
+function supervisorPresent(pid: number) {
+  return process.platform === 'win32' ? processAlive(pid) : process.ppid === pid;
+}
+
+const DELIVERED_ACTIONS = new Set<SessionWatchAction>(['reported', 'already_delivered']);
+
+/** `dharma sessions watch --provider codex [--name <n>] (--allow-wake | --receive-only) [--once] [--interval-ms <ms>]
+ * [--codex-command <path>] [--supervisor-pid <pid>]`. The relay supervisor starts it with `--supervisor-pid`; then the
+ * wake mode must match the consent recorded on the attachment. */
 export async function sessionWatchCommand(flags: Map<string, string | boolean>, host: SessionMessagingHost,
   makePort: (input: { codexHome: string; codexCommand: { file: string; args: string[] } }) => CodexDeliveryPort = createCodexDeliveryPort,
   signal?: AbortSignal): Promise<Record<string, unknown>> {
   const invalid = 'session_watch_options_invalid';
-  assertSessionFlags(flags, ['provider', 'name', 'allow-wake', 'once', 'interval-ms', 'codex-command', 'dry-run', 'json'],
-    ['allow-wake', 'once', 'dry-run', 'json'], invalid);
+  assertSessionFlags(flags, ['provider', 'name', 'allow-wake', 'receive-only', 'once', 'interval-ms', 'codex-command',
+    'supervisor-pid', 'dry-run', 'json'], ['allow-wake', 'receive-only', 'once', 'dry-run', 'json'], invalid);
   if (flags.get('provider') !== 'codex') throw new Error(invalid);
   const name = flags.get('name') as string | undefined;
   if (name !== undefined && !SESSION_NAME_PATTERN.test(name)) throw new Error(invalid);
   const intervalMs = flags.has('interval-ms') ? Number(flags.get('interval-ms')) : 10_000;
   if (!Number.isSafeInteger(intervalMs) || intervalMs < 1_000 || intervalMs > 300_000) throw new Error(invalid);
+  const receiveOnly = flags.get('receive-only') === true;
+  if (receiveOnly && flags.has('allow-wake')) throw new Error(invalid);
+  const supervisorPid = flags.has('supervisor-pid') ? Number(flags.get('supervisor-pid')) : undefined;
+  if (supervisorPid !== undefined && (!Number.isSafeInteger(supervisorPid) || supervisorPid < 1 || name === undefined
+    || flags.has('once'))) throw new Error(invalid);
   const dryRun = flags.get('dry-run') === true;
-  if (!dryRun && flags.get('allow-wake') !== true) throw new Error('session_watch_wake_consent_required');
+  if (!dryRun && !receiveOnly && flags.get('allow-wake') !== true) throw new Error('session_watch_wake_consent_required');
   const codexNames = name !== undefined ? [] : (await listSessionAttachments(host.home)).filter(item => item.provider === 'codex');
   if (codexNames.length > 1) throw new Error('session_watch_attachment_ambiguous');
   const attachment = name !== undefined ? await readSessionAttachment(host.home, name) : codexNames[0] ?? null;
   if (!attachment || attachment.pending || attachment.provider !== 'codex') throw new Error('session_watch_attachment_invalid');
+  const mode: CodexQueueWatchMode = receiveOnly ? 'receive_only' : 'wake';
+  // Started by the relay: a wake watcher needs the consent recorded at attach time, not only the flag.
+  if (supervisorPid !== undefined && mode === 'wake' && codexQueueWatchMode(attachment) !== 'wake') {
+    throw new Error('session_watch_wake_consent_required');
+  }
   if (dryRun) {
     return { ok: true, stage: 'plan', effects: false, action: 'watch', name: attachment.name, threadId: attachment.threadId,
-      delivery: 'codex_queue', allowWake: flags.get('allow-wake') === true, once: flags.get('once') === true, intervalMs,
-      consent: WAKE_CONSENT };
+      delivery: 'codex_queue', allowWake: flags.get('allow-wake') === true, mode, once: flags.get('once') === true, intervalMs,
+      wakeConsentRecorded: codexQueueWatchMode(attachment) === 'wake',
+      consent: receiveOnly ? receiveOnlyHint(attachment.name) : WAKE_CONSENT };
   }
+  const consent = receiveOnly ? receiveOnlyHint(attachment.name) : WAKE_CONSENT;
   const device = await host.device();
   if (attachment.organizationId !== device.organizationId || attachment.deviceId !== device.deviceId) {
     throw new Error('session_attachment_device_changed');
   }
   const codexHome = host.env.CODEX_HOME ? resolve(host.env.CODEX_HOME) : join(homedir(), '.codex');
   const command = flags.has('codex-command') ? codexCommand(String(flags.get('codex-command'))) : defaultCodexCommand(host.env);
+  // Fails before any network call when the command would carry --no-daemon.
+  codexQueueArguments(command, attachment.threadId!, '');
   const port = makePort({ codexHome, codexCommand: command });
   const transport = await host.transport();
-  const tick = () => watchCodexSessionOnce({ host, attachment, port, transport, device });
-  if (flags.get('once') === true) return { ...await tick(), consent: WAKE_CONSENT };
-  let last: Awaited<ReturnType<typeof tick>> | undefined;
-  while (!signal?.aborted) {
-    try {
-      last = await tick();
-      process.stderr.write(`${JSON.stringify({ stage: 'session_watch_tick', at: host.now().toISOString(),
-        entries: last.entries, refused: last.refused.length })}\n`);
-    } catch (error) {
-      process.stderr.write(`${JSON.stringify({ stage: 'session_watch_failure', code: error instanceof Error ? error.message.slice(0, 120) : 'unknown' })}\n`);
-    }
-    await new Promise<void>(done => { const timer = setTimeout(done, intervalMs); signal?.addEventListener('abort', () => { clearTimeout(timer); done(); }, { once: true }); });
+  const passInput = { host, attachment, port, transport, device };
+  const pass = () => receiveOnly ? receiveOnlyPass(passInput) : watchPass(passInput);
+  if (flags.get('once') === true) {
+    return { ...await withSessionWatchLock(host.home, attachment.name, pass), consent };
   }
-  return { ok: true, name: attachment.name, stopped: true, consent: WAKE_CONSENT, last: last ?? null };
+  // A running loop holds the name's lock for its whole life, so a second watcher for the name (a manual one, or a
+  // second relay) is refused at start instead of taking turns with it.
+  return withSessionWatchLock(host.home, attachment.name, async () => {
+    const fingerprint = attachmentFingerprint(attachment);
+    const startedAt = host.now().toISOString();
+    let last: Awaited<ReturnType<typeof pass>> | undefined;
+    let status: SessionWatchStatusRecord = { schema: 'dharma.session-watch-status/v1', name: attachment.name, pid: process.pid,
+      mode, startedAt, lastTickAt: null, lastDelivery: null, waiting: 0, hint: receiveOnly ? consent : null, lastFailure: null };
+    const record = async () => { try { await writeSessionWatchRecord(host.home, attachment.name, 'status', status); } catch { /* status only */ } };
+    await record();
+    let reason: string | null = null;
+    while (!signal?.aborted) {
+      if (supervisorPid !== undefined && !supervisorPresent(supervisorPid)) { reason = 'supervisor_gone'; break; }
+      let current: LocalSessionAttachment | null = null;
+      try { current = await readSessionAttachment(host.home, attachment.name); } catch { current = null; }
+      if (attachmentFingerprint(current) !== fingerprint) { reason = 'attachment_changed'; break; }
+      const at = host.now().toISOString();
+      try {
+        last = await pass();
+        const delivered = last.entries.filter(entry => DELIVERED_ACTIONS.has(entry.action)).at(-1);
+        status = { ...status, lastTickAt: at,
+          lastDelivery: delivered ? { messageId: delivered.messageId, outcome: delivered.outcome ?? null, at } : status.lastDelivery,
+          waiting: last.mode === 'receive_only' ? last.waiting.length
+            : last.entries.filter(entry => !DELIVERED_ACTIONS.has(entry.action)).length,
+          hint: receiveOnly ? consent : last.entries.find(entry => entry.hint)?.hint ?? null };
+        process.stderr.write(`${JSON.stringify({ stage: 'session_watch_tick', at, mode, entries: last.entries,
+          ...(last.mode === 'receive_only' ? { waiting: last.waiting.length } : {}), refused: last.refused.length })}\n`);
+      } catch (error) {
+        const code = error instanceof Error ? error.message.slice(0, 120) : 'unknown';
+        status = { ...status, lastTickAt: at, lastFailure: /^[a-z][a-z0-9_]{0,79}$/.test(code) ? { code, at } : { code: 'session_watch_failure', at } };
+        process.stderr.write(`${JSON.stringify({ stage: 'session_watch_failure', code })}\n`);
+      }
+      await record();
+      await new Promise<void>(done => {
+        const finish = () => { clearTimeout(timer); signal?.removeEventListener('abort', finish); done(); };
+        const timer = setTimeout(finish, intervalMs);
+        signal?.addEventListener('abort', finish, { once: true });
+      });
+    }
+    return { ok: true, name: attachment.name, mode, stopped: true, ...(reason ? { reason } : {}), consent, last: last ?? null };
+  });
 }

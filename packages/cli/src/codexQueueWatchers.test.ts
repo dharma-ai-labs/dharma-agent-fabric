@@ -287,7 +287,7 @@ test('on Windows the npm shim is resolved to its own target, as the relay launch
 
 /** A stand-in for the CLI entry: records its arguments, starts a long-lived child like an in-flight codex queue, and
  * runs until it is stopped (or exits with a code when told to). */
-async function fakeEntry(root: string, behaviour: 'run' | 'fail') {
+async function fakeEntry(root: string, behaviour: 'run' | 'fail' | 'crash') {
   const script = join(root, `fake-cli-${behaviour}.mjs`);
   await writeFile(script, [
     "import { spawn } from 'node:child_process';",
@@ -299,7 +299,7 @@ async function fakeEntry(root: string, behaviour: 'run' | 'fail') {
       : [
         "const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });",
         "writeFileSync(out + '/grandchild.pid', String(grandchild.pid));",
-        'setInterval(() => {}, 1000);',
+        behaviour === 'crash' ? 'setTimeout(() => process.exit(3), 300);' : 'setInterval(() => {}, 1000);',
       ].join('\n'),
   ].join('\n'));
   return script;
@@ -354,5 +354,17 @@ test('a real watcher process that fails reports its error code through exited', 
       codexCommand: join(root, 'codex.js'), supervisorPid: process.pid, env: { ...process.env } });
     assert.deepEqual(await handle.exited, { code: 2, signal: null, failure: 'session_watch_already_running' });
     await handle.stop();
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('a watcher that crashes leaves no codex queue behind (POSIX process group)', { skip: process.platform === 'win32' }, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dharma-watch-process-')));
+  try {
+    const handle = startCodexQueueWatcherProcess({ execPath: process.execPath, entry: await fakeEntry(root, 'crash'), target: target('ef'),
+      codexCommand: join(root, 'codex.js'), supervisorPid: process.pid, env: { ...process.env } });
+    const exit = await handle.exited;
+    assert.equal(exit.code, 3);
+    const grandchild = Number(await readFile(join(root, 'grandchild.pid'), 'utf8'));
+    assert.ok(await eventually(() => gone(grandchild)), 'the orphaned child is ended with the group');
   } finally { await rm(root, { recursive: true, force: true }); }
 });

@@ -9,6 +9,7 @@ import {
   type ProviderSessionRegistrationV2Receipt,
 } from '@dharma-ai-labs/agent-fabric-contracts';
 import { isUncertainSessionTransportFailure, SESSION_MESSAGE_ROUTES } from './sessionMessageClient.js';
+import { codexQueueWatcherView, receiveOnlyHint, WAKE_CONSENT, type SessionWakeConsent } from './sessionWatchState.js';
 
 /** The device-signed client surface (`AgentFabricClient.signedGet/signedPost`). */
 export interface SessionMessageTransport {
@@ -31,6 +32,8 @@ export interface LocalSessionAttachment {
   delivery: 'codex_queue' | 'claude_hook'; bindingId: string; organizationId: string; deviceId: string;
   membershipId: string | null; revision: number; pending: boolean; threadId?: string; claudeSessionId?: string;
   cwd?: string; updatedAt: string;
+  /** Codex only: set by `sessions attach --allow-wake`. Without it the relay's watcher is receive-only. */
+  wake?: SessionWakeConsent;
 }
 export interface ClaudeSessionStartRecord {
   schema: 'dharma.claude-session-start/v1'; sessionId: string; cwd: string; at: string;
@@ -221,25 +224,35 @@ export function assertSessionFlags(flags: Map<string, string | boolean>, allowed
 
 function attachOptions(flags: Map<string, string | boolean>) {
   const invalid = 'session_attach_options_invalid';
-  assertSessionFlags(flags, ['provider', 'thread', 'current', 'name', 'yes', 'dry-run', 'json'], ['current', 'yes', 'dry-run', 'json'], invalid);
+  assertSessionFlags(flags, ['provider', 'thread', 'current', 'name', 'yes', 'allow-wake', 'dry-run', 'json'],
+    ['current', 'yes', 'allow-wake', 'dry-run', 'json'], invalid);
   const provider = flags.get('provider');
   const name = String(flags.get('name') ?? '');
   if (!SESSION_NAME_PATTERN.test(name) || flags.has('yes') && flags.has('dry-run')) throw new Error(invalid);
   if (provider === 'codex') {
     const thread = flags.get('thread');
     if (flags.has('current') || typeof thread !== 'string' || !UUID.test(thread)) throw new Error(invalid);
-    return { name, provider, delivery: 'codex_queue', threadId: thread.toLowerCase() } as const;
+    return { name, provider, delivery: 'codex_queue', threadId: thread.toLowerCase(), allowWake: flags.get('allow-wake') === true } as const;
   }
   if (provider === 'claude') {
-    if (flags.has('thread') || flags.get('current') !== true) throw new Error(invalid);
+    // A Claude session receives through its own prompt hook; nothing can wake it.
+    if (flags.has('thread') || flags.get('current') !== true || flags.has('allow-wake')) throw new Error(invalid);
     return { name, provider, delivery: 'claude_hook' } as const;
   }
   throw new Error(invalid);
 }
 
-function consentText(organizationId: string | null) {
+function consentText(organizationId: string | null, allowWake = false) {
   return `Any active member of ${organizationId ?? 'your organization'} can message this session. `
-    + 'Messages arrive as untrusted text; your own instructions and permissions still apply.';
+    + 'Messages arrive as untrusted text; your own instructions and permissions still apply.'
+    + (allowWake ? ` With --allow-wake: ${WAKE_CONSENT}` : '');
+}
+
+/** What the relay does for a codex_queue name, as attach states it. */
+function codexWakeSummary(name: string, allowWake: boolean) {
+  return allowWake
+    ? { wake: 'allowed' as const, watcher: 'The local relay runs the watcher for this name: a message can start a Codex turn in this thread while nobody is at the keyboard.' }
+    : { wake: 'not_allowed' as const, watcher: `The local relay runs the watcher for this name in receive-only mode. ${receiveOnlyHint(name)}` };
 }
 
 function receiptMatches(receipt: unknown, request: ProviderSessionRegistrationV2): receipt is ProviderSessionRegistrationV2Receipt {
@@ -254,8 +267,10 @@ function receiptMatches(receipt: unknown, request: ProviderSessionRegistrationV2
 async function attach(flags: Map<string, string | boolean>, host: SessionMessagingHost) {
   const options = attachOptions(flags);
   if (flags.get('dry-run') === true) {
+    const allowWake = options.provider === 'codex' && options.allowWake;
     return { ok: true, stage: 'plan', effects: false, name: options.name, provider: options.provider,
-      delivery: options.delivery, mode: 'cooperative', consent: consentText(null) };
+      delivery: options.delivery, mode: 'cooperative', consent: consentText(null, allowWake),
+      ...(options.provider === 'codex' ? codexWakeSummary(options.name, allowWake) : {}) };
   }
   if (flags.get('yes') !== true) throw new Error('session_attach_consent_required');
   const claude = options.provider === 'claude' ? await currentClaudeSession(host) : null;
@@ -279,6 +294,8 @@ async function attach(flags: Map<string, string | boolean>, host: SessionMessagi
     deviceId: device.deviceId, membershipId: previous?.membershipId ?? null,
     revision: previous?.revision ?? 0, pending: true,
     ...(options.provider === 'codex' ? { threadId: options.threadId } : { claudeSessionId: claude!.sessionId, cwd: claude!.cwd }),
+    // Consent is given again on every attach: attaching without --allow-wake withdraws an earlier one.
+    ...(options.provider === 'codex' && options.allowWake ? { wake: { consentedAt: host.now().toISOString(), consent: WAKE_CONSENT } } : {}),
     updatedAt: host.now().toISOString() };
   // Written before the call, beside the attachment, so a retry after a lost response reuses this binding id.
   await writeSessionStateFile(pendingAttachmentPath(host.home, options.name), local);
@@ -299,8 +316,10 @@ async function attach(flags: Map<string, string | boolean>, host: SessionMessagi
   await writeSessionStateFile(attachmentPath(host.home, options.name), { ...local, membershipId: receipt.membershipId,
     revision: receipt.revision, pending: false, updatedAt: receipt.updatedAt });
   await rm(pendingAttachmentPath(host.home, options.name), { force: true });
+  const allowWake = options.provider === 'codex' && options.allowWake;
   return { ok: true, name: receipt.name, state: receipt.state, provider: receipt.provider, delivery: receipt.delivery,
-    mode: receipt.mode, revision: receipt.revision, replay: receipt.replay, consent: consentText(device.organizationId) };
+    mode: receipt.mode, revision: receipt.revision, replay: receipt.replay, consent: consentText(device.organizationId, allowWake),
+    ...(options.provider === 'codex' ? codexWakeSummary(options.name, allowWake) : {}) };
 }
 
 const DIRECTORY_KEYS = 'lastSeenAt,name,ownerDisplayName,provider,state';
@@ -311,14 +330,18 @@ function seen(lastSeenAt: string | null, now: Date) {
   return `seen ${minutes} min ago`;
 }
 
-async function list(flags: Map<string, string | boolean>, host: SessionMessagingHost) {
-  assertSessionFlags(flags, ['json'], ['json'], 'session_list_options_invalid');
-  const response = await (await host.transport()).signedGet(SESSION_MESSAGE_ROUTES.directory);
+export interface SessionDirectoryRow {
+  name: string; provider: 'codex' | 'claude'; ownerDisplayName: string; lastSeenAt: string | null;
+  state: 'active' | 'detached' | 'suspended';
+}
+
+/** The organization's session directory, held to its documented fields. */
+export async function readSessionDirectory(transport: SessionMessageTransport): Promise<SessionDirectoryRow[]> {
+  const response = await transport.signedGet(SESSION_MESSAGE_ROUTES.directory);
   const rows = response.sessions;
   const invalid = () => new Error('session_directory_response_invalid');
   if (!Array.isArray(rows) || Object.keys(response).join(',') !== 'sessions') throw invalid();
-  const local = new Set((await listSessionAttachments(host.home)).map(item => item.name));
-  return { ok: true, sessions: rows.map((row: unknown) => {
+  return rows.map((row: unknown) => {
     // Only the documented directory fields: never a device id, hostname or provider session id.
     if (!row || typeof row !== 'object' || Object.keys(row).sort().join(',') !== DIRECTORY_KEYS) throw invalid();
     const value = row as Record<string, unknown>;
@@ -328,10 +351,29 @@ async function list(flags: Map<string, string | boolean>, host: SessionMessaging
       || !(value.lastSeenAt === null || typeof value.lastSeenAt === 'string' && Number.isFinite(Date.parse(value.lastSeenAt)))) {
       throw invalid();
     }
-    return { name: value.name, provider: value.provider, owner: value.ownerDisplayName,
-      seen: seen(value.lastSeenAt as string | null, host.now()), lastSeenAt: value.lastSeenAt, state: value.state,
-      attachedHere: local.has(value.name) };
-  }) };
+    return value as unknown as SessionDirectoryRow;
+  });
+}
+
+async function list(flags: Map<string, string | boolean>, host: SessionMessagingHost) {
+  assertSessionFlags(flags, ['json'], ['json'], 'session_list_options_invalid');
+  const rows = await readSessionDirectory(await host.transport());
+  const local = new Map((await listSessionAttachments(host.home)).map(item => [item.name, item]));
+  const sessions = [];
+  for (const value of rows) {
+    const attachment = local.get(value.name);
+    // The watcher this device's relay runs for a Codex name attached here (state, mode and last delivery).
+    const watcher = attachment?.delivery === 'codex_queue' ? await codexQueueWatcherView(host.home, attachment) : null;
+    sessions.push({ name: value.name, provider: value.provider, owner: value.ownerDisplayName,
+      seen: seen(value.lastSeenAt, host.now()), lastSeenAt: value.lastSeenAt, state: value.state,
+      attachedHere: attachment !== undefined, ...(watcher ? { watcher: watcherSummary(watcher) } : {}) });
+  }
+  return { ok: true, sessions };
+}
+
+function watcherSummary(view: Awaited<ReturnType<typeof codexQueueWatcherView>>) {
+  const { name: _name, ...rest } = view;
+  return rest;
 }
 
 /** `dharma sessions attach|list`: delivery-only bindings, so no Linux sandbox or workspace gate applies. */
