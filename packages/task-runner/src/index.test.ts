@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mock, test, type TestContext } from 'node:test';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { chmod, copyFile, link, mkdtemp, mkdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, resolve } from 'node:path';
@@ -2247,7 +2247,9 @@ test('relay Git reads attributes from the starting commit, so a task-written .gi
 test('a Git without attribute-source support refuses a task-written .gitattributes and keeps other tasks working', async (t) => {
   // The starting commit has a tracked root .gitattributes, which the relay records and compares.
   // Git 2.41.0 added the global `--attr-source` option; Git 2.40 has only `check-attr --source`.
-  const cases = { 'attributes written': 'new', 'attributes unchanged': 'none', 'tracked attributes changed': 'tracked' } as const;
+  const cases = { 'attributes written': 'new', 'attributes unchanged': 'none', 'tracked attributes changed': 'tracked',
+    // A case-insensitive file system reads `.GITATTRIBUTES` as the folder's attributes file.
+    'attributes written in another case': 'case' } as const;
   for (const version of ['2.39.5', '2.40.1']) for (const [name, change] of Object.entries(cases)) {
     const writesAttributes = change !== 'none';
     await t.test(`${version}: ${name}`, async (child) => {
@@ -2264,6 +2266,7 @@ test('a Git without attribute-source support refuses a task-written .gitattribut
       const receipt = await executeTask({ ...fixture.input, task: fixture.signed(),
         providerExecutor: async ({ workspace }) => {
           if (change === 'new') await writeFile(resolve(workspace, 'reports', '.gitattributes'), '* filter=x\n');
+          if (change === 'case') await writeFile(resolve(workspace, 'reports', '.GITATTRIBUTES'), '* filter=x\n');
           if (change === 'tracked') appendFileSync(resolve(workspace, '.gitattributes'), '* filter=x\n');
           await writeFile(resolve(workspace, 'reports', 'tracked.txt'), 'changed by the task\n');
           return fixture.providerResult;
@@ -2475,6 +2478,54 @@ test('ordinary writes to the enrolled repository configuration during a task do 
       return fixture.providerResult;
     } });
   assert.equal(receipt.status, 'completed', receipt.commandResults.at(-1)?.stderr);
+});
+
+test('a provider cannot hide a change outside the write paths with a rename or index flags', async (t) => {
+  const cases: Record<string, (worktree: string) => void> = {
+    // Rename detection would list only the new name inside the write paths.
+    'a file moved from outside the write paths into them': worktree => {
+      mkdirSync(resolve(worktree, 'reports'), { recursive: true });
+      assert.equal(spawnSync('git', ['mv', 'notes/tracked.txt', 'reports/moved.txt'], { cwd: worktree, windowsHide: true }).status, 0);
+      assert.equal(spawnSync('git', ['commit', '-qm', 'move'], { cwd: worktree, windowsHide: true }).status, 0);
+    },
+    // Git trusts these index flags and skips the file when it compares the worktree.
+    'an assume-unchanged file edited outside the write paths': worktree => {
+      assert.equal(spawnSync('git', ['update-index', '--assume-unchanged', 'notes/tracked.txt'], { cwd: worktree, windowsHide: true }).status, 0);
+      writeFileSync(resolve(worktree, 'notes', 'tracked.txt'), 'changed by the task\n');
+    },
+    'a skip-worktree file edited outside the write paths': worktree => {
+      assert.equal(spawnSync('git', ['update-index', '--skip-worktree', 'notes/tracked.txt'], { cwd: worktree, windowsHide: true }).status, 0);
+      writeFileSync(resolve(worktree, 'notes', 'tracked.txt'), 'changed by the task\n');
+    },
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    await t.test(name, async (child) => {
+      const fixture = await requiredArtifactFixture(child, []);
+      await commitFixtureFiles(fixture.workspace, { 'notes/tracked.txt': 'original\n' });
+      const receipt = await executeTask({ ...fixture.input, task: fixture.signed(),
+        providerExecutor: async ({ workspace }) => {
+          change(workspace);
+          return fixture.providerResult;
+        } });
+      assert.equal(receipt.status, 'failed');
+      assert.match(receipt.commandResults.at(-1)?.stderr || '', /outside the signed task authority/);
+    });
+  }
+});
+
+// On a case-insensitive file system Git reads `.GITIGNORE` as the folder's ignore file. On a
+// case-sensitive one the files are plainly untracked. Either way the task must fail.
+test('an ignore file named in another case cannot hide files outside the write paths', async (t) => {
+  const fixture = await requiredArtifactFixture(t, []);
+  const receipt = await executeTask({ ...fixture.input, task: fixture.signed(),
+    providerExecutor: async ({ workspace }) => {
+      await mkdir(resolve(workspace, 'docs'), { recursive: true });
+      await writeFile(resolve(workspace, 'docs', '.GITIGNORE'), '*\n');
+      await writeFile(resolve(workspace, 'docs', 'secret.txt'), 'hidden');
+      return fixture.providerResult;
+    } });
+  assert.equal(receipt.status, 'failed');
+  assert.match(receipt.commandResults.at(-1)?.stderr || '', /outside the signed task authority|relay_git_isolation_failed.*\.gitignore/);
 });
 
 test('a .gitignore the task writes cannot hide files outside the write paths from the write-scope check', async (t) => {
