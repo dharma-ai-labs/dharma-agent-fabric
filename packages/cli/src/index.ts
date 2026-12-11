@@ -52,7 +52,8 @@ import { currentRepositoryRelayFailure, repositoryRelayObservationReady, runRegi
   selectRepositoryRelayRegistrations, serializeRelayWork, waitForRelayRefresh,
   repositoryRelayFailureReceipt, repositoryRelayTimestampMs, retrySigningControlBusy, withRepositoryRelayStage,
   appendRepositoryRelayFailureHistory, currentRepositoryRelayFailureHistory, recentRepositoryRelayFailure,
-  isolateRelayEvidenceStage, type RepositoryRelayFailureHistory, type RepositoryRelayObservation } from './repositoryRelaySupervisor.js';
+  isolateRelayEvidenceStage, REPOSITORY_RELAY_FAILURE_CODES, repositoryRelayFailureRemedy,
+  type RepositoryRelayFailureHistory, type RepositoryRelayObservation } from './repositoryRelaySupervisor.js';
 import { relayOpenFailureRemedyForHost } from './relayOpenFailure.js';
 import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, discardUnfinishedRelayStartup, enableRelayAutostart, inspectOwnedRelayAutostart, relayAutostartStatus, relayAutostartTelemetry, startRelayAutostart, startupPreflightFailure, stopRelayAutostart, type RelayAutostartState } from './relayAutostart.js';
 import { runOwnedContainerEntrypoint, inspectOwnedContainerStartup, readContainerProcessIdentity } from './containerRelayLifecycle.js';
@@ -684,6 +685,7 @@ async function refreshVerifiedWorkspacePolicyWithServerCapabilities(
   policyPath: string,
   workspaceId: string,
   fabric: AgentFabricClient,
+  renewalOf?: NonNullable<OrganizationPolicy['serverAuthorization']>,
 ) {
   const providers = await providerCapabilitiesForWorkspacePolicy(await connectedProviderScope(workspaceId));
   const telemetry = await relayAutostartReport();
@@ -703,7 +705,7 @@ async function refreshVerifiedWorkspacePolicyWithServerCapabilities(
       throw new Error('Workspace policy organization does not match registration.');
     }
     const response: Record<string, unknown> = await syncWorkspacePolicyHoldingRefreshLock(
-      fabric, item, current.revision, true, providers, telemetry);
+      fabric, item, current.revision, true, providers, telemetry, renewalOf);
     const serverCapabilities = response.serverCapabilities && typeof response.serverCapabilities === 'object'
       ? response.serverCapabilities as { sessionSegmentUpload?: unknown } : null;
     return { policy: await loadVerifiedWorkspacePolicy(policyPath, workspaceId), serverCapabilities };
@@ -1280,6 +1282,8 @@ export async function materializeWorkspacePolicy(input: {
   workspaceId?: string;
   dryRun?: boolean;
   secureStore?: SecureSecretStore;
+  // The verified authorization this sync renews. The new one must sign the same scope, or nothing is written.
+  renewalOf?: NonNullable<OrganizationPolicy['serverAuthorization']>;
 }) {
   const scope = currentBootstrapHostScope();
   const step = <T>(effect: () => Promise<T>): Promise<T> => scope ? scope.step(effect) : effect();
@@ -1352,6 +1356,7 @@ export async function materializeWorkspacePolicy(input: {
         input.organizationId,
         workspaceId,
       );
+      if (input.renewalOf) assertWorkspacePolicyRenewalScope(input.renewalOf, policy.serverAuthorization!);
       if (!input.dryRun) {
         await step(() => applyWorkspaceAuthorizationAtomically({
           workspaceId,
@@ -6321,6 +6326,7 @@ async function syncWorkspacePolicyHoldingRefreshLock(
   apply: boolean,
   providers: ProviderCapability[],
   telemetry: DeviceTelemetryOptions,
+  renewalOf?: NonNullable<OrganizationPolicy['serverAuthorization']>,
 ) {
   const response = await fabric.registerWorkspace({
     workspaceId: item.workspaceId, name: item.name, routeHash: item.routeHash,
@@ -6337,6 +6343,7 @@ async function syncWorkspacePolicyHoldingRefreshLock(
     serverPublicKeyEd25519: (await readDeviceConfig())?.serverPublicKeyEd25519,
     workspaceId: canonical.workspaceId,
     dryRun: !apply,
+    renewalOf,
   });
   return {
     ...response,
@@ -6650,14 +6657,87 @@ async function expiredSkillAuthorizationForReplacement(
   }
 }
 
-// Null only for the anti-rollback refusal, which means the replay state is ahead of
-// this file. Every other verification failure still throws.
+// Null when the file needs one fresh server authorization before the relay runs: the
+// replay state is ahead of it (the anti-rollback refusal), or its signed authorization
+// expired and is otherwise still the verified, last accepted one. Every other
+// verification failure still throws.
 async function loadVerifiedWorkspacePolicyUnlessReplayAhead(path: string, workspaceId: string) {
   try { return await loadVerifiedWorkspacePolicy(path, workspaceId); }
   catch (error) {
     if ((error as Error | undefined)?.message
       === 'Server workspace policy authorization is older than the last accepted authorization.') return null;
+    if (await expiredWorkspacePolicyAuthorization(path, workspaceId)) return null;
     throw error;
+  }
+}
+
+// The file's server authorization when its only fault is that it has expired: verified
+// as at its last valid instant against the enrolled server key, organization and
+// workspace, with the file's evidence matching the signed grant and the replay state
+// naming this exact authorization. Null for anything else.
+async function expiredWorkspacePolicyAuthorization(path: string, workspaceId: string) {
+  try {
+    const policy = await loadOrganizationPolicy(path);
+    const authorization = policy.serverAuthorization;
+    const expiresAt = Date.parse(String(authorization?.expiresAt ?? ''));
+    const config = await readDeviceConfig();
+    if (!authorization || !config || !Number.isFinite(expiresAt) || expiresAt > Date.now()
+      || policy.organizationId !== config.organizationId) return null;
+    verifyServerAuthorizedPolicy({ policy, publicKeyEd25519: config.serverPublicKeyEd25519,
+      organizationId: config.organizationId, workspaceId, now: new Date(expiresAt - 1) });
+    await assertWorkspaceAuthorizationCurrent(workspaceId, authorization);
+    return authorization;
+  } catch { return null; }
+}
+
+// A renewal is the same authorization for a new period. HQ must sign the same
+// organization, workspace, revision and evidence grant (disclosure, limits and excluded
+// paths); any other answer is a policy change, which only an explicit
+// `dharma workspace sync` applies.
+function assertWorkspacePolicyRenewalScope(
+  previous: NonNullable<OrganizationPolicy['serverAuthorization']>,
+  next: NonNullable<OrganizationPolicy['serverAuthorization']>,
+) {
+  if (next.organizationId !== previous.organizationId || next.workspaceId !== previous.workspaceId
+    || canonicalize(next.policy) !== canonicalize(previous.policy)) {
+    throw new Error('workspace_policy_authorization_renewal_scope_changed');
+  }
+}
+
+// The relay's one fresh server authorization before it runs. The device signs one
+// registration for the revision the file holds, under the same refresh lock and
+// anti-rollback checks as any sync, and the file is verified again afterwards. An
+// expired authorization is renewed only within its own scope; a renewal that fails
+// leaves both files as they were and stops the loop with a stable code, so the
+// supervisor retries it with backoff and `dharma status` names it.
+async function renewWorkspacePolicyAuthorizationForRelay(policyPath: string, workspaceId: string, fabric: AgentFabricClient) {
+  const expired = await expiredWorkspacePolicyAuthorization(policyPath, workspaceId);
+  if (!expired) return refreshVerifiedWorkspacePolicyForTransmission(policyPath, workspaceId, fabric);
+  try {
+    return (await refreshVerifiedWorkspacePolicyWithServerCapabilities(policyPath, workspaceId, fabric, expired)).policy;
+  } catch (error) {
+    // A typed failure, such as a scope change or a device signing lock failure, keeps its own code and retry.
+    if (REPOSITORY_RELAY_FAILURE_CODES.has(String((error as Error | undefined)?.message))) throw error;
+    throw new Error('workspace_policy_authorization_renewal_failed', { cause: error });
+  }
+}
+
+// One minute's policy refresh in a running relay loop. A failed refresh is reported and
+// tried again the next minute while the held authorization is still current. Once it is
+// not, the loop stops here instead of running on it; the supervisor restarts the loop
+// with backoff and the start renews the authorization before any work.
+async function refreshRunningRelayWorkspacePolicy(input: { fabric: AgentFabricClient; workspace: WorkspaceRecord;
+  policyPath: string; held: OrganizationPolicy }): Promise<{ policy: OrganizationPolicy; fresh: boolean }> {
+  try {
+    await syncWorkspacePolicy(input.fabric, input.workspace, input.held.revision, true);
+    return { policy: await loadVerifiedWorkspacePolicy(input.policyPath, input.workspace.workspaceId), fresh: true };
+  } catch (error) {
+    process.stderr.write(`${JSON.stringify({ event: 'relay_policy_refresh_failed', workspaceId: input.workspace.workspaceId })}\n`);
+    const policy = await withRepositoryRelayStage('policy_verification', () =>
+      loadVerifiedWorkspacePolicy(input.policyPath, input.workspace.workspaceId).catch(() => {
+        throw new Error('workspace_policy_authorization_renewal_failed', { cause: error });
+      }));
+    return { policy, fresh: false };
   }
 }
 
@@ -9843,8 +9923,8 @@ async function relayStart(flags: Map<string, string | boolean>,
   if (!authorized.some(row => row.workspaceId === selected.workspaceId && row.policyPath === anchor)) {
     throw new Error('Relay policy is not registered to this enrolled device.');
   }
-  // A replay state ahead of this file does not stop the start: the workspace loop
-  // repairs it and verifies again before any work runs.
+  // A replay state ahead of this file, or an expired authorization, does not stop the
+  // start: the workspace loop renews it and verifies again before any work runs.
   await loadVerifiedWorkspacePolicyUnlessReplayAhead(anchor, selected.workspaceId);
   const release = await acquireRelayProcessLease();
   startup.leased = true;
@@ -9938,7 +10018,7 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
   // the same signature and anti-rollback checks as any sync, and the file is verified
   // again afterwards, so nothing older than the last accepted authorization can run.
   let policy = verifiedPolicy ?? await withRepositoryRelayStage('policy_verification',
-    () => refreshVerifiedWorkspacePolicyForTransmission(policyPath, canonicalWorkspace.workspaceId, fabric));
+    () => renewWorkspacePolicyAuthorizationForRelay(policyPath, canonicalWorkspace.workspaceId, fabric));
   const leaseSeconds = Number(flags.get('lease-seconds') || 120);
   const pollMs = Math.min(Math.max(Number(flags.get('poll-seconds') || 3), 1), 60) * 1_000;
   const sessionCapture = relaySessionCaptureSettings(flags);
@@ -10158,13 +10238,8 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
       if (stopping) break;
       await consumeSourceScan();
       if (Date.now() >= nextPolicyRefreshAt) {
-        try {
-          await syncWorkspacePolicy(fabric, canonicalWorkspace, policy.revision, true);
-          policy = await loadVerifiedWorkspacePolicy(policyPath, canonicalWorkspace.workspaceId);
-          evidencePolicyFresh = true;
-        } catch {
-          evidencePolicyFresh = false;
-        }
+        ({ policy, fresh: evidencePolicyFresh } = await refreshRunningRelayWorkspacePolicy({
+          fabric, workspace: canonicalWorkspace, policyPath, held: policy }));
         nextPolicyRefreshAt = Date.now() + 60_000;
       }
       if (canonicalWorkspace.accessMode !== 'knowledge_only' && !sourceScanFlight
@@ -10735,7 +10810,8 @@ export async function run(argv: string[]): Promise<Output> {
       : new Map<string, RepositoryRelayFailureHistory>();
     const recentRelayFailures = [...failureHistories].flatMap(([workspaceId, history]) => {
       const recent = recentRepositoryRelayFailure(history);
-      return recent ? [{ workspaceId, ...recent }] : [];
+      const remedy = repositoryRelayFailureRemedy(recent?.latest.failureCode, workspaceId);
+      return recent ? [{ workspaceId, ...recent, ...(remedy ? { remedy } : {}) }] : [];
     }).sort((a, b) => Date.parse(b.latest.at) - Date.parse(a.latest.at) || a.workspaceId.localeCompare(b.workspaceId));
     const reconnect = {
       state: relay !== 'running' ? (supervisor === 'running' ? (lastFailure ? 'failing' : 'restarting') : 'stopped')
