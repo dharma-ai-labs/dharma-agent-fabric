@@ -2685,7 +2685,7 @@ async function superviseRelayCodexQueueWatchers(signal: AbortSignal) {
   const home = dharmaHome();
   await superviseCodexQueueWatchers({ signal, plan,
     start: async target => startCodexQueueWatcherProcess({ execPath: process.execPath, entry: fileURLToPath(import.meta.url),
-      target, codexCommand: await relayVerifiedCodexPath(), supervisorPid: process.pid, env: relayChildEnvironment() }),
+      target, codexCommand: await relayVerifiedCodexPath(), supervisorPid: process.pid, env: relayChildEnvironment(), home }),
     record: async (name, value) => {
       const at = new Date().toISOString();
       await writeSessionWatchRecord(home, name, 'supervisor', { schema: 'dharma.session-watch-supervisor/v1', name, ...value,

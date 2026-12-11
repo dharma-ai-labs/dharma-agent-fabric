@@ -5,7 +5,7 @@ import { providerLaunch, providerProcessEnvironment } from '@dharma-ai-labs/agen
 import { relayProviderUnsafePath } from './relayProviderGuard.js';
 import { relayRestartDelayMs } from './relaySupervisor.js';
 import type { LocalSessionAttachment } from './sessionNames.js';
-import { codexQueueWatchMode, type CodexQueueWatchMode } from './sessionWatchState.js';
+import { codexQueueWatchMode, releaseExitedWatcherLock, type CodexQueueWatchMode } from './sessionWatchState.js';
 
 /** One `sessions watch` per codex_queue name attached on this device, run and restarted by the relay supervisor. */
 export interface CodexQueueWatchTarget {
@@ -197,7 +197,12 @@ export async function relayVerifiedCodexPath(input: { env?: NodeJS.ProcessEnv; p
   }
   // The first entry that has a codex, as execvp and the relay's guard find it; that exact entry was checked above.
   for (const root of searchPath.split(':')) {
-    if (!root.startsWith('/')) continue;
+    if (!root.startsWith('/')) {
+      // A relative entry (an empty one means the current folder) is searched by execvp but not by this check: when it
+      // holds a codex, refuse rather than run a later codex nobody checked.
+      try { await lstat(`${root || '.'}/codex`); } catch { continue; }
+      throw new Error('session_watch_codex_unsafe_path');
+    }
     const candidate = `${root}/codex`;
     try { await lstat(candidate); } catch { continue; }
     try {
@@ -235,7 +240,9 @@ export function watcherFailureCode(stderr: string): string | null {
  * stop reaches the `codex queue` it may be running; on Windows the stop ends the whole tree with taskkill.
  */
 export function startCodexQueueWatcherProcess(input: { execPath: string; entry: string; target: CodexQueueWatchTarget;
-  codexCommand: string; supervisorPid: number; env: NodeJS.ProcessEnv; platform?: NodeJS.Platform; graceMs?: number }): CodexQueueWatcherHandle {
+  codexCommand: string; supervisorPid: number; env: NodeJS.ProcessEnv; platform?: NodeJS.Platform; graceMs?: number;
+  /** Agent Fabric home: once the watcher has exited, a lock it left (killed with no cleanup) is released. */
+  home?: string }): CodexQueueWatcherHandle {
   const platform = input.platform ?? process.platform;
   const graceMs = input.graceMs ?? 10_000;
   const args = [input.entry, 'sessions', 'watch', '--provider', 'codex', '--name', input.target.name,
@@ -254,8 +261,15 @@ export function startCodexQueueWatcherProcess(input: { execPath: string; entry: 
       // A watcher that died by itself may leave the `codex queue` it was running; its group still holds it, so the
       // group id cannot have been reused. Ending it keeps a late queue write from racing the restarted watcher.
       if (platform !== 'win32' && child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* group already empty */ } }
-      // Read the last stderr bytes once the stream ends, but never wait on it for long.
-      const settle = () => done({ code, signal, failure: watcherFailureCode(tail) });
+      // Read the last stderr bytes once the stream ends, but never wait on it for long. The lock is released before
+      // `exited` resolves, so a restart never meets the dead watcher's lock.
+      let settled = false;
+      const settle = () => {
+        if (settled) return;
+        settled = true;
+        const release = input.home && child.pid ? releaseExitedWatcherLock(input.home, input.target.name, child.pid) : Promise.resolve();
+        void release.finally(() => done({ code, signal, failure: watcherFailureCode(tail) }));
+      };
       const timer = setTimeout(settle, 1_000);
       child.stderr!.once('close', () => { clearTimeout(timer); settle(); });
       if (child.stderr!.closed) { clearTimeout(timer); settle(); }

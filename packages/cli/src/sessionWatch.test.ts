@@ -295,7 +295,7 @@ test('MANDATORY (S1 6.4, in-memory): row committed, no stdout, exit 137, then re
   } finally { await f.cleanup(); }
 });
 
-test('no trace after exit 137: one retry only after two empty reads at least 15 s apart', async () => {
+test('no trace after exit 137: one retry only after two empty reads at least 15 s apart and 60 s after the first call', async () => {
   const f = await setup(fake => [killedBeforeCommit, ok(fake)]);
   try {
     f.platform.add('no trace');
@@ -304,12 +304,15 @@ test('no trace after exit 137: one retry only after two empty reads at least 15 
     assert.deepEqual(actions(await f.tick()), ['reconciling']);
     f.at(12_000);
     assert.deepEqual(actions(await f.tick()), ['reconciling'], 'two reads 7 s apart are not enough');
-    assert.equal(f.codex.calls.length, 1);
     f.at(21_000);
-    assert.deepEqual(actions(await f.tick()), ['queued'], 'reads at 5 s and 21 s are 16 s apart: one retry');
+    assert.deepEqual(actions(await f.tick()), ['reconciling'],
+      'reads 16 s apart, but a codex queue left running by a dead watcher could still commit until 60 s');
+    assert.equal(f.codex.calls.length, 1);
+    f.at(61_000);
+    assert.deepEqual(actions(await f.tick()), ['queued'], 'one retry');
     assert.equal(f.codex.calls.length, 2);
-    f.codex.drain(START + 25_000);
-    f.at(27_000);
+    f.codex.drain(START + 65_000);
+    f.at(67_000);
     assert.deepEqual(actions(await f.tick()), ['reported']);
     assert.equal(f.platform.reports.length, 1);
   } finally { await f.cleanup(); }
@@ -320,9 +323,9 @@ test('two attempts without any trace end in uncertain, with no third queue call'
   try {
     const message = f.platform.add('never');
     await f.tick();
-    for (const ms of [5_000, 21_000]) { f.at(ms); await f.tick(); }
+    for (const ms of [5_000, 21_000, 61_000]) { f.at(ms); await f.tick(); }
     assert.equal(f.codex.calls.length, 2);
-    for (const ms of [26_000, 42_000]) { f.at(ms); await f.tick(); }
+    for (const ms of [66_000, 82_000]) { f.at(ms); await f.tick(); }
     const receipt = await readSessionDeliveryReceipt(f.home, message.messageId);
     assert.equal(receipt?.state, 'uncertain');
     f.at(100_000);
@@ -645,7 +648,7 @@ test('receive-only (no wake consent): it polls and verifies, never runs codex qu
     const result = await run([['provider', 'codex'], ['receive-only', true], ['once', true]]);
     assert.equal(result.mode, 'receive_only');
     assert.deepEqual(result.waiting, [message.messageId]);
-    assert.deepEqual(result.entries, []);
+    assert.deepEqual(result.entries, [{ messageId: message.messageId, action: 'held' }]);
     assert.match(String(result.consent), /msg inbox --name ef/);
     assert.equal(f.codex.calls.length, 0, 'no codex queue call, so no turn is started');
     assert.deepEqual(f.platform.messages.get(message.messageId)!.delivery, { state: 'queued' });
@@ -722,4 +725,67 @@ test('a running watcher holds its name lock for life, records its last delivery 
     f.at(9_000);
     assert.deepEqual(actions(await f.tick()), [], 'the lock is released when the loop ends');
   } finally { controller.abort(); await f.cleanup(); }
+});
+
+test('withdrawing wake consent: nothing new is handed to Codex, and what a wake watcher already queued is still reported once', async () => {
+  const f = await setup(fake => [ok(fake), ok(fake)]);
+  try {
+    const first = f.platform.add('queued while consent stood');
+    assert.deepEqual(actions(await f.tick()), ['queued']);
+    const second = f.platform.add('arrives after the withdrawal');
+    // Re-attached without --allow-wake while a pass is running: the next codex queue call is refused.
+    const changed = { ...f.attachment, revision: 2 };
+    const host = f.host;
+    const port = f.codex;
+    await writeSessionStateFile(sessionStatePath(f.home, 'attachments', 'ef.json'), changed);
+    const run = (entries: Array<[string, string | boolean]>) => sessionWatchCommand(new Map(entries), host, () => port);
+    const receiveOnly = await run([['provider', 'codex'], ['receive-only', true], ['once', true]]);
+    assert.deepEqual((receiveOnly.entries as Array<{ messageId: string; action: string }>).map(entry => [entry.messageId, entry.action]),
+      [[first.messageId, 'waiting'], [second.messageId, 'held']]);
+    assert.equal(f.codex.calls.length, 1, 'receive-only never runs codex queue');
+    f.codex.drain(START + 2_000);
+    f.at(3_000);
+    const after = await run([['provider', 'codex'], ['receive-only', true], ['once', true]]);
+    assert.deepEqual((after.entries as Array<{ messageId: string; action: string }>).map(entry => [entry.messageId, entry.action]),
+      [[first.messageId, 'reported'], [second.messageId, 'held']], 'the message Codex ran is reported delivered, not left for msg inbox');
+    assert.equal(f.platform.reports.length, 1);
+    assert.equal(f.codex.calls.length, 1);
+  } finally { await f.cleanup(); }
+});
+
+test('a wake pass re-reads the attachment before each codex queue call', async () => {
+  const f = await setup(fake => [ok(fake), ok(fake)]);
+  try {
+    f.platform.add('one');
+    f.platform.add('two');
+    const port: CodexDeliveryPort = {
+      rollout: thread => f.codex.rollout(thread),
+      pendingRow: (thread, prefix) => f.codex.pendingRow(thread, prefix),
+      queue: async (thread, frame) => {
+        const result = await f.codex.queue(thread, frame);
+        // Consent withdrawn by a re-attach right after the first call.
+        await writeSessionStateFile(sessionStatePath(f.home, 'attachments', 'ef.json'), { ...f.attachment, revision: 2 });
+        return result;
+      },
+    };
+    const result = await sessionWatchCommand(new Map<string, string | boolean>([['provider', 'codex'], ['allow-wake', true], ['once', true]]),
+      f.host, () => port);
+    assert.deepEqual((result.entries as Array<{ action: string; code?: string }>).map(entry => [entry.action, entry.code ?? null]),
+      [['queued', null], ['held', 'session_watch_attachment_changed']]);
+    assert.equal(f.codex.calls.length, 1);
+  } finally { await f.cleanup(); }
+});
+
+test('msg inbox marks a message a watcher already handed to Codex, so a manual pull is not mistaken for the only copy', async () => {
+  const f = await setup(fake => [ok(fake)]);
+  try {
+    const handed = f.platform.add('queued into Codex');
+    assert.deepEqual(actions(await f.tick()), ['queued']);
+    const fresh = f.platform.add('never handed over');
+    const { sessionMessageCommand } = await import('./sessionMessageCommands.js');
+    const inbox = await sessionMessageCommand('inbox', new Map([['name', 'ef']]), f.host);
+    const listed = new Map((inbox.messages as Array<{ messageId: string; handedToCodex?: boolean }>).map(item => [item.messageId, item]));
+    assert.equal(listed.get(handed.messageId)?.handedToCodex, true);
+    assert.equal(listed.get(fresh.messageId)?.handedToCodex, undefined);
+  } finally { await f.cleanup(); }
 });

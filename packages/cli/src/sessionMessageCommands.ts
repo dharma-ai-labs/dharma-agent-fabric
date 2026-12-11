@@ -22,6 +22,7 @@ import {
   type PolledSessionMessage,
   type SessionDeliveredReport,
 } from './sessionMessageClient.js';
+import { readSessionDeliveryReceipt } from './sessionDeliveryReceipt.js';
 import { frameSessionMessage } from './sessionMessageFrame.js';
 import {
   assertSessionFlags,
@@ -387,8 +388,12 @@ async function inbox(flags: Map<string, string | boolean>, host: SessionMessagin
       reportFailed.push({ messageId: message.messageId, code: errorCode(error) });
       continue;
     }
+    // A watcher already handed it to Codex (wake consent since withdrawn, or the thread not open): it may run there too.
+    let handedToCodex = false;
+    try { handedToCodex = ['submitting', 'queued', 'observed'].includes((await readSessionDeliveryReceipt(host.home, message.messageId))?.state ?? ''); }
+    catch { handedToCodex = false; }
     messages.push({ messageId: message.messageId, from: message.sender.name, to: message.recipient.name,
-      sentAt: message.createdAt, replyTo: message.replyTo, delivery, frame });
+      sentAt: message.createdAt, replyTo: message.replyTo, delivery, frame, ...(handedToCodex ? { handedToCodex: true } : {}) });
   }
   if (reported) await flushOutbox();
   // Failed requests are removed only now, when nothing above can throw: a failed poll or write shows them next time.

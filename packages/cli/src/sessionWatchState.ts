@@ -45,6 +45,16 @@ function watchPath(home: string, name: string, suffix: string) {
 
 export function sessionWatchLockPath(home: string, name: string) { return watchPath(home, name, 'lock'); }
 
+/** Removes the name's lock when it still names `pid`, a watcher process the caller saw exit. A force-killed watcher
+ * cannot remove its own lock, and a later process given the same pid would otherwise hold the name forever. */
+export async function releaseExitedWatcherLock(home: string, name: string, pid: number): Promise<void> {
+  const path = sessionWatchLockPath(home, name);
+  try {
+    const holder = JSON.parse(await readFile(path, 'utf8')) as { pid?: unknown };
+    if (holder.pid === pid) await rm(path, { force: true });
+  } catch { /* no lock, or not readable: nothing to release */ }
+}
+
 /** Private atomic write: a temp file in the same directory, then rename. */
 export async function writeSessionWatchRecord(home: string, name: string, kind: 'supervisor', value: SessionWatchSupervisorRecord): Promise<void>;
 export async function writeSessionWatchRecord(home: string, name: string, kind: 'status', value: SessionWatchStatusRecord): Promise<void>;
@@ -104,7 +114,7 @@ export function processAlive(value: unknown): boolean {
 }
 
 export function receiveOnlyHint(name: string): string {
-  return `No wake consent for ${name}: messages stay queued for dharma msg inbox --name ${name}, and no Codex turn is started. `
+  return `No wake consent for ${name}: new messages are not handed to Codex; they stay queued for dharma msg inbox --name ${name}. `
     + 'To let a message start a turn, attach again with --allow-wake.';
 }
 

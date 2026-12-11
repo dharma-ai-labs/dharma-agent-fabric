@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { KeyObject } from 'node:crypto';
-import { mkdir, open, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { link, mkdir, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -270,10 +270,22 @@ export async function withSessionWatchLock<T>(home: string, name: string, run: (
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || attempt > 0) {
         throw (error as NodeJS.ErrnoException).code === 'EEXIST' ? new Error('session_watch_already_running') : error;
       }
+      let seen: string | null = null;
       let holder: { pid?: unknown } | null = null;
-      try { holder = JSON.parse(await readFile(path, 'utf8')) as { pid?: unknown }; } catch { holder = null; }
-      if (holder === null || processAlive(holder.pid)) throw new Error('session_watch_already_running');
-      await rm(path, { force: true });
+      try { seen = await readFile(path, 'utf8'); holder = JSON.parse(seen) as { pid?: unknown }; } catch { holder = null; }
+      if (seen === null || holder === null || processAlive(holder.pid)) throw new Error('session_watch_already_running');
+      // Two takers can both find the same dead holder. Move the file aside first and check it is still the one read:
+      // if another taker's fresh lock was moved instead, put it back and give way.
+      const aside = `${path}.${token}.stale`;
+      try { await rename(path, aside); } catch { throw new Error('session_watch_already_running'); }
+      let moved: string | null = null;
+      try { moved = await readFile(aside, 'utf8'); } catch { moved = null; }
+      if (moved !== seen) {
+        try { await link(aside, path); } catch { /* a third lock exists: that one stands */ }
+        await rm(aside, { force: true });
+        throw new Error('session_watch_already_running');
+      }
+      await rm(aside, { force: true });
     }
   }
   try { return await run(); } finally {
@@ -285,7 +297,7 @@ export async function withSessionWatchLock<T>(home: string, name: string, run: (
 }
 
 export type SessionWatchAction = 'queued' | 'submitted_unconfirmed' | 'waiting' | 'reconciling' | 'queued_not_loaded'
-  | 'queued_after_interrupt' | 'observed_turn_open' | 'reported' | 'already_delivered' | 'uncertain' | 'error';
+  | 'queued_after_interrupt' | 'observed_turn_open' | 'reported' | 'already_delivered' | 'uncertain' | 'held' | 'error';
 export interface SessionWatchEntry { messageId: string; action: SessionWatchAction; outcome?: SessionMessageDeliveryOutcome;
   code?: string; hint?: string }
 
@@ -305,18 +317,18 @@ export async function watchCodexSessionOnce(input: {
   return withSessionWatchLock(input.host.home, input.attachment.name, () => watchPass(input));
 }
 
-type WatchPassInput = Parameters<typeof watchCodexSessionOnce>[0];
-
-/** Receive-only pass (no wake consent): poll and verify for the name, keep each verified message on this device, and
- * leave it queued on the platform for `dharma msg inbox`. It never runs `codex queue`, so it never starts a turn. */
-async function receiveOnlyPass(input: WatchPassInput) {
-  const { accepted, refused } = await receiveSessionMessages(input.host, input.attachment, input.transport, input.device);
-  return { ok: true, name: input.attachment.name, mode: 'receive_only' as const, entries: [] as SessionWatchEntry[],
-    waiting: accepted.map(item => item.message.messageId), refused, outbox: [] };
-}
+type WatchPassInput = Parameters<typeof watchCodexSessionOnce>[0] & {
+  /** `receive_only` (no wake consent) never runs `codex queue`: a new message is `held`, stays queued on the platform for
+   * `dharma msg inbox` and starts no turn. A message an earlier wake watcher already handed to Codex is still reconciled
+   * (reported delivered once it is in the rollout), so withdrawing consent never leaves it to be pulled a second time. */
+  mode?: CodexQueueWatchMode;
+  /** Asked right before each `codex queue` call; false (the attachment or its consent changed) holds the message. */
+  mayQueue?: () => Promise<boolean>;
+};
 
 async function watchPass(input: WatchPassInput) {
   const { host, attachment, port, transport } = input;
+  const mode: CodexQueueWatchMode = input.mode ?? 'wake';
   const threadId = attachment.threadId!;
   const { accepted, refused } = await receiveSessionMessages(host, attachment, transport, input.device);
   const entries: SessionWatchEntry[] = [];
@@ -329,6 +341,7 @@ async function watchPass(input: WatchPassInput) {
     try {
       let receipt = await readSessionDeliveryReceipt(host.home, messageId);
       if (receipt?.state === 'uncertain') { entries.push({ messageId, action: 'uncertain' }); continue; }
+      if (mode === 'receive_only' && !receipt) { entries.push({ messageId, action: 'held' }); continue; }
       rollout ??= await port.rollout(threadId);
       const found = rollout.find(key);
       const pending = found ? false : await port.pendingRow(threadId, sessionMessageFrameHeaderPrefix(messageId));
@@ -361,6 +374,7 @@ async function watchPass(input: WatchPassInput) {
         continue;
       }
       // decision === 'queue': no queue id, no pending row, not in the rollout.
+      if (mode === 'receive_only') { entries.push({ messageId, action: 'held' }); continue; }
       if (receipt && receipt.attempts > 0) {
         const reads = [...receipt.emptyReads, now.toISOString()];
         const span = Date.parse(reads.at(-1)!) - Date.parse(reads[0]!);
@@ -374,6 +388,18 @@ async function watchPass(input: WatchPassInput) {
           entries.push({ messageId, action: 'uncertain' });
           continue;
         }
+        // A `codex queue` can commit until its 60 s kill (or later, if the watcher that ran it died and left it
+        // running): no second call before then.
+        if (now.getTime() - Date.parse(receipt.submittedAt ?? now.toISOString()) < CODEX_QUEUE_TIMEOUT_MS) {
+          await save({ ...receipt, emptyReads: reads });
+          entries.push({ messageId, action: 'reconciling' });
+          continue;
+        }
+      }
+      // Consent or attachment withdrawn since the pass began: hand nothing more to Codex.
+      if (input.mayQueue && !await input.mayQueue()) {
+        entries.push({ messageId, action: 'held', code: 'session_watch_attachment_changed' });
+        continue;
       }
       receipt = { ...(receipt ?? newSessionDeliveryReceipt({ messageId, recipientName: attachment.name, threadId, now })),
         state: 'submitting', attempts: (receipt?.attempts ?? 0) + 1, submittedAt: now.toISOString(), emptyReads: [] };
@@ -392,7 +418,8 @@ async function watchPass(input: WatchPassInput) {
   // Parked requests whose post was uncertain last time; a message still queued stays parked.
   let outbox: Awaited<ReturnType<typeof flushSessionOutbox>> = [];
   try { outbox = (await flushSessionOutbox(host.home, transport)).filter(item => item.action !== 'parked'); } catch { outbox = []; }
-  return { ok: true, name: attachment.name, mode: 'wake' as const, entries, refused, outbox };
+  const waiting = entries.filter(entry => entry.action === 'held').map(entry => entry.messageId);
+  return { ok: true, name: attachment.name, mode, entries, waiting, refused, outbox };
 }
 
 /** The fields that decide what a watcher may do. Any change (re-attach, a withdrawn wake consent, another thread or
@@ -457,15 +484,17 @@ export async function sessionWatchCommand(flags: Map<string, string | boolean>, 
   codexQueueArguments(command, attachment.threadId!, '');
   const port = makePort({ codexHome, codexCommand: command });
   const transport = await host.transport();
-  const passInput = { host, attachment, port, transport, device };
-  const pass = () => receiveOnly ? receiveOnlyPass(passInput) : watchPass(passInput);
+  const fingerprint = attachmentFingerprint(attachment);
+  const unchanged = async () => {
+    try { return attachmentFingerprint(await readSessionAttachment(host.home, attachment.name)) === fingerprint; } catch { return false; }
+  };
+  const pass = () => watchPass({ host, attachment, port, transport, device, mode, mayQueue: unchanged });
   if (flags.get('once') === true) {
     return { ...await withSessionWatchLock(host.home, attachment.name, pass), consent };
   }
   // A running loop holds the name's lock for its whole life, so a second watcher for the name (a manual one, or a
   // second relay) is refused at start instead of taking turns with it.
   return withSessionWatchLock(host.home, attachment.name, async () => {
-    const fingerprint = attachmentFingerprint(attachment);
     const startedAt = host.now().toISOString();
     let last: Awaited<ReturnType<typeof pass>> | undefined;
     let status: SessionWatchStatusRecord = { schema: 'dharma.session-watch-status/v1', name: attachment.name, pid: process.pid,
@@ -475,20 +504,17 @@ export async function sessionWatchCommand(flags: Map<string, string | boolean>, 
     let reason: string | null = null;
     while (!signal?.aborted) {
       if (supervisorPid !== undefined && !supervisorPresent(supervisorPid)) { reason = 'supervisor_gone'; break; }
-      let current: LocalSessionAttachment | null = null;
-      try { current = await readSessionAttachment(host.home, attachment.name); } catch { current = null; }
-      if (attachmentFingerprint(current) !== fingerprint) { reason = 'attachment_changed'; break; }
+      if (!await unchanged()) { reason = 'attachment_changed'; break; }
       const at = host.now().toISOString();
       try {
         last = await pass();
         const delivered = last.entries.filter(entry => DELIVERED_ACTIONS.has(entry.action)).at(-1);
         status = { ...status, lastTickAt: at,
           lastDelivery: delivered ? { messageId: delivered.messageId, outcome: delivered.outcome ?? null, at } : status.lastDelivery,
-          waiting: last.mode === 'receive_only' ? last.waiting.length
-            : last.entries.filter(entry => !DELIVERED_ACTIONS.has(entry.action)).length,
+          waiting: last.entries.filter(entry => !DELIVERED_ACTIONS.has(entry.action)).length,
           hint: receiveOnly ? consent : last.entries.find(entry => entry.hint)?.hint ?? null };
         process.stderr.write(`${JSON.stringify({ stage: 'session_watch_tick', at, mode, entries: last.entries,
-          ...(last.mode === 'receive_only' ? { waiting: last.waiting.length } : {}), refused: last.refused.length })}\n`);
+          waiting: last.waiting.length, refused: last.refused.length })}\n`);
       } catch (error) {
         const code = error instanceof Error ? error.message.slice(0, 120) : 'unknown';
         status = { ...status, lastTickAt: at, lastFailure: /^[a-z][a-z0-9_]{0,79}$/.test(code) ? { code, at } : { code: 'session_watch_failure', at } };

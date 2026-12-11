@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import test from 'node:test';
 import {
   codexQueueWatchPlan,
@@ -18,7 +18,7 @@ import {
   type CodexQueueWatchTarget,
 } from './codexQueueWatchers.js';
 import type { LocalSessionAttachment } from './sessionNames.js';
-import { processAlive, WAKE_CONSENT } from './sessionWatchState.js';
+import { processAlive, releaseExitedWatcherLock, WAKE_CONSENT } from './sessionWatchState.js';
 
 const ORG = 'org-hq';
 const DEVICE = randomUUID();
@@ -266,6 +266,9 @@ test('the watcher runs the codex the relay runs: the first codex on the relay pr
       /session_watch_codex_unsafe_path/, 'a codex the relay guard refuses is never run');
     await assert.rejects(relayVerifiedCodexPath({ env: { PATH: join(root, 'missing'), HOME: root }, platform: 'darwin' }),
       /session_watch_codex_unavailable/);
+    // A relative entry is searched by execvp but not by the relay guard: a codex there is refused, not skipped.
+    await assert.rejects(relayVerifiedCodexPath({ env: { PATH: `${relative(process.cwd(), shellBin)}:${relayBin}`, HOME: root },
+      platform: 'linux', unsafePath: async () => false }), /session_watch_codex_unsafe_path/);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
@@ -291,7 +294,7 @@ async function fakeEntry(root: string, behaviour: 'run' | 'fail' | 'crash') {
   const script = join(root, `fake-cli-${behaviour}.mjs`);
   await writeFile(script, [
     "import { spawn } from 'node:child_process';",
-    "import { writeFileSync } from 'node:fs';",
+    "import { mkdirSync, writeFileSync } from 'node:fs';",
     `const out = ${JSON.stringify(root)};`,
     "writeFileSync(out + '/argv.json', JSON.stringify(process.argv.slice(2)));",
     behaviour === 'fail'
@@ -299,7 +302,12 @@ async function fakeEntry(root: string, behaviour: 'run' | 'fail' | 'crash') {
       : [
         "const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });",
         "writeFileSync(out + '/grandchild.pid', String(grandchild.pid));",
-        behaviour === 'crash' ? 'setTimeout(() => process.exit(3), 300);' : 'setInterval(() => {}, 1000);',
+        behaviour === 'crash'
+          // Dies holding the name lock, as a force-killed watcher does.
+          ? "mkdirSync(out + '/session-messages/watch', { recursive: true }); "
+            + "writeFileSync(out + '/session-messages/watch/ef.lock', JSON.stringify({ pid: process.pid, token: 't' })); "
+            + 'setTimeout(() => process.exit(3), 300);'
+          : 'setInterval(() => {}, 1000);',
       ].join('\n'),
   ].join('\n'));
   return script;
@@ -367,4 +375,23 @@ test('a watcher that crashes leaves no codex queue behind (POSIX process group)'
     const grandchild = Number(await readFile(join(root, 'grandchild.pid'), 'utf8'));
     assert.ok(await eventually(() => gone(grandchild)), 'the orphaned child is ended with the group');
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('a watcher that exits without removing its name lock has it released before exited resolves', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dharma-watch-lock-')));
+  const lock = join(root, 'session-messages', 'watch', 'ef.lock');
+  try {
+    const handle = startCodexQueueWatcherProcess({ execPath: process.execPath, entry: await fakeEntry(root, 'crash'), target: target('ef'),
+      codexCommand: join(root, 'codex.js'), supervisorPid: process.pid, env: { ...process.env }, home: root });
+    assert.equal((await handle.exited).code, 3);
+    await assert.rejects(readFile(lock, 'utf8'), /ENOENT/, 'a restart (or a reused pid) never meets the dead watcher lock');
+    // Only a lock naming that exited pid is released.
+    await writeFile(lock, JSON.stringify({ pid: process.pid, token: 'live' }));
+    await releaseExitedWatcherLock(root, 'ef', 2_147_483_646);
+    assert.equal(JSON.parse(await readFile(lock, 'utf8')).token, 'live');
+  } finally {
+    const grandchild = Number(await readFile(join(root, 'grandchild.pid'), 'utf8').catch(() => '0'));
+    if (grandchild > 0) { try { process.kill(grandchild); } catch { /* already ended */ } }
+    await rm(root, { recursive: true, force: true });
+  }
 });

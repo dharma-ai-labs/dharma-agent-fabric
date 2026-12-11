@@ -478,3 +478,23 @@ test('codex attach --allow-wake records and states the wake consent; without it 
       ['allow-wake', 'yes']]), f.host), /session_attach_options_invalid/);
   } finally { await f.cleanup(); }
 });
+
+test('attaching again without --allow-wake withdraws the wake consent on this device even when the platform refuses', async () => {
+  let refuse = false;
+  const p1p = p1pAttach();
+  const f = await fixture({ post: async (route, body) => {
+    if (refuse) throw Object.assign(new Error('session_name_revision_conflict'), { status: 409, definitive: true });
+    return p1p(route, body);
+  } });
+  try {
+    await sessionNamesCommand('attach', flags([['provider', 'codex'], ['thread', THREAD], ['name', 'ef'], ['yes', true], ['allow-wake', true]]),
+      f.host);
+    assert.equal((await readSessionAttachment(f.home, 'ef'))?.wake?.consent, WAKE_CONSENT);
+    refuse = true;
+    await assert.rejects(sessionNamesCommand('attach', flags([['provider', 'codex'], ['thread', THREAD], ['name', 'ef'], ['yes', true]]),
+      f.host), /session_name_revision_conflict/);
+    const kept = await readSessionAttachment(f.home, 'ef');
+    assert.ok(kept, 'the attachment itself still works');
+    assert.equal(kept?.wake, undefined, 'but its relay watcher is receive-only from now on');
+  } finally { await f.cleanup(); }
+});

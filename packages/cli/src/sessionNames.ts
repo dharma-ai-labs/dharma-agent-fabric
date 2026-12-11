@@ -299,6 +299,11 @@ async function attach(flags: Map<string, string | boolean>, host: SessionMessagi
     updatedAt: host.now().toISOString() };
   // Written before the call, beside the attachment, so a retry after a lost response reuses this binding id.
   await writeSessionStateFile(pendingAttachmentPath(host.home, options.name), local);
+  // Withdrawing wake consent takes effect on this device at once, even if the platform call then fails.
+  if (options.provider === 'codex' && !options.allowWake && existingRecord?.wake) {
+    const { wake: _withdrawn, ...withoutWake } = existingRecord;
+    await writeSessionStateFile(attachmentPath(host.home, options.name), { ...withoutWake, updatedAt: host.now().toISOString() });
+  }
   const transport = await host.transport();
   let receipt: Record<string, unknown>;
   try {
