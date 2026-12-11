@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
@@ -158,19 +158,27 @@ test('three executor processes share one cohort, one phase claim and one in-flig
   });
 });
 
-// Another process takes the study write lock with "begin immediate", signals with a synchronous write,
-// then blocks for a fixed time and commits. `released` resolves with its exit code after the commit.
-async function holdWriteLock(path: string, milliseconds: number): Promise<{ released: Promise<number | null> }> {
-  const holder = spawn(process.execPath, ['--no-warnings', '-e', `const {DatabaseSync}=require('node:sqlite');
-    const db=new DatabaseSync(${JSON.stringify(path)});db.exec('begin immediate');require('node:fs').writeSync(1,'held');
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,${milliseconds});db.exec('commit');db.close();`],
+// Another process takes the study write lock with "begin immediate" and signals with a synchronous write.
+// It commits after `milliseconds`, or, without them, only once `release()` writes its release file, so a
+// test can make bounded attempts while the lock is still held however slow the runner is (capped at 60 s
+// so a lost release cannot leave the holder behind). `released` resolves with its exit code after the commit.
+async function holdWriteLock(path: string, milliseconds?: number):
+Promise<{ release: () => Promise<void>; released: Promise<number | null> }> {
+  const releaseFile = path + '.release';
+  const hold = milliseconds === undefined
+    ? `const until=Date.now()+60000;while(!fs.existsSync(${JSON.stringify(releaseFile)})&&Date.now()<until)Atomics.wait(pause,0,0,10);`
+    : `Atomics.wait(pause,0,0,${milliseconds});`;
+  const holder = spawn(process.execPath, ['--no-warnings', '-e', `const {DatabaseSync}=require('node:sqlite');const fs=require('node:fs');
+    const db=new DatabaseSync(${JSON.stringify(path)});db.exec('begin immediate');fs.writeSync(1,'held');
+    const pause=new Int32Array(new SharedArrayBuffer(4));${hold}db.exec('commit');db.close();`],
   { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true });
   const exited = new Promise<number | null>(resolve => holder.once('exit', resolve));
   await new Promise<void>((resolve, reject) => {
     holder.stdout.once('data', () => resolve());
     holder.once('exit', code => reject(new Error(`lock holder exited ${code} before taking the lock`)));
   });
-  return { released: exited }; // wrapped: an async function returning a bare promise would wait for it
+  // wrapped: an async function returning a bare promise would wait for it
+  return { release: () => writeFile(releaseFile, ''), released: exited };
 }
 
 test('an executor waits for another process that holds the study write lock longer than five seconds', async () => {
@@ -192,21 +200,24 @@ test('past its bound the study ledger fails with finite_study_ledger_busy, not a
   await fixture(async (ledger, path) => {
     const busy = (error: unknown) => error instanceof Error && error.message === 'finite_study_ledger_busy'
       && ((error.cause as { errcode?: number } | undefined)?.errcode ?? 0) % 256 === 5;
+    // SQLite counts its nominal busy sleeps, so a loaded runner can wait well past the 250 ms bound in
+    // wall time; anything under 10 s still shows the bound, not the 30 s default, ended the wait.
+    const bounded = (waited: number) => waited >= 200 && waited < 10_000;
     const open = new FiniteLearningStudyLedger(path, config(), () => instant, { busyTimeoutMs: 250 });
     try {
-      const { released } = await holdWriteLock(path, 2_000);
+      const holder = await holdWriteLock(path);
       try {
         let started = Date.now();
         assert.throws(() => open.recordCompleted(completed(1)), busy);
         let waited = Date.now() - started;
-        assert.ok(waited >= 200 && waited < 1_900, `an open ledger must give up at its bound, waited ${waited} ms`);
+        assert.ok(bounded(waited), `an open ledger must give up at its bound, waited ${waited} ms`);
         // A slow runner can take any time before the next attempt; the lock must still be held then.
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2_000);
         started = Date.now();
         assert.throws(() => new FiniteLearningStudyLedger(path, config(), () => instant, { busyTimeoutMs: 250 }), busy);
         waited = Date.now() - started;
-        assert.ok(waited >= 200 && waited < 1_900, `opening a ledger must give up at its bound, waited ${waited} ms`);
-      } finally { assert.equal(await released, 0); }
+        assert.ok(bounded(waited), `opening a ledger must give up at its bound, waited ${waited} ms`);
+      } finally { await holder.release(); assert.equal(await holder.released, 0); }
       assert.equal(ledger.status().trajectoryCount, 0);
       assert.equal(open.recordCompleted(completed(1)).code, 'recorded');
     } finally { open.close(); }
