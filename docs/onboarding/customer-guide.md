@@ -387,11 +387,97 @@ or WSL2 with:
 
 - bubblewrap 0.6.0 or newer from the distribution, installed at
   `/usr/bin/bwrap` (for example `sudo apt-get install bubblewrap`);
-- unprivileged user namespaces allowed for bubblewrap. Ubuntu 24.04 restricts
-  them through AppArmor by default; if the relay reports
-  `user_namespaces_unavailable`, an administrator must allow them for
-  bubblewrap. WSL1 and containers do not qualify;
+- unprivileged user namespaces allowed for bubblewrap. WSL1 and containers do
+  not qualify. Ubuntu 23.10 and later, including 24.04, restrict them through
+  AppArmor by default; see below;
+- Git 2.41 or later. With an older Git (Ubuntu 22.04 ships Git 2.34), tasks run,
+  but a task that writes or changes a `.gitattributes` file fails closed with
+  `relay_git_isolation_failed`: an older Git cannot read attributes from the
+  starting commit, so the relay cannot check the task's changes safely;
 - tasks with network authority `deny`.
+
+### Ubuntu 23.10 and later: an AppArmor profile for bubblewrap
+
+These releases set `kernel.apparmor_restrict_unprivileged_userns=1`. Ubuntu
+24.04 ships no AppArmor profile that lets bubblewrap through, so bubblewrap
+cannot set up its namespaces
+(for example `bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`),
+and the relay refuses tasks with `user_namespaces_unavailable`. When AppArmor's
+restriction is the only cause (the detail shows
+`apparmor_restrict_unprivileged_userns=1`, and neither `max_user_namespaces=0`
+nor `unprivileged_userns_clone=0`), the fix line names this profile. It is
+`packaging/apparmor/bwrap-dharma` in the Dharma Agent Fabric source repository.
+
+Know what it allows before you install it. Any local user or program can run
+bubblewrap, and with this profile bubblewrap can create user namespaces and use
+capabilities inside them to set up its sandbox. The programs bubblewrap starts
+run under a child profile: they get no capabilities and cannot create user
+namespaces, even when bubblewrap is asked to keep capabilities. So bubblewrap
+cannot be used to give another program what the restriction takes away, but
+bubblewrap's own setup code is open to every local user. If you do not trust
+every local user, weigh that before you install it. The profile follows
+AppArmor's `bwrap-userns-restrict` profile.
+
+```text
+# Dharma Agent Fabric command sandbox, for hosts where kernel.apparmor_restrict_unprivileged_userns=1
+# (Ubuntu 23.10 and later) and no other AppArmor profile covers /usr/bin/bwrap.
+# Any local user or program can run bubblewrap. bubblewrap may create user namespaces and use
+# capabilities inside them to set up its sandbox. Every program it starts runs under
+# bwrap-dharma-child, stacked on bwrap-dharma: it has no capabilities and cannot create user
+# namespaces, even when bubblewrap is asked to keep capabilities. Modelled on AppArmor's
+# bwrap-userns-restrict profile.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap-dharma /usr/bin/bwrap flags=(attach_disconnected,mediate_deleted) {
+  allow capability,
+  allow file rwlkm /{**,},
+  allow network,
+  allow unix,
+  allow ptrace,
+  allow signal,
+  allow mqueue,
+  allow io_uring,
+  allow userns,
+  allow mount,
+  allow umount,
+  allow pivot_root,
+  allow dbus,
+  allow pix /** -> &bwrap-dharma//&bwrap-dharma-child,
+}
+
+profile bwrap-dharma-child flags=(attach_disconnected,mediate_deleted) {
+  allow file rwlkm /{**,},
+  allow network,
+  allow unix,
+  allow ptrace,
+  allow signal,
+  allow mqueue,
+  allow io_uring,
+  allow dbus,
+  allow pix /** -> &bwrap-dharma-child,
+  audit deny capability,
+}
+```
+
+Save it as a file named `bwrap-dharma`, then, as an administrator, install it and
+load it:
+
+```text
+sudo install -o root -g root -m 0644 bwrap-dharma /etc/apparmor.d/bwrap-dharma
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-dharma
+dharma relay sandbox status
+```
+
+The last command must now print `usable`. If `dharma relay sandbox status`
+already prints `usable`, the host needs no profile. AppArmor loads the profile again at
+every boot. Do not set `kernel.apparmor_restrict_unprivileged_userns=0`: that
+lifts the restriction for every program on the host.
+CI installs this same file with these same commands on an Ubuntu 24.04 runner
+with the restriction turned on, proves that a program bubblewrap starts can use
+no capability and cannot create a user namespace, then runs the full sandbox
+suite.
 
 macOS and native Windows relays refuse these tasks. Tasks without registered
 commands are unaffected on every host.
@@ -406,7 +492,7 @@ A refused task ends with one `failed` event with
 | `bubblewrap_missing` | Install bubblewrap from the distribution. |
 | `bubblewrap_too_old` | Install bubblewrap 0.6.0 or newer. |
 | `bubblewrap_untrusted` | Reinstall bubblewrap so `/usr/bin/bwrap` is root-owned, not setuid and changeable only by root. |
-| `user_namespaces_unavailable` | Allow unprivileged user namespaces for bubblewrap, use WSL2 rather than WSL1, and run the relay on the host rather than in a container. |
+| `user_namespaces_unavailable` | If the fix line names the `bwrap-dharma` profile (the detail shows `apparmor_restrict_unprivileged_userns=1`, and neither `max_user_namespaces=0` nor `unprivileged_userns_clone=0`), install the profile above. Otherwise allow unprivileged user namespaces for bubblewrap, use WSL2 rather than WSL1, and run the relay on the host rather than in a container. |
 | `sandbox_probe_failed` | Run the relay on a supported host; report the named check. |
 | `network_not_denied` | Give the task network authority `deny`. |
 
@@ -427,7 +513,8 @@ JSON value on standard output for scripts.
 Already-enrolled devices: after updating, install bubblewrap and restart the
 relay. Change user-namespace settings only if the start line or
 `dharma relay sandbox status` then reports `user_namespaces_unavailable`, and
-then only for bubblewrap.
+then only as that fix line says (on Ubuntu 23.10 and later, with the
+`bwrap-dharma` profile above).
 
 Commands inside the sandbox have no network and no Git and must find their
 dependencies already in the worktree. They see only the worktree, `/usr`, the
