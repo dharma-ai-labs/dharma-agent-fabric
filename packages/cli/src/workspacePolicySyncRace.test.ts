@@ -6,8 +6,8 @@ import {tmpdir} from 'node:os';
 import {runInNewContext} from 'node:vm';
 import test from 'node:test';
 import ts from 'typescript';
-import {assertPolicy, loadOrganizationPolicy} from '@dharma-ai-labs/agent-fabric-policy';
-import {signCanonicalObject} from '@dharma-ai-labs/agent-fabric-contracts';
+import {assertPolicy, loadOrganizationPolicy, verifyServerAuthorizedPolicy} from '@dharma-ai-labs/agent-fabric-policy';
+import {canonicalize, signCanonicalObject} from '@dharma-ai-labs/agent-fabric-contracts';
 import {AgentFabricClient, isDefinitiveAgentFabricRejection, loadOrCreateDeviceIdentity, saveDeviceConfig, saveDeviceEnrollmentAnchor, withDeviceSigningControl,
   type DeviceConfig, type SecureSecretStore} from '@dharma-ai-labs/agent-fabric-relay-client';
 import {currentBootstrapHostScope} from './bootstrapHostScope.js';
@@ -32,8 +32,10 @@ const COMPILED = ['materializeWorkspacePolicy', 'workspaceAuthorizationStatePath
   'reconcileWorkspaceRegistration', 'relayStart', 'relayWorkspaceLoop', 'connectedProviderScope'];
 
 // capabilities: the serverCapabilities value HQ returns. Absent: an older HQ without the field.
-type Turn = {issuedAt: string; revision?: string; unreachable?: boolean; signed?: () => void; respond?: Promise<void>;
-  capabilities?: unknown};
+// excludePaths and grant: the evidence paths and other evidence fields HQ signs. Absent: what every other turn signs.
+// workspaceId: the workspace HQ answers and signs for. Absent: the registered one.
+type Turn = {issuedAt: string; revision?: string; excludePaths?: readonly string[]; grant?: Record<string, unknown>;
+  workspaceId?: string; unreachable?: boolean; signed?: () => void; respond?: Promise<void>; capabilities?: unknown};
 type Hooks = {rename?: (from: string, to: string) => void | Promise<void>; contended?: (lockPath: string) => void;
   probe?: () => Promise<void>; signing?: () => Promise<void>; request?: () => Promise<void>; lock?: (lockPath: string) => Promise<void>;
   autostart?: () => Promise<void>; open?: () => Promise<void>};
@@ -88,13 +90,14 @@ async function fixture(t: {after(fn: () => Promise<void>): void}, turns: Turn[],
   };
   const item = {workspaceId: WORKSPACE, organizationId: ORGANIZATION, name: 'demo', path: workspace,
     routeHash: `sha256:${'a'.repeat(64)}`, repositoryRemoteHash: `sha256:${'b'.repeat(64)}`, status: 'active'};
-  const authorization = (issuedAt: string, revision = 'signed-test-policy') => {
-    const unsigned = {schema: 'dharma.workspace-policy-authorization/v1', organizationId: ORGANIZATION, workspaceId: WORKSPACE,
+  const authorization = (issuedAt: string, revision = 'signed-test-policy', excludePaths: readonly string[] = ['**/.env', '**/*.key'],
+    expiresAt = new Date(Date.now() + 86_400_000).toISOString(), workspaceId = WORKSPACE, grant: Record<string, unknown> = {}) => {
+    const unsigned = {schema: 'dharma.workspace-policy-authorization/v1', organizationId: ORGANIZATION, workspaceId,
       policy: {revision, evidence: {automaticDisclosure: {mode: 'customer_authorized_content',
         consentReceiptId: 'synthetic-consent', allowedContentClasses: ['native_provider_payload']},
         maximumCapsuleBytes: 1000, maximumDailyUploadBytes: 10000, maximumExpansionBytes: 100,
-        excludePaths: ['**/.env', '**/*.key'], pseudonymizeIdentity: true}},
-      issuedAt, expiresAt: new Date(Date.now() + 86_400_000).toISOString(), keyVersion: 'synthetic'};
+        excludePaths, pseudonymizeIdentity: true, ...grant}},
+      issuedAt, expiresAt, keyVersion: 'synthetic'};
     return {...unsigned, signature: signCanonicalObject(unsigned, keys.privateKey)};
   };
   let sessions = 0;
@@ -105,13 +108,13 @@ async function fixture(t: {after(fn: () => Promise<void>): void}, turns: Turn[],
     await hooks.request?.();
     const signed = await signing(async () => {
       if (turn.unreachable) throw new Error('fixture server unreachable');
-      const value = authorization(turn.issuedAt, turn.revision);
+      const value = authorization(turn.issuedAt, turn.revision, turn.excludePaths, undefined, turn.workspaceId, turn.grant);
       turn.signed?.();
       return value;
     });
     await turn.respond;
     return {ok: true, organizationId: ORGANIZATION, organizationPolicyAuthorization: signed,
-      workspace: {id: WORKSPACE, status: 'active', policyRevision: 'signed-test-policy'},
+      workspace: {id: turn.workspaceId ?? WORKSPACE, status: 'active', policyRevision: 'signed-test-policy'},
       ...('capabilities' in turn ? {serverCapabilities: turn.capabilities} : {})};
   }};
   const compiled = await compile({...fs, dirname, resolve, createHash, randomUUID, Buffer, Date, setTimeout, structuredClone,
@@ -133,7 +136,8 @@ async function fixture(t: {after(fn: () => Promise<void>): void}, turns: Turn[],
     rawLocalRetentionDays: (policy: {serverAuthorization: {issuedAt: string}}) => {ran.push(policy.serverAuthorization.issuedAt); return 1;},
     openBootstrapVault: async () => {throw RELAY_WORK_STARTS;},
     exports: {}, currentBootstrapHostScope, writeBootstrapHostJson, pathExistsOrThrow, assertPolicy, loadOrganizationPolicy,
-    applyServerEvidencePolicy, UUID_PATTERN: /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    applyServerEvidencePolicy, verifyServerAuthorizedPolicy, canonicalize,
+    REPOSITORY_RELAY_FAILURE_CODES: supervisor.REPOSITORY_RELAY_FAILURE_CODES, UUID_PATTERN: /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
     dharmaHome: () => home, evidenceUploadLedgerPath: () => resolve(home, 'relay', 'evidence-upload-ledger.json'),
     // The real step recovers enrollment under signing control and turns a busy control into a degraded receipt.
     receiptAwareProviderCapabilities: async (providers: unknown[]) => {
@@ -162,7 +166,7 @@ async function fixture(t: {after(fn: () => Promise<void>): void}, turns: Turn[],
     };
   };
   const sync = (fabric: unknown = server) => compiled.syncWorkspacePolicy!(fabric, item, 'policy-v1', true);
-  return {hooks, policyPath, statePath, signing, sync, denyPolicyWriteAndRestore, authorization, config, workspace, compiled,
+  return {hooks, policyPath, statePath, signing, sync, denyPolicyWriteAndRestore, authorization, config, workspace, compiled, item,
     server, pendingTurns: () => turns.length,
     openClient: () => compiled.client!(),
     namedTurn: <T>(work: () => Promise<T>) => signingWithContention({config}, work),
@@ -171,6 +175,14 @@ async function fixture(t: {after(fn: () => Promise<void>): void}, turns: Turn[],
       if (to === policyPath) throw Object.assign(new Error('EPERM: operation not permitted, rename'), {code: 'EPERM'});
     } : undefined;},
     // A denied restore and a hard kill between the two renames leave these same bytes.
+    // The pair as a relay finds it after a day without a refresh: the last accepted authorization, now expired.
+    expire: async (issuedAt: string) => {
+      const expired = authorization(issuedAt, 'signed-test-policy', undefined, new Date(Date.now() - 60_000).toISOString());
+      const policy = JSON.parse(await fs.readFile(policyPath, 'utf8'));
+      const state = JSON.parse(await fs.readFile(statePath, 'utf8'));
+      await fs.writeFile(policyPath, JSON.stringify({...policy, serverAuthorization: expired}));
+      await fs.writeFile(statePath, JSON.stringify({...state, issuedAt, signature: expired.signature}));
+    },
     strand: async () => {
       await sync();
       denyPolicyWriteAndRestore();
@@ -437,6 +449,110 @@ test('control: only a replay state ahead of the file re-syncs, so other refusals
   assert.doesNotMatch(await tampered.start(), /^running on/);
   assert.equal(tampered.sessions(), 0);
   assert.equal(tampered.ran(), 0);
+});
+
+// The server signs each workspace policy authorization for 24 hours. A relay that was not running when the last one
+// expired (a stopped or sleeping machine, an upgrade, a crash) used to stop at every start with "invalid or expired"
+// until someone ran `dharma workspace sync` by hand.
+const EXPIRED = 'Server workspace policy authorization is invalid or expired.';
+for (const [name, entry] of [['relay start', 'start'], ['a restarted relay worker', 'restart']] as const) {
+  test(`${name} renews an expired authorization of the same revision and grant, then runs only on the renewed one`, async t => {
+    const f = await fixture(t, [{issuedAt: OLDER}, {issuedAt: NEWER}]);
+    await f.sync();
+    await f.expire(OLDER);
+    assert.equal((await f.observed()).relayStart, EXPIRED);
+    assert.equal(await f[entry](), `running on ${NEWER}`);
+    assert.deepEqual(await f.observed(), {replay: NEWER, policy: NEWER, relayStart: 'verified'});
+    assert.deepEqual({sessions: f.sessions(), pendingTurns: f.pendingTurns()}, {sessions: 1, pendingTurns: 0});
+  });
+}
+
+for (const [name, renewal, code] of [
+  ['signs another revision', {issuedAt: NEWER, revision: 'other-revision'}, 'workspace_policy_authorization_renewal_scope_changed'],
+  ['signs other evidence paths', {issuedAt: NEWER, excludePaths: ['**/.env']}, 'workspace_policy_authorization_renewal_scope_changed'],
+  ['answers for another workspace', {issuedAt: NEWER, workspaceId: '00000005-2222-4222-8222-222222222222'},
+    'workspace_policy_authorization_renewal_scope_changed'],
+  ['narrows disclosure to local analysis', {issuedAt: NEWER, grant: {automaticDisclosure: {mode: 'local_analysis'}}},
+    'workspace_policy_authorization_renewal_scope_changed'],
+  ['signs another consent receipt', {issuedAt: NEWER, grant: {automaticDisclosure: {mode: 'customer_authorized_content',
+    consentReceiptId: 'another-consent', allowedContentClasses: ['native_provider_payload']}}},
+  'workspace_policy_authorization_renewal_scope_changed'],
+  ['raises an upload limit', {issuedAt: NEWER, grant: {maximumDailyUploadBytes: 20000}}, 'workspace_policy_authorization_renewal_scope_changed'],
+  ['fails with a typed device signing code', {issuedAt: NEWER, signed: () => {throw new Error('device_signing_control_unavailable');}},
+    'device_signing_control_unavailable'],
+  ['is older than the expired one', {issuedAt: EARLIER}, 'workspace_policy_authorization_renewal_failed'],
+  ['is unreachable', {issuedAt: NEWER, unreachable: true}, 'workspace_policy_authorization_renewal_failed'],
+] as const) {
+  test(`control: a renewal that ${name} changes nothing, the relay does not run and the failure has a stable code`, async t => {
+    const f = await fixture(t, [{issuedAt: OLDER}, {...renewal}]);
+    await f.sync();
+    await f.expire(OLDER);
+    const policy = await fs.readFile(f.policyPath, 'utf8'), replay = await fs.readFile(f.statePath, 'utf8');
+    assert.equal(await f.start(), code);
+    assert.equal(f.ran(), 0);
+    assert.equal(await fs.readFile(f.policyPath, 'utf8'), policy);
+    assert.equal(await fs.readFile(f.statePath, 'utf8'), replay);
+    assert.equal((await f.observed()).relayStart, EXPIRED);
+  });
+}
+
+test('control: an expired authorization that does not verify stays fatal with no server request', async t => {
+  const tampered = await fixture(t, [{issuedAt: OLDER}]);
+  await tampered.sync();
+  await tampered.expire(OLDER);
+  const policy = JSON.parse(await fs.readFile(tampered.policyPath, 'utf8'));
+  policy.serverAuthorization.signature = Buffer.alloc(64, 7).toString('base64url');
+  await fs.writeFile(tampered.policyPath, JSON.stringify(policy));
+  assert.equal(await tampered.start(), EXPIRED);
+  assert.deepEqual({sessions: tampered.sessions(), ran: tampered.ran()}, {sessions: 0, ran: 0});
+  const widened = await fixture(t, [{issuedAt: OLDER}]);
+  await widened.sync();
+  await widened.expire(OLDER);
+  const local = JSON.parse(await fs.readFile(widened.policyPath, 'utf8'));
+  local.evidence.excludePaths = ['**/.env'];
+  await fs.writeFile(widened.policyPath, JSON.stringify(local));
+  assert.doesNotMatch(await widened.start(), /^running on/);
+  assert.deepEqual({sessions: widened.sessions(), ran: widened.ran()}, {sessions: 0, ran: 0});
+});
+
+// The running loop's minute refresh, the production function the loop calls.
+const minuteRefresh = (f: Awaited<ReturnType<typeof fixture>>, held: unknown) => f.compiled.refreshRunningRelayWorkspacePolicy!(
+  {fabric: f.server, workspace: f.item, policyPath: f.policyPath, held}) as Promise<{policy: {serverAuthorization: {issuedAt: string}};
+  fresh: boolean}>;
+
+test('a running relay refreshes each minute, and a failed refresh is reported while the held authorization is still current', async t => {
+  const f = await fixture(t, [{issuedAt: OLDER}, {issuedAt: NEWER}, {issuedAt: NEWEST, unreachable: true}]);
+  await f.sync();
+  const refreshed = await minuteRefresh(f, await loadOrganizationPolicy(f.policyPath));
+  assert.deepEqual({fresh: refreshed.fresh, on: refreshed.policy.serverAuthorization.issuedAt}, {fresh: true, on: NEWER});
+  const failed = await minuteRefresh(f, refreshed.policy);
+  assert.deepEqual({fresh: failed.fresh, on: failed.policy.serverAuthorization.issuedAt}, {fresh: false, on: NEWER});
+  assert.deepEqual(f.logged(), [{event: 'relay_policy_refresh_failed', workspaceId: WORKSPACE}]);
+  assert.deepEqual(await f.observed(), {replay: NEWER, policy: NEWER, relayStart: 'verified'});
+});
+
+test('a failed refresh stops the running loop with a stable code once the held authorization has expired', async t => {
+  const f = await fixture(t, [{issuedAt: OLDER}, {issuedAt: NEWER, unreachable: true}]);
+  await f.sync();
+  await f.expire(OLDER);
+  const policy = await fs.readFile(f.policyPath, 'utf8'), replay = await fs.readFile(f.statePath, 'utf8');
+  const stopped = await minuteRefresh(f, await loadOrganizationPolicy(f.policyPath)).then(() => null,
+    (error: {stage?: string; cause?: Error}) => ({stage: error.stage, code: error.cause?.message, cause: (error.cause?.cause as Error)?.message}));
+  assert.deepEqual(stopped, {stage: 'policy_verification', code: 'workspace_policy_authorization_renewal_failed',
+    cause: 'fixture server unreachable'});
+  assert.deepEqual(f.logged(), [{event: 'relay_policy_refresh_failed', workspaceId: WORKSPACE}]);
+  assert.equal(await fs.readFile(f.policyPath, 'utf8'), policy);
+  assert.equal(await fs.readFile(f.statePath, 'utf8'), replay);
+});
+
+test('control: the running loop takes its policy and evidence freshness from the minute refresh only', async () => {
+  const source = (await fs.readFile(new URL('../src/index.ts', import.meta.url), 'utf8')).replaceAll('\r\n', '\n');
+  const ast = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true);
+  const loop = ast.statements.find((node): node is ts.FunctionDeclaration =>
+    ts.isFunctionDeclaration(node) && node.name?.text === 'relayWorkspaceLoop')!.getText(ast);
+  assert.equal(loop.split('refreshRunningRelayWorkspacePolicy(').length, 2, 'the loop refreshes in one place');
+  assert.match(loop, /if [(]Date[.]now[(][)] >= nextPolicyRefreshAt[)] [{]\n {8}[(][{] policy, fresh: evidencePolicyFresh [}] = await refreshRunningRelayWorkspacePolicy[(]/);
+  assert.equal(loop.split('evidencePolicyFresh = true').length, 1, 'nothing else marks the evidence policy fresh');
 });
 
 test('control: a current pair starts with no extra server request', async t => {

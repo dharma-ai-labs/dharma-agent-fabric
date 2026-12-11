@@ -12,12 +12,17 @@ export type RepositoryRelayFailureCategory = 'policy_boundary' | 'retention_not_
 // Exact codes only: any other error message can quote a path or a server value.
 export const REPOSITORY_RELAY_FAILURE_CODES: ReadonlySet<string> = new Set(['connection_anchor_lock_invalid', 'connection_anchor_busy',
   'connection_anchor_recovery_required', 'connection_anchor_lock_unavailable', 'connection_anchor_lock_cleanup_unconfirmed',
-  'device_signing_control_unavailable', 'connection_anchor_lock_flush_failed', ...RELAY_OPEN_FAILURE_CODES]);
+  'device_signing_control_unavailable', 'connection_anchor_lock_flush_failed', ...RELAY_OPEN_FAILURE_CODES,
+  'workspace_policy_authorization_renewal_failed', 'workspace_policy_authorization_renewal_scope_changed']);
 const typedFailure = (value: unknown) => REPOSITORY_RELAY_FAILURE_CODES.has(value as string) ? { failureCode: value as string } : {};
 // An unreadable device identity or store needs the user, so a retry every 30 s only repeats the failure.
 // connection_identity_store_busy is transient and stays on the short relayRestartDelayMs schedule.
 const DEVICE_CREDENTIAL_FAILURES: ReadonlySet<string> = new Set(['connection_identity_requires_recovery',
   'connection_identity_store_unavailable']);
+// A workspace policy authorization renewal that HQ keeps refusing, or cannot answer, also needs a person or a policy
+// change, so it takes the same long retry after five failures in a row instead of a device-signed registration every 30 s.
+const POLICY_RENEWAL_FAILURES: ReadonlySet<string> = new Set(['workspace_policy_authorization_renewal_failed',
+  'workspace_policy_authorization_renewal_scope_changed']);
 const DEVICE_CREDENTIAL_FAILURE_LIMIT = 5;
 const DEVICE_CREDENTIAL_RETRY_MS = 600_000;
 // A loop that ran this long before it failed starts its restart backoff again from the first step.
@@ -215,6 +220,18 @@ export function appendRepositoryRelayFailureHistory(previous: unknown, event: Pa
     entries: [...(prior?.entries ?? []), entry].slice(-REPOSITORY_RELAY_FAILURE_HISTORY_LIMIT) };
 }
 
+/** The next step `dharma status` shows for a repository relay failure code, or undefined when there is none. */
+export function repositoryRelayFailureRemedy(code: unknown, workspaceId: string): string | undefined {
+  const sync = `dharma workspace sync ${workspaceId} --policy-revision <revision> --apply`;
+  if (code === 'workspace_policy_authorization_renewal_scope_changed') {
+    return `HQ now signs a different workspace policy than the one this device last accepted. Review it, then apply it with: ${sync}`;
+  }
+  if (code === 'workspace_policy_authorization_renewal_failed') {
+    return `The workspace policy authorization expired and could not be renewed. The relay keeps retrying; to see HQ's answer now, run: ${sync}`;
+  }
+  return undefined;
+}
+
 /** The one-line default status summary, only when the latest failure is from the last 24 hours. */
 export function recentRepositoryRelayFailure(history: RepositoryRelayFailureHistory | null, now = Date.now()) {
   const latest = history?.entries.at(-1);
@@ -349,7 +366,8 @@ export async function runRegisteredRepositoryRelays(input: {
         if (worker.failed && !worker.controller.signal.aborted) {
           const previous = worker.endedAt - worker.startedAt >= REPOSITORY_RELAY_HEALTHY_RUN_MS ? undefined : failures.get(id);
           const count = (previous?.count ?? 0) + 1;
-          const credentialCount = DEVICE_CREDENTIAL_FAILURES.has(worker.failureCode ?? '') ? (previous?.credentialCount ?? 0) + 1 : 0;
+          const credentialCount = DEVICE_CREDENTIAL_FAILURES.has(worker.failureCode ?? '')
+            || POLICY_RENEWAL_FAILURES.has(worker.failureCode ?? '') ? (previous?.credentialCount ?? 0) + 1 : 0;
           failures.set(id, { count, credentialCount, retryAt: now() + (credentialCount >= DEVICE_CREDENTIAL_FAILURE_LIMIT
             ? DEVICE_CREDENTIAL_RETRY_MS : relayRestartDelayMs(count)) });
         } else failures.delete(id);
@@ -376,9 +394,11 @@ export async function runRegisteredRepositoryRelays(input: {
               const stage = error instanceof StagedRepositoryRelayError ? error.stage : 'worker_run';
               worker.failureCode = typedFailure(failureMessage(error)).failureCode
                 ?? (stage === 'session_open' ? relayOpenFailureCode(failureCause(error)) : undefined);
-              // A typed failure code already names the failure; the safe class explains the rest.
+              // A typed failure code already names the failure; the safe class explains the rest. A renewal failure
+              // keeps the class of its cause too, so a refused device (403) reads differently from an outage.
               observe({ workspaceId: row.workspaceId, code: 'repository_relay_failed', stage,
-                category: failureCategory(error), ...(worker.failureCode ? { failureCode: worker.failureCode } : failureClass(error)) });
+                category: failureCategory(error), ...(worker.failureCode ? { failureCode: worker.failureCode,
+                  ...(POLICY_RENEWAL_FAILURES.has(worker.failureCode) ? failureClass(error) : {}) } : failureClass(error)) });
             }
           } finally {
             worker.endedAt = now();
