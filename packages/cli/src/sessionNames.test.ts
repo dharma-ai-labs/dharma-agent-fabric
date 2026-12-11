@@ -19,6 +19,7 @@ import {
   type SessionMessageTransport,
   type SessionMessagingHost,
 } from './sessionNames.js';
+import { receiveOnlyHint, WAKE_CONSENT } from './sessionWatchState.js';
 
 const ORG = 'org-hq';
 const DEVICE = randomUUID();
@@ -421,7 +422,10 @@ test('sessions list shows names, owners and "seen N min ago", marks local names 
     assert.equal(f.calls.at(-1)!.route, '/agent-fabric/session-names');
     assert.deepEqual(result.sessions, [
       { name: 'ef', provider: 'codex', owner: 'Nick', seen: 'seen 3 min ago', lastSeenAt: '2026-11-10T10:02:00.000Z',
-        state: 'active', attachedHere: true },
+        state: 'active', attachedHere: true,
+        // The relay watcher of a Codex name attached here: never started in this fixture, and receive-only (no wake consent).
+        watcher: { state: 'stopped', mode: 'receive_only', wake: 'not_allowed', supervised: false, reason: 'not_started', since: null,
+          lastTickAt: null, lastDelivery: null, waiting: 0, hint: receiveOnlyHint('ef') } },
       { name: 'ops-claude', provider: 'claude', owner: 'Test member 2', seen: 'not seen yet', lastSeenAt: null,
         state: 'active', attachedHere: false },
     ]);
@@ -443,5 +447,54 @@ test('local attachment records are written atomically under the session-messages
     assert.deepEqual(await readdir(directory), ['ef.json']);
     const stored = JSON.parse(await readFile(join(directory, 'ef.json'), 'utf8'));
     assert.equal(stored.schema, 'dharma.local-session-attachment/v1');
+  } finally { await f.cleanup(); }
+});
+
+test('codex attach --allow-wake records and states the wake consent; without it the relay watcher is receive-only', async () => {
+  const f = await fixture();
+  try {
+    const plan = await sessionNamesCommand('attach', flags([['provider', 'codex'], ['thread', THREAD], ['name', 'ef'],
+      ['allow-wake', true], ['dry-run', true]]), f.host);
+    assert.equal(plan.wake, 'allowed');
+    assert.match(String(plan.consent), /starts a turn with nobody at the keyboard/);
+    assert.equal(f.calls.length, 0);
+    const granted = await sessionNamesCommand('attach', flags([['provider', 'codex'], ['thread', THREAD], ['name', 'ef'],
+      ['yes', true], ['allow-wake', true]]), f.host);
+    assert.equal(granted.wake, 'allowed');
+    assert.match(String(granted.consent), /Any active member of org-hq can message this session/);
+    assert.match(String(granted.consent), /starts a turn with nobody at the keyboard \(auto-wake\)/);
+    assert.match(String(granted.watcher), /local relay runs the watcher/);
+    assert.ok(!JSON.stringify(f.calls).includes('wake'), 'the consent is recorded on this device only');
+    assert.deepEqual((await readSessionAttachment(f.home, 'ef'))?.wake, { consentedAt: '2026-11-10T10:05:00.000Z', consent: WAKE_CONSENT });
+    const plain = await sessionNamesCommand('attach', flags([['provider', 'codex'], ['thread', THREAD], ['name', 'ef'], ['yes', true]]), f.host);
+    assert.equal(plain.wake, 'not_allowed');
+    assert.doesNotMatch(String(plain.consent), /nobody at the keyboard/);
+    assert.match(String(plain.watcher), /receive-only/);
+    assert.match(String(plain.watcher), /msg inbox --name ef/);
+    assert.equal((await readSessionAttachment(f.home, 'ef'))?.wake, undefined, 'attaching again without --allow-wake withdraws it');
+    await assert.rejects(sessionNamesCommand('attach', flags([['provider', 'claude'], ['current', true], ['name', 'ops'], ['yes', true],
+      ['allow-wake', true]]), f.host), /session_attach_options_invalid/, 'a Claude session cannot be woken');
+    await assert.rejects(sessionNamesCommand('attach', flags([['provider', 'codex'], ['thread', THREAD], ['name', 'ef'], ['yes', true],
+      ['allow-wake', 'yes']]), f.host), /session_attach_options_invalid/);
+  } finally { await f.cleanup(); }
+});
+
+test('attaching again without --allow-wake withdraws the wake consent on this device even when the platform refuses', async () => {
+  let refuse = false;
+  const p1p = p1pAttach();
+  const f = await fixture({ post: async (route, body) => {
+    if (refuse) throw Object.assign(new Error('session_name_revision_conflict'), { status: 409, definitive: true });
+    return p1p(route, body);
+  } });
+  try {
+    await sessionNamesCommand('attach', flags([['provider', 'codex'], ['thread', THREAD], ['name', 'ef'], ['yes', true], ['allow-wake', true]]),
+      f.host);
+    assert.equal((await readSessionAttachment(f.home, 'ef'))?.wake?.consent, WAKE_CONSENT);
+    refuse = true;
+    await assert.rejects(sessionNamesCommand('attach', flags([['provider', 'codex'], ['thread', THREAD], ['name', 'ef'], ['yes', true]]),
+      f.host), /session_name_revision_conflict/);
+    const kept = await readSessionAttachment(f.home, 'ef');
+    assert.ok(kept, 'the attachment itself still works');
+    assert.equal(kept?.wake, undefined, 'but its relay watcher is receive-only from now on');
   } finally { await f.cleanup(); }
 });
