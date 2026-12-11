@@ -14,8 +14,14 @@ type LauncherRuntime = {platform: NodeJS.Platform; nodeDirectory: string; npmCli
 // Executable names of the local provider adapters. A launcher prepends the bin directories of the ones set up.
 const PROVIDER_COMMANDS = ['codex', 'claude', 'agy', 'hermes'] as const;
 export type ProviderCommand = typeof PROVIDER_COMMANDS[number];
-const unsafeProviderOnPath = (provider: ProviderCommand) => `relay_startup_${provider}_path_invalid: the first ${provider} on PATH `
-  + `belongs to another user or is not protected. Put your own ${provider} first on PATH, or remove the other one from PATH.`
+const quotedPath = (path: string) => `'${path.replace(/'/g, "'\\''")}'`;
+// When the check names an entry others can write, setup's error names it and the chmod that fixes it, as `dharma
+// status` does (GA clean-host finding, CLI 0.2.231).
+const unsafeProviderOnPath = (provider: ProviderCommand, error?: unknown) => `relay_startup_${provider}_path_invalid: the first ${provider} on PATH `
+  + 'belongs to another user or is not protected.'
+  + (error instanceof UnsafeProviderEntry && error.writable
+    ? ` Other users can write to ${error.path}; run chmod go-w ${quotedPath(error.path)} and set up again.` : '')
+  + ` Put your own ${provider} first on PATH, or remove the other one from PATH.`
   + ` If you set up another provider, pass --provider <${PROVIDER_COMMANDS.join('|')}>.`;
 
 /**
@@ -372,7 +378,7 @@ async function protectedSiblingNode(directory: string, provider: ProviderCommand
 async function protectedProviderDirectory(path: string, provider: ProviderCommand, nodePath: string,
   privateGroups: PrivateGroups) {
   const {directory, executable} = await protectedProviderExecutable(path, provider, privateGroups);
-  if (provider === 'codex') await protectedBinaryHash(executable, 'linux');
+  if (provider === 'codex') await protectedBinaryHash(executable, 'linux', privateGroups);
   // A native Claude binary can exceed the hashing bound; its ownership and mode are what protect it.
   else await protectedExecutableFile(executable, privateGroups);
   if (!((await lstat(executable)).mode & 0o111)) throw Error();
@@ -429,7 +435,7 @@ async function firstProviderOnPath<T>(provider: ProviderCommand, searchPath: str
       throw new Error(unsafeProviderOnPath(provider));
     }
     // Do not skip an unsafe first match and silently select a different executable.
-    try {return await check(directory);} catch {throw new Error(unsafeProviderOnPath(provider));}
+    try {return await check(directory);} catch (error) {throw new Error(unsafeProviderOnPath(provider, error));}
   }
   return undefined;
 }
@@ -478,9 +484,8 @@ export async function providerUnsafePathDiagnosis(provider: ProviderCommand,
     } catch (error) {
       const entry = error instanceof UnsafeProviderEntry ? error : null;
       const path = entry?.path ?? directory;
-      const quoted = `'${path.replace(/'/g, "'\\''")}'`;
       return {path, remedy: entry?.writable
-        ? `Other users can write to ${path}. Run chmod go-w ${quoted}, or put your own ${provider} first on PATH.`
+        ? `Other users can write to ${path}. Run chmod go-w ${quotedPath(path)}, or put your own ${provider} first on PATH.`
           + (entry.group === undefined ? '' : ` Its group ${entry.group} counts as private to you only when /etc/group`
             + ' lists you as its only member or, for your primary group with your user id as its id, when'
             + ` getent group ${entry.group} names it after you with no other member (sssd, FreeIPA).`)
@@ -557,13 +562,17 @@ export async function protectedSetUpProviderDirectories(options: {home: string; 
   return kept;
 }
 
-async function protectedBinaryHash(path: string, platform: NodeJS.Platform) {
+// With `privateGroups`, as for the codex executable, the file is held to its directories' rule: a group write bit of
+// this user's own private group, with no ACL, grants no one else anything. npm i -g under umask 0002 leaves codex.js
+// 0775 (GA clean-host finding, CLI 0.2.231). Without it, as for the Node binary, any group write bit is refused.
+async function protectedBinaryHash(path: string, platform: NodeJS.Platform, privateGroups?: PrivateGroups) {
   if (await realpath(path) !== path) throw new Error('noncanonical_node_binary');
   const file = await open(path, constants.O_RDONLY | (platform === 'win32' ? 0 : constants.O_NOFOLLOW));
   try {
     const before = await file.stat();
-    if (!before.isFile() || before.size < 1 || before.size > 256 * 1024 * 1024
-      || (platform !== 'win32' && (![0, process.getuid!()].includes(before.uid) || (before.mode & 0o022)))) {
+    if (!before.isFile() || before.size < 1 || before.size > 256 * 1024 * 1024) throw new Error('unprotected_node_binary');
+    if (platform !== 'win32' && privateGroups) await protectedEntry(path, before, privateGroups);
+    else if (platform !== 'win32' && (![0, process.getuid!()].includes(before.uid) || (before.mode & 0o022))) {
       throw new Error('unprotected_node_binary');
     }
     const digest = createHash('sha256');
