@@ -20,7 +20,7 @@ const quotedPath = (path: string) => `'${path.replace(/'/g, "'\\''")}'`;
 const unsafeProviderOnPath = (provider: ProviderCommand, error?: unknown) => `relay_startup_${provider}_path_invalid: the first ${provider} on PATH `
   + 'belongs to another user or is not protected.'
   + (error instanceof UnsafeProviderEntry && error.writable
-    ? ` Other users can write to ${error.path}; run chmod go-w ${quotedPath(error.path)} and set up again.` : '')
+    ? ` Other users can write to ${error.path}. Run chmod go-w ${quotedPath(error.path)}, then set up again.` : '')
   + ` Put your own ${provider} first on PATH, or remove the other one from PATH.`
   + ` If you set up another provider, pass --provider <${PROVIDER_COMMANDS.join('|')}>.`;
 
