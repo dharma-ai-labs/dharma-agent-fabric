@@ -82,6 +82,9 @@ test('actual relay keeps serving every adapter and records no providers on the w
   const relay = between(text, 'async function relayWorkspaceLoop(', 'export async function run(');
   assert.match(relay, /await prepareProvidersIndependently\(providerAdapters, assertRunning/);
   assert.match(relay, /for \(const adapter of providerAdapters\) \{/);
-  assert.match(relay, /await syncWorkspacePolicy\(fabric, canonicalWorkspace, policy\.revision, true\);/);
+  // The minute refresh moved into refreshRunningRelayWorkspacePolicy; it still names no providers.
+  assert.match(relay, /await refreshRunningRelayWorkspacePolicy\(\{\s+fabric, workspace: canonicalWorkspace, policyPath, held: policy \}\)/);
+  const refresh = between(text, 'async function refreshRunningRelayWorkspacePolicy(', 'async function loadVerifiedWorkspacePolicy(');
+  assert.match(refresh, /await syncWorkspacePolicy\(input\.fabric, input\.workspace, input\.held\.revision, true\);/);
   assert.doesNotMatch(between(text, 'interface WorkspaceRecord {', '\n}'), /providerIds/);
 });
