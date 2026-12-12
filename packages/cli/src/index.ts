@@ -8394,11 +8394,10 @@ async function executeOneTask(
   return { ok: true, taskId: task.taskId, receipt: summary, trajectory, failureCategory };
   });
   } catch (error) {
+    // Another worker on this device holds the lock, which is transient. Post no event and stop the lease
+    // heartbeat: HQ leases a task again once its lease runs out, so a later poll picks the task up.
     if (error instanceof Error && error.message === 'Timed out waiting for the workspace skill activation lock.') {
-      await fabric.postTaskEvent(task.taskId, 'failed', {
-        phase: 'coordination',
-        code: 'skill_activation_lock_timeout',
-      }).catch(() => undefined);
+      return { ok: false, taskId: null, deferredTaskId: task.taskId, code: 'skill_activation_lock_timeout' };
     }
     throw error;
   } finally {
