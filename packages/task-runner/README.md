@@ -97,8 +97,11 @@ profile, installing it comes close to lifting the restriction for any local
 user who sets out to get around it. Install it only where every local user is
 trusted, or let only the relay's user run bubblewrap
 (`sudo dpkg-statoverride --update --add root <group> 0750 /usr/bin/bwrap`,
-with the relay's user in that group; the probe accepts that mode). The profile
-follows AppArmor's `bwrap-userns-restrict` profile.
+with the relay's user in that group; the probe accepts that mode). That does
+not cover code that runs as the relay's user, including code a task wrote and
+Codex ran during its turn: that code can still load code into bubblewrap
+(`LD_PRELOAD`) and get the profile's grants. The profile follows AppArmor's
+`bwrap-userns-restrict` profile.
 
 ```text
 # Dharma Agent Fabric command sandbox, for hosts where kernel.apparmor_restrict_unprivileged_userns=1
