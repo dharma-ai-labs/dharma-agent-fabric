@@ -275,6 +275,10 @@ test('the documented AppArmor profile is the file CI installs, and the host requ
     assert.doesNotMatch(text, /cannot\s+be\s+used\s+to\s+give\s+another\s+program/, `${path} overstates the child profile`);
     assert.match(text, /`LD_PRELOAD`/, `${path} says code loaded into bubblewrap keeps its grants`);
     assert.match(text, /dpkg-statoverride/, `${path} says how to let only the relay's user run bubblewrap`);
+    // That group mode still lets the relay's user run bubblewrap, so it does not cover code run as that
+    // user, such as code a task wrote and Codex ran during its turn.
+    assert.match(text, /code\s+(?:that\s+)?runs?\s+as\s+the\s+relay's\s+user/i,
+      `${path} says code run as the relay's user can still load code into bubblewrap`);
     // The profile is the fix only when the probe names it: AppArmor's restriction is the only cause.
     assert.match(text, /neither\s+`max_user_namespaces=0`\s+nor\s+`unprivileged_userns_clone=0`/, `${path} gives the probe's full condition`);
   }
