@@ -88,8 +88,8 @@ command) runs code the provider may have written into the task worktree. Run
 as the relay's operating-system user, it could read that user's credential
 files, the Dharma home, other processes and the network.
 
-**Boundary:** registered commands run only inside a bubblewrap sandbox on Linux
-and WSL2. Each command gets new user, process, IPC, host-name, cgroup and
+**Boundary:** registered commands run only inside a bubblewrap sandbox on Linux.
+Each command gets new user, process, IPC, host-name, cgroup and
 network namespaces; no capabilities; an empty read-only root with system
 folders and the relay's Node binary and npm package (not the rest of its
 installation folder); private `/proc`, `/dev`, `/tmp` and
@@ -98,7 +98,7 @@ pointer read-only. A live probe checks this policy, not only the presence of
 bubblewrap, before every task that names registered commands. Tasks that name
 registered commands are refused before the provider starts when the host has no
 usable sandbox (macOS, native Windows, WSL1, containers, hosts without
-bubblewrap or user namespaces) or when the task's network authority is not
+bubblewrap or user namespaces), on WSL2 (`wsl2_unqualified`, below), or when the task's network authority is not
 `deny`. There is no opt-out. A sandbox that fails to start fails the task; the
 command is never re-run on the host. Claude gets no command tools for these
 tasks, so it cannot run the same commands unsandboxed during its turn. Codex
@@ -199,8 +199,15 @@ with, or `unavailable` when its journal entry predates the tuple.
   policy file again, after the provider ran, for the content-transmission
   check before it uploads the task's trajectory. That read decides only
   whether evidence is uploaded; it never supplies a command or its argv.
-- Behaviour on real WSL2 hosts, including the Windows interop cut, is checked
-  by the probe on each host but not yet by a recorded qualification.
+- WSL2 has not been qualified on a real host, so a WSL2 host refuses tasks
+  that name registered commands with `wsl2_unqualified` before bubblewrap is
+  looked up or any command starts. A self-built WSL2 kernel whose release
+  lacks "microsoft" is still classed as WSL2 from `WSL_DISTRO_NAME`,
+  `WSL_INTEROP`, `/proc/sys/fs/binfmt_misc/WSLInterop` or `/run/WSL`, and an
+  unreadable kernel release refuses with `sandbox_probe_failed`. Tasks without
+  registered commands are unaffected. The WSL2 detection and the `wsl_interop_cut` probe check stay in
+  the code, so re-enabling WSL2 after a recorded qualification is a one-line
+  change; until then no receipt records host `wsl2`.
 - Tasks with registered commands and a network grant are refused; there is no
   command-level network deny for them yet.
 
