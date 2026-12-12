@@ -611,18 +611,21 @@ async function runProcess(command: string, argv: string[], options: {
 /** Refusal code for relay Git that found a task-influenced repository file. */
 export const RELAY_GIT_ISOLATION_FAILED = 'relay_git_isolation_failed';
 
-export type RelayGitIsolationReason = 'pointer_changed' | 'git_files_changed' | 'attributes_changed' | 'ignore_rules_changed';
+export type RelayGitIsolationReason = 'pointer_changed' | 'git_files_changed' | 'attributes_changed' | 'ignore_rules_changed'
+  | 'index_flags_set';
 
 const RELAY_GIT_ISOLATION_MESSAGES: Record<RelayGitIsolationReason, string> = {
   pointer_changed: 'Task worktree Git pointer changed during the task.',
   git_files_changed: 'The repository configuration, the Git-directory attributes or exclude file, or a relay Git file changed during the task.',
   attributes_changed: 'The task changed a .gitattributes file, and this Git cannot read attributes from the starting commit (Git 2.41 or later can).',
   ignore_rules_changed: 'The task changed or added a .gitignore file that could hide files outside its write paths from the write-scope check.',
+  index_flags_set: 'The checkout has index entries Git does not compare (sparse checkout or assume-unchanged).',
 };
 
 /**
  * Relay Git after the provider or a registered command found a repository file that the task
- * could have changed and that would make Git run a program or read task-written settings.
+ * could have changed and that would make Git run a program or read task-written settings, or
+ * (`index_flags_set`, before the provider runs) a checkout whose index Git would not fully compare.
  * The task fails closed; `reason` says which check failed.
  */
 export class RelayGitIsolationError extends Error {
@@ -950,11 +953,18 @@ async function pinGitlinks(pinned: PinnedRepository, startingCommit: string): Pr
   }
 }
 
-/** Copies the worktree index right after the checkout, before any task code runs (see `PinnedRepository.index`). */
+/**
+ * Copies the worktree index right after the checkout, before any task code runs (see `PinnedRepository.index`).
+ * Git does not compare skip-worktree entries (tag `S`; a sparse checkout, whose settings Git 2.36 and
+ * later copy into a new worktree) or assume-unchanged entries (a lowercase tag) with the worktree, so
+ * a change to such a file outside the write paths would not be listed. The relay refuses the task.
+ */
 async function pinIndex(pinned: PinnedRepository): Promise<void> {
   const index = resolve(pinned.isolation.scratch, `index-${randomUUID()}`);
   await copyFile(resolve(pinned.gitDir, 'index'), index);
   pinned.index = index;
+  const entries = await writeScopeListing(pinned.worktree, ['ls-files', '-v', '-z'], pinned, 256 * 1024 * 1024);
+  if (entries.some(entry => entry[0] === 'S' || /^[a-z]/.test(entry))) throw new RelayGitIsolationError('index_flags_set');
 }
 
 /**
@@ -1907,8 +1917,8 @@ export async function executeTask(input: {
       const startingCommit = (await gitOutput(worktree, ['rev-parse', 'HEAD'], gitIsolation, pinnedRepository)).trim();
       await pinAttributes(pinnedRepository, startingCommit);
       await pinGitlinks(pinnedRepository, startingCommit);
-      await pinIndex(pinnedRepository);
-      pinnedIndex = pinnedRepository.index;
+      // The copy is removed after the task, also when pinIndex refuses the checkout.
+      try { await pinIndex(pinnedRepository); } finally { pinnedIndex = pinnedRepository.index; }
     const assertArtifactCurrent = () => {
       if (input.signal?.aborted) throw new Error('required_artifact_interrupted');
       if (remainingTaskMs() <= 0) throw new Error('required_artifact_expired');
@@ -2057,7 +2067,9 @@ export async function executeTask(input: {
         stdout: '', stderr: error instanceof Error ? error.message : String(error),
       });
     } finally {
-      if (pinnedIndex) await rm(pinnedIndex, { force: true });
+      // A failed removal (a busy file on Windows, or a folder the provider put in its place) must not
+      // replace the receipt recorded above.
+      if (pinnedIndex) await rm(pinnedIndex, { force: true }).catch(() => undefined);
     }
   }
   if (receiptRequired && !contained && status === 'completed' && input.task.authority.network !== 'deny'
