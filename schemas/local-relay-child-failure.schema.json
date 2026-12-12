@@ -13,6 +13,11 @@
       "relay_enrollment_missing",
       "relay_policy_not_registered",
       "relay_lease_unavailable",
+      "connection_trust_requires_recovery",
+      "workspace_policy_authorization_missing",
+      "connection_identity_store_unavailable",
+      "connection_identity_store_busy",
+      "connection_anchor_lock_unavailable",
       "relay_start_failed",
       "relay_child_exited"
     ]},
