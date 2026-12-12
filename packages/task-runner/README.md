@@ -223,6 +223,11 @@ and after each command):
   worktree index made right after `git worktree add` (`GIT_INDEX_FILE`), never
   the worktree index, which the provider can write: assume-unchanged or
   skip-worktree flags, stat data or staged entries there cannot hide a change.
+  Git does not compare skip-worktree or assume-unchanged entries with the
+  worktree, so the relay refuses the task before the provider runs
+  (`relay_git_isolation_failed`, reason `index_flags_set`) when the copy
+  already has such entries: a sparse checkout (Git 2.36 and later copy the
+  sparse-checkout settings into the new worktree) or assume-unchanged files.
   `git diff` runs with `--no-renames`, so a file moved from outside the write
   paths into them is listed under both names. `.gitignore` and `.gitattributes`
   files count in every case (`.GITIGNORE`), because a case-insensitive file

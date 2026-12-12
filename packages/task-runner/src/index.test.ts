@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mock, test, type TestContext } from 'node:test';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
-import { chmod, copyFile, link, mkdtemp, mkdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, link, mkdtemp, mkdir, readdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, resolve } from 'node:path';
 import childProcess, { spawnSync } from 'node:child_process';
@@ -2509,6 +2509,59 @@ test('a provider cannot hide a change outside the write paths with a rename or i
         } });
       assert.equal(receipt.status, 'failed');
       assert.match(receipt.commandResults.at(-1)?.stderr || '', /outside the signed task authority/);
+    });
+  }
+});
+
+// The relay removes its copy of the worktree index after the task. A provider that replaces the copy
+// with a folder makes that removal fail; the task must still end with a receipt.
+test('a provider that replaces the pinned index copy with a folder still gets a receipt', async (t) => {
+  const fixture = await requiredArtifactFixture(t, []);
+  const scratch = resolve(fixture.input.relayStateDirectory, 'relay-git', 'scratch');
+  let replaced = 0;
+  const receipt = await executeTask({ ...fixture.input, task: fixture.signed(),
+    providerExecutor: async () => {
+      for (const name of (await readdir(scratch)).filter(name => name.startsWith('index-'))) {
+        await rm(resolve(scratch, name), { force: true });
+        await mkdir(resolve(scratch, name));
+        await writeFile(resolve(scratch, name, 'entry'), 'not an index');
+        replaced++;
+      }
+      return fixture.providerResult;
+    } });
+  assert.equal(replaced, 1);
+  assert.equal(receipt.status, 'failed');
+});
+
+// Git 2.36 and later copy the operator's sparse-checkout settings into the task worktree, whose index
+// then marks the files outside the sparse set skip-worktree, and Git does not compare those files with
+// the worktree. Git clears the flag when such a file is present, unless the repository sets
+// `sparse.expectFilesOutsideOfPatterns`; then a write there is not listed at all.
+test('a checkout whose index has entries Git does not compare is refused before the provider runs', async (t) => {
+  const cases: Record<string, string[][]> = {
+    'a sparse checkout': [],
+    'a sparse checkout that expects files outside its patterns': [['config', 'sparse.expectFilesOutsideOfPatterns', 'true']],
+  };
+  for (const [name, settings] of Object.entries(cases)) {
+    await t.test(name, async (child) => {
+      const fixture = await requiredArtifactFixture(child, []);
+      await commitFixtureFiles(fixture.workspace, { 'docs/readme.md': 'docs\n', 'notes/tracked.txt': 'original\n' });
+      for (const argv of [['sparse-checkout', 'set', '--no-cone', '/reports/', '/docs/'], ...settings]) {
+        const result = spawnSync('git', argv, { cwd: fixture.workspace, windowsHide: true, encoding: 'utf8' });
+        assert.equal(result.status, 0, result.stderr);
+      }
+      let calls = 0;
+      const receipt = await executeTask({ ...fixture.input, task: fixture.signed(),
+        providerExecutor: async ({ workspace }) => {
+          calls++;
+          await mkdir(resolve(workspace, 'notes'), { recursive: true });
+          await writeFile(resolve(workspace, 'notes', 'tracked.txt'), 'changed by the task\n');
+          return fixture.providerResult;
+        } });
+      const stderr = receipt.commandResults.at(-1)?.stderr || '';
+      assert.equal(receipt.status, 'failed', stderr);
+      assert.match(stderr, /relay_git_isolation_failed/, `status ${receipt.status}: ${stderr}`);
+      assert.equal(calls, 0);
     });
   }
 });
