@@ -379,6 +379,169 @@ The pull request targets the agent's permanent branch, not `main` and not anothe
 
 The first approved release establishes the organization's auto-update policy. Later R0-R2 releases can advance automatically after every gate passes. R3-R4 releases always stop for an organization administrator.
 
+## Host requirements for registered commands
+
+Tasks that name registered commands (acceptance commands such as `repo.test`)
+run them only inside an operating-system sandbox. The relay host must be Linux
+with:
+
+- bubblewrap 0.6.0 or newer from the distribution, installed at
+  `/usr/bin/bwrap` (for example `sudo apt-get install bubblewrap`);
+- unprivileged user namespaces allowed for bubblewrap. WSL1 and containers do
+  not qualify. Ubuntu 23.10 and later, including 24.04, restrict them through
+  AppArmor by default; see below;
+- Git 2.41 or later. With an older Git (Ubuntu 22.04 ships Git 2.34), tasks run,
+  but a task that writes or changes a `.gitattributes` file fails closed with
+  `relay_git_isolation_failed`: an older Git cannot read attributes from the
+  starting commit, so the relay cannot check the task's changes safely;
+- tasks with network authority `deny`.
+
+WSL2 support for registered commands is pending qualification on a real host.
+Until then a relay on WSL2 refuses tasks that name registered commands with
+`wsl2_unqualified`, before bubblewrap is looked up or any command starts. Tasks
+without registered commands run on WSL2 as before.
+
+### Ubuntu 23.10 and later: an AppArmor profile for bubblewrap
+
+These releases set `kernel.apparmor_restrict_unprivileged_userns=1`. Ubuntu
+24.04 ships no AppArmor profile that lets bubblewrap through, so bubblewrap
+cannot set up its namespaces
+(for example `bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`),
+and the relay refuses tasks with `user_namespaces_unavailable`. When AppArmor's
+restriction is the only cause (the detail shows
+`apparmor_restrict_unprivileged_userns=1`, and neither `max_user_namespaces=0`
+nor `unprivileged_userns_clone=0`), the fix line names this profile. It is
+`packaging/apparmor/bwrap-dharma` in the Dharma Agent Fabric source repository.
+
+Know what it allows before you install it. Any local user or program can run
+bubblewrap, and with this profile bubblewrap can create user namespaces and use
+capabilities inside them to set up its sandbox. The programs bubblewrap starts
+run under a child profile: they get no capabilities and cannot create user
+namespaces, even when bubblewrap is asked to keep capabilities. That covers the
+programs bubblewrap starts, not code a local user loads into bubblewrap itself,
+for example with `LD_PRELOAD` or a debugger: that code runs under bubblewrap's
+own grants and can create user namespaces with capabilities inside them. So,
+as with AppArmor's own bubblewrap profile, installing this profile comes close
+to lifting the restriction for any local user who sets out to get around it.
+Install it only where you trust every local user, or let only the relay's user
+run bubblewrap: create a group for it, add the relay's user, and run
+`sudo dpkg-statoverride --update --add root <group> 0750 /usr/bin/bwrap`. That
+does not cover code that runs as the relay's user, including code a task wrote
+and Codex ran during its turn: that code can still load code into bubblewrap
+(`LD_PRELOAD`) and get the profile's grants. The profile follows AppArmor's
+`bwrap-userns-restrict` profile.
+
+```text
+# Dharma Agent Fabric command sandbox, for hosts where kernel.apparmor_restrict_unprivileged_userns=1
+# (Ubuntu 23.10 and later) and no other AppArmor profile covers /usr/bin/bwrap.
+# Any local user or program can run bubblewrap. bubblewrap may create user namespaces and use
+# capabilities inside them to set up its sandbox. Every program it starts runs under
+# bwrap-dharma-child, stacked on bwrap-dharma: it has no capabilities and cannot create user
+# namespaces, even when bubblewrap is asked to keep capabilities. Modelled on AppArmor's
+# bwrap-userns-restrict profile.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap-dharma /usr/bin/bwrap flags=(attach_disconnected,mediate_deleted) {
+  allow capability,
+  allow file rwlkm /{**,},
+  allow network,
+  allow unix,
+  allow ptrace,
+  allow signal,
+  allow mqueue,
+  allow io_uring,
+  allow userns,
+  allow mount,
+  allow umount,
+  allow pivot_root,
+  allow dbus,
+  allow pix /** -> &bwrap-dharma//&bwrap-dharma-child,
+}
+
+profile bwrap-dharma-child flags=(attach_disconnected,mediate_deleted) {
+  allow file rwlkm /{**,},
+  allow network,
+  allow unix,
+  allow ptrace,
+  allow signal,
+  allow mqueue,
+  allow io_uring,
+  allow dbus,
+  allow pix /** -> &bwrap-dharma-child,
+  audit deny capability,
+}
+```
+
+Save it as a file named `bwrap-dharma`, then, as an administrator, install it and
+load it:
+
+```text
+sudo install -o root -g root -m 0644 bwrap-dharma /etc/apparmor.d/bwrap-dharma
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-dharma
+dharma relay sandbox status
+```
+
+The last command must now print `usable`. If `dharma relay sandbox status`
+already prints `usable`, the host needs no profile. AppArmor loads the profile again at
+every boot. Do not set `kernel.apparmor_restrict_unprivileged_userns=0`: that
+lifts the restriction for every program on the host.
+CI installs this same file with these same commands on an Ubuntu 24.04 runner
+with the restriction turned on, proves that a program bubblewrap starts can use
+no capability and cannot create a user namespace, then runs the full sandbox
+suite.
+
+macOS and native Windows relays refuse these tasks. Tasks without registered
+commands are unaffected on every host.
+
+A refused task ends with one `failed` event with
+`code: 'registered_commands_refused'` and a `reason`. The relay also writes a
+`registered_command_sandbox` line at start with the reason and the fix:
+
+| Reason | What to do |
+|---|---|
+| `platform_unsupported` | Run the relay on Linux. |
+| `wsl2_unqualified` | WSL2 support is pending qualification. Run the relay on a Linux host for tasks that name registered commands. Tasks without registered commands are unaffected. |
+| `bubblewrap_missing` | Install bubblewrap from the distribution. |
+| `bubblewrap_too_old` | Install bubblewrap 0.6.0 or newer. |
+| `bubblewrap_untrusted` | Reinstall bubblewrap so `/usr/bin/bwrap` is root-owned, not setuid and changeable only by root. |
+| `user_namespaces_unavailable` | If the fix line names the `bwrap-dharma` profile (the detail shows `apparmor_restrict_unprivileged_userns=1`, and neither `max_user_namespaces=0` nor `unprivileged_userns_clone=0`), install the profile above. Otherwise allow unprivileged user namespaces for bubblewrap and run the relay on a Linux host rather than in a container. |
+| `sandbox_probe_failed` | Run the relay on a supported host; report the named check. |
+| `network_not_denied` | Give the task network authority `deny`. |
+
+To check a host before or after enrollment, run:
+
+```text
+dharma relay sandbox status
+dharma relay sandbox status --json
+```
+
+It runs the same sandbox probe the relay runs and prints either `usable` with
+the bubblewrap path, version and `sha256`, the sandbox policy and the passed
+checks (exit code `0`), or `refused` with the reason from the table above, the
+detail and the fix (exit code `1`). It is read-only: it takes no other option,
+starts no relay, reads no enrollment and changes no setting. `--json` prints one
+JSON value on standard output for scripts.
+
+Already-enrolled devices: after updating, install bubblewrap and restart the
+relay. Change user-namespace settings only if the start line or
+`dharma relay sandbox status` then reports `user_namespaces_unavailable`, and
+then only as that fix line says (on Ubuntu 23.10 and later, with the
+`bwrap-dharma` profile above).
+
+Commands inside the sandbox have no network and no Git and must find their
+dependencies already in the worktree. They see only the worktree, `/usr`, the
+`/bin`-style folders, a few named `/etc` files and the relay's Node binary and
+npm. Not visible: toolchains under the user's home or under `/opt` (other than
+the relay's Node), and distribution packages that keep part of their files
+under `/etc`, such as OpenJDK. A command that needs one of these fails as an
+ordinary acceptance command, with a non-zero exit code and the tool's or
+bubblewrap's error on standard error; it is not a sandbox refusal. A command
+killed by a signal shows exit code `128 + signal number`, and cancellation is
+immediate.
+Skill smoke checks are operator commands and are outside the sandbox.
+
 ## 10. Security, privacy, and offboarding
 
 - complete raw local evidence remains in the encrypted local vault unless an organization administrator explicitly authorizes bounded content sync;

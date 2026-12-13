@@ -130,6 +130,9 @@ async function fixture(t: {after(fn: () => Promise<void>): void}, turns: Turn[],
     client: async () => {await hooks.open?.(); sessions += 1; return server;},
     relayAutostartReport: async () => {await hooks.autostart?.(); return {};}, acquireRelayProcessLease: async () => async () => undefined,
     retrySigningControlBusy: (supervisor as unknown as Record<string, unknown>).retrySigningControlBusy,
+    // The relay start line about the command sandbox; its probe is a port here.
+    detectRegisteredCommandSandbox: async () => ({usable: false, reason: 'platform_unsupported', detail: 'synthetic', fix: 'synthetic'}),
+    registeredCommandSandboxLogLine: () => JSON.stringify({event: 'registered_command_sandbox'}),
     selectRepositoryRelayRegistrations: async () => [{workspaceId: WORKSPACE, policyPath}],
     serializeRelayWork: () => (operation: () => Promise<unknown>) => operation(),
     RepositorySourceWatcher: class {}, BlockedRepositorySourceRetry: class {},
@@ -148,6 +151,8 @@ async function fixture(t: {after(fn: () => Promise<void>): void}, turns: Turn[],
     relayProviderCapability: async (adapter: {capability(): Promise<unknown>}) => ({unsafePath: false, capability: await adapter.capability()}),
     registry: async () => [item], canonicalFilesystemPath: async (path: string) => path,
     readDeviceConfig: async () => ({organizationId: ORGANIZATION, serverPublicKeyEd25519: publicKey}),
+    // The secure-store anchor holds the same pin; workspacePolicyPinSource.test.ts covers a mismatch.
+    anchoredServerSigningTrust: async () => ({serverPublicKeyEd25519: publicKey}),
     rename: async (from: string, to: string) => {await hooks.rename?.(from, to); return fs.rename(from, to);},
     link: async (from: string, to: string) => {
       await hooks.lock?.(to);
