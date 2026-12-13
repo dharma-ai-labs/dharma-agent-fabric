@@ -29,6 +29,25 @@ test('every open failure code has one bounded line and other codes have none', (
   }
 });
 
+test('a relay that stops at the workspace policy check names the command that recovers it', async () => {
+  for (const platform of ['win32', 'linux', 'darwin'] as const) {
+    assert.match(relayOpenFailureRemedy('connection_trust_requires_recovery', platform) ?? '', /Run dharma login/);
+    assert.match(relayOpenFailureRemedy('workspace_policy_authorization_missing', platform) ?? '',
+      /^[^\n]{1,200}$/);
+    assert.match(relayOpenFailureRemedy('workspace_policy_authorization_missing', platform) ?? '', /dharma workspace sync/);
+  }
+  let opened = 0;
+  assert.match(await forHost('workspace_policy_authorization_missing', async () => { opened++; return { backend: 'macos-keychain' }; }) ?? '',
+    /dharma workspace sync/);
+  assert.equal(opened, 0, 'the policy remedy is the same on every platform, so it never opens the store');
+});
+
+test('the relay guide names the workspace policy check codes', async () => {
+  const guide = (await readFile(new URL('../../../docs/03-local-relay-and-vault.md', import.meta.url), 'utf8')).replace(/\s+/g, ' ');
+  assert.ok(guide.includes('`workspace_policy_authorization_missing`'));
+  assert.match(guide, /`policy_verification`[^.]*`connection_trust_requires_recovery`/);
+});
+
 test('the relay guide names every open failure code and the Windows password reset loss', async () => {
   const guide = (await readFile(new URL('../../../docs/03-local-relay-and-vault.md', import.meta.url), 'utf8')).replace(/\s+/g, ' ');
   for (const code of [...RELAY_OPEN_FAILURE_CODES, 'connection_anchor_lock_unavailable', ...LOCK_STOP_CODES]) {

@@ -64,11 +64,12 @@ A standard remote task may:
 - read the registered repository;
 - create an isolated Git worktree;
 - modify approved repository paths;
-- run approved repository commands;
 - use the selected local provider's existing authentication;
 - commit changes;
 - push a task branch to an approved remote;
 - produce evidence and artifacts.
+
+Approved repository commands run only inside the operating-system command sandbox (see step 9 of the worktree lifecycle). A task that names registered commands on a host without a usable sandbox, or with network authority other than `deny`, is refused with `registered_commands_refused`.
 
 It may not by default:
 
@@ -93,7 +94,7 @@ It may not by default:
 6. Record base commit, worktree path, provider version, policy revision, and skill bundle.
 7. Start the provider through its task adapter.
 8. Stream normalized events and bounded progress.
-9. Run acceptance commands after the provider stops.
+9. Run acceptance commands after the provider stops, each inside an operating-system sandbox. A task that names registered commands (`authority.commands` or `acceptance.commands`) runs only on Linux with a usable bubblewrap sandbox and network authority `deny`; WSL2 refuses it with `wsl2_unqualified` until WSL2 is qualified on a real host. The local relay checks this right after it polls the task, with a live sandbox probe for that task. Otherwise it posts one terminal `failed` event with `{phase: 'preflight', code: 'registered_commands_refused', reason}`, never posts `started`, and keeps polling; the task runner refuses the same tasks before step 1. Claude gets no command tools for such a task. Codex keeps its own shell under its own sandbox setting, which limits writes and network but not reads; that shell is outside this boundary. The sandbox shows the command only read-only system folders, the relay's Node binary and npm package and the task worktree (the only writable folder), with no network, an empty home and temporary folder, and no other processes. The relay reads the commands the task names from the approved policy once, when it admits the task, and hands the task runner a frozen copy; every command lookup, before and after the provider, reads only that copy, so a policy file the provider rewrites during the task changes nothing for that task. A `remediation_smoke` task passes the same admission and sandbox, and no task starts a skill smoke check. See the task-runner package README for the reasons, fix lines and limits.
 10. Commit only when policy and task require it.
 11. Push only the task branch.
 12. Preserve or delete the worktree according to result and retention policy.
@@ -126,7 +127,13 @@ export DHARMA_CLAUDE_MODEL=claude-sonnet-5
 
 `DHARMA_CLAUDE_MODEL` is passed as a single validated `claude --model` argument and is included in the execution setup rather than inferred from a mutable Claude default. Provider credentials remain local to the device.
 
+### The provider runs as your user
+
+The local relay starts the provider process as the operating-system user that runs the relay and does not sandbox it. The provider is a trusted component. It reads the workspace's files and instructions in the task worktree, and nothing in the relay stops the provider process from reading or changing what that user can, including other repositories and credential files in the home directory. The Codex provider runs under its own sandbox setting; other providers' own tools are outside the relay's boundary. Registered and acceptance commands follow separate rules, described in the task runner package guide. Enrol only workspaces whose content you trust a provider to act on as your own operating-system user.
+
 ## Command policy
+
+Registered and acceptance commands run only inside the operating-system command sandbox (step 9 of the worktree lifecycle). Where the sandbox is not usable, or the task's network authority is not `deny`, the task runner and the local relay refuse any task that names registered commands, with the code `registered_commands_refused`, so no registered or acceptance command runs.
 
 A task does not receive unrestricted shell text. It receives one of:
 
@@ -151,7 +158,7 @@ commands:
 
 The provider may propose a new command, but the relay must request approval or reject it according to policy.
 
-Registered acceptance commands run with an explicit environment: operating-system essentials, the variable names their approved policy entry lists under `environment.inherit`, and the runner-owned names. They do not receive the whole relay environment. This keeps relay variables out of the command's own environment and output; it is not an isolation boundary, because the command runs as the relay user and can still read the relay process environment through the operating system. Relay-internal Git calls run with the same essentials and with `core.fsmonitor` disabled. See the task runner package guide for the per-platform list, the limits on inherited names and the paths that still inherit the relay environment.
+Registered acceptance commands run with an explicit environment: operating-system essentials, the variable names their approved policy entry lists under `environment.inherit`, and the runner-owned names. They do not receive the whole relay environment. This keeps relay variables out of the command's own environment and output. The allowlist is not the isolation boundary; the operating-system sandbox in step 9 is. Inside it, the command sees no other processes, so this explicit environment is the only environment it can read. Paths that do not run inside the sandbox, such as the provider process and skill smoke checks, can still read the relay process environment through the operating system. Relay-internal Git calls run with the same essentials. The worktree is created with the operator's normal Git configuration, before any task code runs; every later call runs from a relay-owned folder with system and global Git configuration turned off and `HOME` and `XDG_CONFIG_HOME` naming a relay-owned empty folder, apart from the operator's checkout settings and global exclude file read before the task. They use a relay-owned empty hooks folder, read attributes from the task's starting commit, never look inside submodule folders, use repository paths pinned when the worktree was created, and fail the task closed (`relay_git_isolation_failed`) if the `.git` pointer, a program-relevant repository configuration entry, the Git-directory attributes or exclude files, or a `.gitignore` that could hide writes outside the write paths changes during the task. See the task runner package guide for the per-platform list, the limits on inherited names and the paths that still inherit the relay environment.
 
 ## Network policy
 
