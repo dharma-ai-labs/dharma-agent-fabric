@@ -253,7 +253,8 @@ codes only. When setup ends with `shared_repository_pending`, the result's
   its clear baseline, which carries no skills, usually because every newer
   release was rolled back automatically. With the relay stopped, a repository
   owner reviews `dharma repositories restore --workspace-id <id> --dry-run`,
-  applies that plan with `--apply`, and then resumes setup.
+  applies that plan with `--apply --plan-hash <hash from the dry run>`, and
+  then resumes setup.
 - `installed_bundle_lacks_repository_knowledge`: a release installed but it
   carries no shared repository knowledge.
 - `install_failed[:<errno>]` or `preparation_failed[:<errno>]`: a local failure.

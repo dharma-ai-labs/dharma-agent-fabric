@@ -8,7 +8,8 @@ import { Ajv2020 } from 'ajv/dist/2020.js';
 import type { FormatsPlugin } from 'ajv-formats';
 import { AgentFabricRequestError } from '@dharma-ai-labs/agent-fabric-relay-client';
 import {
-  nextSkillActivationResult, parseRelaySkillActivationState, readActiveBundleOperation, readRelaySkillActivationState,
+  activeBundleOperationFor, nextSkillActivationResult, parseRelaySkillActivationState, readActiveBundleOperation,
+  readRelaySkillActivationState,
   relaySkillActivationPath,
   repositoryReadinessPendingCode, requireActiveSkillInstall, SkillActivationError, skillActivationErrorCode,
   type RelaySkillActivationState,
@@ -288,5 +289,20 @@ test('the relay activation record matches its local schema and the parser agrees
   ]) {
     assert.equal(validate(invalid), false, JSON.stringify(invalid));
     assert.equal(parseRelaySkillActivationState(invalid, WORKSPACE), null, JSON.stringify(invalid));
+  }
+});
+
+test('a skill folder that cannot be located leaves the relay code in place', async () => {
+  const since = Date.parse('2026-11-06T06:00:00.000Z');
+  const failing = () => Promise.reject(new Error('skill folder is a link'));
+  const active = await activeBundleOperationFor(failing, WORKSPACE);
+  assert.equal(active, null);
+  assert.equal(repositoryReadinessPendingCode(state({ codex: { at: '2026-11-06T06:30:00.000Z', outcome: 'failed',
+    rolloutId: ROLLOUT, bundleId: BUNDLE, errorCode: 'approval_required' } }), 'codex', since, active), 'approval_required');
+  const root = await mkdtemp(resolve(tmpdir(), 'dharma-active-operation-'));
+  try {
+    assert.equal(await activeBundleOperationFor(async () => root, WORKSPACE), null, 'located, nothing installed');
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });

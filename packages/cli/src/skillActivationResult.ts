@@ -175,6 +175,17 @@ export async function readActiveBundleOperation(nativeSkillDirectory: string,
 }
 
 /** The reason a shared repository package is still pending, from results recorded since the wait began. */
+/** The active operation of the workspace's skill folder, or null when the folder cannot be located or read.
+ * A failed folder lookup must not hide the code the relay recorded, so it reads as "no operation known". */
+export async function activeBundleOperationFor(locateSkillDirectory: () => Promise<string>,
+  workspaceId: string): Promise<ActiveBundleOperation | null> {
+  try {
+    return await readActiveBundleOperation(await locateSkillDirectory(), workspaceId);
+  } catch {
+    return null;
+  }
+}
+
 export function repositoryReadinessPendingCode(state: RelaySkillActivationState | null, provider: string,
   sinceMs: number, active: ActiveBundleOperation | null = null): string {
   const result = state?.providers[provider];
