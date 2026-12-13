@@ -302,3 +302,12 @@ test('CLI pins relay-client published with the reclaim of a recovery marker whos
   assert.ok(relay.version.localeCompare('0.2.43', undefined, {numeric: true}) >= 0, `relay-client ${relay.version} has no marker reclaim`);
   assert.equal(cli.dependencies[relay.name], relay.version);
 });
+
+test('CLI pins task-runner published with the registered-command sandbox', async () => {
+  const manifest = async workspace => JSON.parse(await readFile(resolve(sourceRoot, 'packages', workspace, 'package.json'), 'utf8'));
+  const [cli, runner] = await Promise.all(['cli', 'task-runner'].map(manifest));
+  // task-runner 0.1.50 is on npm without the command sandbox exports (detectRegisteredCommandSandbox, SANDBOX_FIX),
+  // which this CLI imports for task admission and `relay sandbox status`. 0.1.51 adds them.
+  assert.ok(runner.version.localeCompare('0.1.51', undefined, {numeric: true}) >= 0, `task-runner ${runner.version} has no command sandbox`);
+  assert.equal(cli.dependencies[runner.name], runner.version);
+});
