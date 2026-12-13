@@ -14,7 +14,8 @@ const REFUSAL_CODE = 'registered_commands_refused';
 
 function repositoryRoot() {
   let directory = dirname(fileURLToPath(import.meta.url));
-  while (!existsSync(join(directory, '.claude-plugin', 'marketplace.json'))) {
+  // This release line has no Claude plugin listing, so the task-runner package marks the root.
+  while (!existsSync(join(directory, 'packages', 'task-runner', 'package.json'))) {
     const parent = dirname(directory);
     if (parent === directory) throw new Error('repository root not found');
     directory = parent;
@@ -34,7 +35,6 @@ function section(source: string, heading: string) {
 
 const SKILL_COPIES = [
   'plugins/dharma-agent-fabric/skills/dharma-agent-fabric/references/task-orchestration.md',
-  'plugins/claude/dharma-agent-fabric/skills/dharma-agent-fabric/references/task-orchestration.md',
 ];
 
 test('the plugin skill tells dispatching agents to leave command fields empty while the relay refuses them', () => {

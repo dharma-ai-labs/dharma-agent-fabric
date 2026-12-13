@@ -1,4 +1,4 @@
-// Ported to release/cli-0.2.x with the DIA-1560 command sandbox. On main these checks live in
+// Ported to release/cli-0.2.x with the command sandbox. On main these checks live in
 // scripts/ci-budget.test.mjs, which this release line does not carry.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
