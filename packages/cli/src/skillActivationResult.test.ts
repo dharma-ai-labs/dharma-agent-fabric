@@ -8,7 +8,9 @@ import { Ajv2020 } from 'ajv/dist/2020.js';
 import type { FormatsPlugin } from 'ajv-formats';
 import { AgentFabricRequestError } from '@dharma-ai-labs/agent-fabric-relay-client';
 import {
-  nextSkillActivationResult, parseRelaySkillActivationState, readRelaySkillActivationState, relaySkillActivationPath,
+  activeBundleOperationFor, nextSkillActivationResult, parseRelaySkillActivationState, readActiveBundleOperation,
+  readRelaySkillActivationState,
+  relaySkillActivationPath,
   repositoryReadinessPendingCode, requireActiveSkillInstall, SkillActivationError, skillActivationErrorCode,
   type RelaySkillActivationState,
   type SkillActivationResult,
@@ -177,6 +179,58 @@ test('the readiness wait reports the recorded reason for the waiting provider', 
   }
 });
 
+// N2 G1 (2026-12-11, device 23f0c513): every newer release of the repository had been rolled back, so HQ
+// served its clear baseline (0 skills). The relay recorded 'activated', and setup said only that the installed
+// bundle lacks repository knowledge, with no reason and no remedy.
+test('the readiness wait names an installed clear baseline instead of a bundle without knowledge', () => {
+  const since = Date.parse('2026-11-06T06:20:00.000Z');
+  const clear = { bundleId: BUNDLE, operation: 'clear' as const };
+  for (const outcome of ['activated', 'up_to_date'] as const) {
+    const recorded = state({ codex: { at: '2026-11-06T06:30:00.000Z', outcome, rolloutId: ROLLOUT, bundleId: BUNDLE,
+      errorCode: null } });
+    assert.equal(repositoryReadinessPendingCode(recorded, 'codex', since, clear), 'repository_release_cleared', outcome);
+    assert.equal(repositoryReadinessPendingCode(recorded, 'codex', since, { bundleId: BUNDLE, operation: 'install' }),
+      'installed_bundle_lacks_repository_knowledge', outcome);
+    assert.equal(repositoryReadinessPendingCode(recorded, 'codex', since, null), 'installed_bundle_lacks_repository_knowledge');
+    // A clear bundle that is not the one the relay recorded does not explain this wait.
+    assert.equal(repositoryReadinessPendingCode(recorded, 'codex', since, { ...clear, bundleId: ROLLOUT }),
+      'installed_bundle_lacks_repository_knowledge', outcome);
+  }
+  // A recorded failure or an empty poll keeps its own reason whatever is installed.
+  assert.equal(repositoryReadinessPendingCode(state({ codex: failed('approval_required') }), 'codex', since, clear),
+    'approval_required');
+  assert.equal(repositoryReadinessPendingCode(state({ codex: { at: '2026-11-06T06:30:00.000Z', outcome: 'no_rollout',
+    rolloutId: null, bundleId: null, errorCode: null } }), 'codex', since, clear), 'rollout_not_offered');
+  assert.equal(repositoryReadinessPendingCode(null, 'codex', since, clear), 'skill_activation_not_observed');
+});
+
+test('the active bundle operation is read from the workspace managed release, and only when it is consistent', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'dharma-active-operation-'));
+  try {
+    const managed = resolve(root, '.dharma-managed', 'workspaces', WORKSPACE);
+    assert.equal(await readActiveBundleOperation(root, WORKSPACE), null, 'nothing installed');
+    await mkdir(resolve(managed, 'active'), { recursive: true });
+    await writeFile(resolve(managed, 'ACTIVE_BUNDLE'), `${BUNDLE}\n`);
+    await writeFile(resolve(managed, 'active', 'AUTHORIZATION.json'),
+      `${JSON.stringify({ bundleId: BUNDLE, operation: 'clear', skills: [] })}\n`);
+    assert.deepEqual(await readActiveBundleOperation(root, WORKSPACE), { bundleId: BUNDLE, operation: 'clear' });
+    await writeFile(resolve(managed, 'active', 'AUTHORIZATION.json'),
+      `${JSON.stringify({ bundleId: BUNDLE, operation: 'install', skills: [{}] })}\n`);
+    assert.deepEqual(await readActiveBundleOperation(root, WORKSPACE), { bundleId: BUNDLE, operation: 'install' });
+    // The pointer and the authorization must name the same bundle.
+    await writeFile(resolve(managed, 'ACTIVE_BUNDLE'), `${ROLLOUT}\n`);
+    assert.equal(await readActiveBundleOperation(root, WORKSPACE), null);
+    await writeFile(resolve(managed, 'ACTIVE_BUNDLE'), `${BUNDLE}\n`);
+    await writeFile(resolve(managed, 'active', 'AUTHORIZATION.json'), `${JSON.stringify({ bundleId: BUNDLE, operation: 'erase' })}\n`);
+    assert.equal(await readActiveBundleOperation(root, WORKSPACE), null, 'unknown operation');
+    await writeFile(resolve(managed, 'active', 'AUTHORIZATION.json'), '{not json');
+    assert.equal(await readActiveBundleOperation(root, WORKSPACE), null, 'unreadable authorization');
+    assert.equal(await readActiveBundleOperation(root, '../escape'), null, 'workspace id is not a path');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('the readiness wait never reports a result older than the wait or for another provider', () => {
   const since = Date.parse('2026-11-06T06:40:00.000Z');
   assert.equal(repositoryReadinessPendingCode(state({ codex: failed('approval_required') }), 'codex', since),
@@ -235,5 +289,20 @@ test('the relay activation record matches its local schema and the parser agrees
   ]) {
     assert.equal(validate(invalid), false, JSON.stringify(invalid));
     assert.equal(parseRelaySkillActivationState(invalid, WORKSPACE), null, JSON.stringify(invalid));
+  }
+});
+
+test('a skill folder that cannot be located leaves the relay code in place', async () => {
+  const since = Date.parse('2026-11-06T06:00:00.000Z');
+  const failing = () => Promise.reject(new Error('skill folder is a link'));
+  const active = await activeBundleOperationFor(failing, WORKSPACE);
+  assert.equal(active, null);
+  assert.equal(repositoryReadinessPendingCode(state({ codex: { at: '2026-11-06T06:30:00.000Z', outcome: 'failed',
+    rolloutId: ROLLOUT, bundleId: BUNDLE, errorCode: 'approval_required' } }), 'codex', since, active), 'approval_required');
+  const root = await mkdtemp(resolve(tmpdir(), 'dharma-active-operation-'));
+  try {
+    assert.equal(await activeBundleOperationFor(async () => root, WORKSPACE), null, 'located, nothing installed');
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
