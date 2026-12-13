@@ -149,7 +149,9 @@ customer guide and the task-runner README print that profile file verbatim with
 the same commands.
 
 A Linux CI pass is not WSL2 proof. WSL2 hosts, including the Windows interop
-cut, still need a recorded qualification run on a real host.
+cut, still need a recorded qualification run on a real host. Until that run
+passes, the probe refuses WSL2 with `wsl2_unqualified` before bubblewrap is
+looked up; a unit test with a stubbed WSL2 host checks that nothing starts.
 
 ## Skill tests
 

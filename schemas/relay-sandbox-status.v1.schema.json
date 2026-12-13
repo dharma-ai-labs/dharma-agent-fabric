@@ -44,7 +44,7 @@
         "usable": { "const": false },
         "reason": {
           "type": "string",
-          "enum": ["platform_unsupported", "bubblewrap_missing", "bubblewrap_too_old", "bubblewrap_untrusted",
+          "enum": ["platform_unsupported", "wsl2_unqualified", "bubblewrap_missing", "bubblewrap_too_old", "bubblewrap_untrusted",
             "user_namespaces_unavailable", "sandbox_probe_failed"]
         },
         "detail": { "type": "string", "maxLength": 2000 },

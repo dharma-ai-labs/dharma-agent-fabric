@@ -135,6 +135,7 @@ test('a Claude task that names registered commands is refused before any provide
 for (const [name, sandbox, network, reason] of [
   ['an unusable sandbox', { usable: false, reason: 'user_namespaces_unavailable', detail: 'd', fix: 'f' }, 'deny', 'user_namespaces_unavailable'],
   ['a macOS or Windows host', { usable: false, reason: 'platform_unsupported', detail: 'd', fix: 'f' }, 'deny', 'platform_unsupported'],
+  ['a WSL2 host', { usable: false, reason: 'wsl2_unqualified', detail: 'host=wsl2', fix: 'f' }, 'deny', 'wsl2_unqualified'],
   ['a network grant, even with a usable sandbox', USABLE_SANDBOX, 'package_registry_only', 'network_not_denied'],
 ] as const) {
   test(`a task that names registered commands on ${name} is refused with reason ${reason}`, async (t) => {

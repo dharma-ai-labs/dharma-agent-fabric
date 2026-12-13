@@ -299,7 +299,7 @@ const nameCommands = {
 };
 
 for (const [name, names] of Object.entries(nameCommands)) {
-  for (const reason of ['platform_unsupported', 'bubblewrap_missing', 'bubblewrap_too_old', 'bubblewrap_untrusted',
+  for (const reason of ['platform_unsupported', 'wsl2_unqualified', 'bubblewrap_missing', 'bubblewrap_too_old', 'bubblewrap_untrusted',
     'user_namespaces_unavailable', 'sandbox_probe_failed'] as const) {
     test(`a polled task with ${name} on a host whose sandbox is ${reason} gets one terminal failed preflight event`, async () => {
       const f = fixture(); names(f.task);

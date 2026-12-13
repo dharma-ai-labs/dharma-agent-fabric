@@ -13,8 +13,8 @@ export const RELAY_SANDBOX_STATUS_SCHEMA = 'dharma.relay-sandbox-status/v1';
 const USABLE_HEADLINE = 'Command sandbox: usable';
 
 /** The refusal reasons a host probe gives. `network_not_denied` belongs to one task, not to the host. */
-export const HOST_SANDBOX_REFUSAL_REASONS = Object.freeze(['platform_unsupported', 'bubblewrap_missing', 'bubblewrap_too_old',
-  'bubblewrap_untrusted', 'user_namespaces_unavailable', 'sandbox_probe_failed'] as const satisfies readonly SandboxRefusalReason[]);
+export const HOST_SANDBOX_REFUSAL_REASONS = Object.freeze(['platform_unsupported', 'wsl2_unqualified', 'bubblewrap_missing',
+  'bubblewrap_too_old', 'bubblewrap_untrusted', 'user_namespaces_unavailable', 'sandbox_probe_failed'] as const satisfies readonly SandboxRefusalReason[]);
 export type HostSandboxRefusalReason = (typeof HOST_SANDBOX_REFUSAL_REASONS)[number];
 
 function isHostSandboxRefusalReason(reason: SandboxRefusalReason): reason is HostSandboxRefusalReason {
