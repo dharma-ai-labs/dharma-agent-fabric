@@ -1,7 +1,8 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { constants, type Stats } from 'node:fs';
-import { lstat, mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { constants, type Dirent, type Stats } from 'node:fs';
+import { copyFile, lstat, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { isAbsolute, relative, resolve } from 'node:path';
 import type { KeyObject } from 'node:crypto';
 import {
@@ -17,7 +18,7 @@ import {
   type ProviderId,
   type TaskAction,
 } from '@dharma-ai-labs/agent-fabric-contracts';
-import { assertPathWithinWorkspace, resolveRegisteredCommand, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
+import { assertPathWithinWorkspace, resolveRegisteredCommand, type CommandPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import {
   executeProviderTask,
   type ProviderExecutionResult,
@@ -26,8 +27,55 @@ import {
 import {
   acceptanceCommandEnvironment,
   acceptanceCommandEnvironmentPolicy,
+  defaultGitExcludesFile,
+  operatorGitEnvironment,
   relayGitEnvironment,
 } from './acceptanceEnvironment.js';
+import {
+  assertValidTaskReceiptCommandSandbox,
+  parseSandboxStatus,
+  probeRegisteredCommandSandbox,
+  registeredCommandAdmission,
+  RegisteredCommandSandboxFailedError,
+  sandboxCommandEnvironment,
+  sandboxCommandLine,
+  TASK_RECEIPT_SCHEMA,
+  taskNamesRegisteredCommands,
+  taskReceiptCommandSandbox,
+  type ProbeDependencies,
+  type RegisteredCommandSandbox,
+  type SandboxRefusalReason,
+  type TaskReceiptCommandSandbox,
+  type UsableSandbox,
+} from './registeredCommandSandbox.js';
+
+export {
+  PROBE_CHECKS,
+  SANDBOX_FIX,
+  SANDBOX_FIX_APPARMOR_USERNS,
+  SANDBOX_HOME,
+  SANDBOX_POLICY_VERSION,
+  parseSandboxStatus,
+  probeRegisteredCommandSandbox,
+  registeredCommandAdmission,
+  RegisteredCommandSandboxFailedError,
+  registeredCommandSandboxLogLine,
+  sandboxCommandEnvironment,
+  sandboxCommandLine,
+  TASK_RECEIPT_SCHEMA,
+  taskNamesRegisteredCommands,
+  taskReceiptCommandSandbox,
+  type HostLayout,
+  type HostLayoutEntry,
+  type NodeMount,
+  type ProbeDependencies,
+  type RefusedSandbox,
+  type RegisteredCommandSandbox,
+  type SandboxedRun,
+  type SandboxRefusalReason,
+  type TaskReceiptCommandSandbox,
+  type UsableSandbox,
+} from './registeredCommandSandbox.js';
 
 export {
   acceptanceCommandEnvironment,
@@ -172,6 +220,11 @@ export interface CommandResult {
 }
 
 export interface TaskReceipt {
+  /**
+   * `dharma.task-receipt/v2` (schemas/task-receipt-v2.schema.json) on every receipt this runner
+   * writes. Absent on revision 1 receipts written before, which readers still accept.
+   */
+  schema?: typeof TASK_RECEIPT_SCHEMA;
   taskId: string;
   status: 'completed' | 'failed' | 'cancelled';
   worktree: string;
@@ -181,6 +234,8 @@ export interface TaskReceipt {
   externalEffectReceipt?: ExternalEffectReceipt;
   startedAt: string;
   completedAt: string;
+  /** The command sandbox the task was admitted with. Required in revision 2, absent in revision 1. */
+  commandSandbox?: TaskReceiptCommandSandbox;
 }
 
 export type ProviderTaskExecutor = (input: {
@@ -214,6 +269,24 @@ export class ActionDecisionDeniedError extends Error {
   ) {
     super(message);
     this.name = 'ActionDecisionDeniedError';
+  }
+}
+
+/** Refusal code for a task that names registered commands. */
+export const REGISTERED_COMMANDS_REFUSED = 'registered_commands_refused';
+
+/**
+ * Registered commands run only inside an operating-system sandbox. The runner refuses a task
+ * that names one, before any worktree, provider process or command starts, unless the relay
+ * passed a usable sandbox and the task's network is `deny`. `reason` says which condition
+ * failed. There is no opt-in.
+ */
+export class RegisteredCommandsRefusedError extends Error {
+  readonly code = REGISTERED_COMMANDS_REFUSED;
+
+  constructor(readonly reason: SandboxRefusalReason = 'sandbox_probe_failed') {
+    super(`Task names registered commands, which this relay runs only with command isolation in an operating-system sandbox (${reason}).`);
+    this.name = 'RegisteredCommandsRefusedError';
   }
 }
 
@@ -323,6 +396,66 @@ async function verifyRequiredArtifacts(worktree: string, artifacts: string[], as
   return fingerprints;
 }
 
+/**
+ * The registered commands one task may run, copied from the approved policy when the task is
+ * admitted and frozen at every level. The acceptance loop resolves commands only from this
+ * snapshot. The provider runs unsandboxed and can rewrite the approved policy file, so nothing
+ * reads the command policy again after admission.
+ */
+export interface RegisteredCommandPolicySnapshot {
+  readonly taskId: string;
+  readonly organizationId: string;
+  readonly policyRevision: string;
+  /** Only the commands the task names in `authority.commands` that the policy registers. */
+  readonly commands: Readonly<Record<string, Readonly<CommandPolicy>>>;
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const item of Object.values(value)) deepFreeze(item);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+function isDeepFrozen(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return true;
+  return Object.isFrozen(value) && Object.values(value).every(isDeepFrozen);
+}
+
+/** Copies and freezes the command policy for one task. The relay calls it once, at admission. */
+export function snapshotRegisteredCommandPolicy(
+  task: Pick<TaskEnvelope, 'taskId' | 'authority'>,
+  policy: Pick<OrganizationPolicy, 'organizationId' | 'revision' | 'tasks'>,
+): RegisteredCommandPolicySnapshot {
+  const registered = policy.tasks.allowedCommands;
+  const commandIds = [...new Set(task.authority.commands.map(({ commandId }) => commandId))];
+  return deepFreeze({
+    taskId: task.taskId,
+    organizationId: policy.organizationId,
+    policyRevision: policy.revision,
+    commands: Object.fromEntries(commandIds
+      .filter((commandId) => typeof commandId === 'string' && Object.hasOwn(registered, commandId))
+      .map((commandId) => [commandId, structuredClone(registered[commandId]!)])),
+  });
+}
+
+function assertCommandPolicySnapshotForTask(
+  snapshot: RegisteredCommandPolicySnapshot,
+  task: TaskEnvelope,
+  policy: OrganizationPolicy,
+) {
+  if (snapshot.taskId !== task.taskId || snapshot.organizationId !== policy.organizationId
+    || snapshot.policyRevision !== policy.revision || !isDeepFrozen(snapshot)) {
+    throw new Error('Registered command policy snapshot does not belong to this task.');
+  }
+}
+
+function snapshotCommand(snapshot: RegisteredCommandPolicySnapshot, commandId: string): CommandPolicy {
+  if (!Object.hasOwn(snapshot.commands, commandId)) throw new Error(`Command is not registered: ${commandId}`);
+  return resolveRegisteredCommand({ tasks: { allowedCommands: snapshot.commands } } as unknown as OrganizationPolicy, commandId);
+}
+
 export function assertTaskWithinLocalPolicy(task: TaskEnvelope, policy: OrganizationPolicy) {
   if (task.authority.writePaths.some((path) => !pathWithinPolicy(path, policy.tasks.writePaths))) {
     throw new Error('Task write authority exceeds the local organization policy.');
@@ -371,16 +504,45 @@ async function runProcess(command: string, argv: string[], options: {
   requireCompleteOutput?: boolean;
   /** The complete child environment. When omitted, the child inherits the relay environment. */
   childEnvironment?: Record<string, string>;
+  /**
+   * Runs the command inside this sandbox: bubblewrap starts it with the sandbox environment and
+   * reports its child on descriptor 3. If no child is reported, the call rejects with
+   * `RegisteredCommandSandboxFailedError` and nothing runs on the host.
+   */
+  sandbox?: { sandbox: UsableSandbox; worktree: string };
+  /** Text written to the child's standard input (host commands only). */
+  input?: string;
 }): Promise<Omit<CommandResult, 'commandId'>> {
   return new Promise((accept, reject) => {
-    const child = spawn(command, argv, {
-      cwd: options.cwd,
-      env: options.childEnvironment ?? { ...process.env, DHARMA_TASK_WORKTREE: options.cwd },
-      shell: false,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: process.platform !== 'win32',
-    });
+    const sandbox = options.sandbox;
+    const child = sandbox
+      ? spawn(sandbox.sandbox.bwrapPath, sandboxCommandLine(sandbox.sandbox, { worktree: sandbox.worktree, cwd: options.cwd,
+        argv: [command, ...argv] }), {
+        cwd: sandbox.worktree,
+        env: sandboxCommandEnvironment(options.childEnvironment ?? {}, sandbox.sandbox),
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
+      })
+      : spawn(command, argv, {
+        cwd: options.cwd,
+        env: options.childEnvironment ?? { ...process.env, DHARMA_TASK_WORKTREE: options.cwd },
+        shell: false,
+        windowsHide: true,
+        stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
+      });
+    if (!sandbox && options.input !== undefined) {
+      child.stdin?.on('error', () => undefined);
+      child.stdin?.end(options.input);
+    }
+    const status: Buffer[] = [];
+    if (sandbox) {
+      const statusStream = child.stdio[3] as NodeJS.ReadableStream | null | undefined;
+      statusStream?.on('data', (chunk: Buffer) => { if (status.length < 64) status.push(chunk); });
+      statusStream?.on('error', () => undefined);
+    }
     const outputLimit = options.maximumOutputBytes ?? 1_000_000;
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
@@ -393,8 +555,8 @@ async function runProcess(command: string, argv: string[], options: {
       if (kind === 'stdout') stdoutBytes += chunk.length;
       else stderrBytes += chunk.length;
     };
-    child.stdout.on('data', (chunk: Buffer) => collect(stdout, chunk, 'stdout'));
-    child.stderr.on('data', (chunk: Buffer) => collect(stderr, chunk, 'stderr'));
+    child.stdout!.on('data', (chunk: Buffer) => collect(stdout, chunk, 'stdout'));
+    child.stderr!.on('data', (chunk: Buffer) => collect(stderr, chunk, 'stderr'));
     let escalation: NodeJS.Timeout | undefined;
     const cancel = () => {
       terminateProcessTree(child, false);
@@ -414,9 +576,20 @@ async function runProcess(command: string, argv: string[], options: {
         reject(new Error('Process output exceeds the supported limit.'));
         return;
       }
+      let exitCode = code;
+      let exitSignal = signal;
+      if (sandbox) {
+        const reported = parseSandboxStatus(Buffer.concat(status).toString('utf8'));
+        if (reported.childPid === null && !timedOut && !options.signal?.aborted) {
+          const firstLine = stderrBuffer.toString('utf8').split('\n').find(line => line.trim()) ?? '';
+          reject(new RegisteredCommandSandboxFailedError(firstLine.slice(0, 200)));
+          return;
+        }
+        if (reported.exitCode !== null) { exitCode = reported.exitCode; exitSignal = null; }
+      }
       accept({
-        exitCode: code,
-        signal,
+        exitCode,
+        signal: exitSignal,
         timedOut,
         stdoutSha256: `sha256:${createHash('sha256').update(stdoutBuffer).digest('hex')}`,
         stderrSha256: `sha256:${createHash('sha256').update(stderrBuffer).digest('hex')}`,
@@ -427,26 +600,496 @@ async function runProcess(command: string, argv: string[], options: {
   });
 }
 
-// Relay-internal Git runs with operating-system essentials only and with the file-system monitor
-// hook disabled, because a provider or acceptance command can change the repository configuration.
-function relayGit(repository: string, argv: string[], requireCompleteOutput?: boolean) {
-  return runProcess('git', ['-c', 'core.fsmonitor=false', ...argv], {
-    cwd: repository,
-    timeoutMs: 30_000,
-    childEnvironment: relayGitEnvironment(process.env, process.platform),
-    ...(requireCompleteOutput ? { requireCompleteOutput } : {}),
-  });
+/** Refusal code for relay Git that found a task-influenced repository file. */
+export const RELAY_GIT_ISOLATION_FAILED = 'relay_git_isolation_failed';
+
+export type RelayGitIsolationReason = 'pointer_changed' | 'git_files_changed' | 'attributes_changed' | 'ignore_rules_changed'
+  | 'index_flags_set';
+
+const RELAY_GIT_ISOLATION_MESSAGES: Record<RelayGitIsolationReason, string> = {
+  pointer_changed: 'Task worktree Git pointer changed during the task.',
+  git_files_changed: 'The repository configuration, the Git-directory attributes or exclude file, or a relay Git file changed during the task.',
+  attributes_changed: 'The task changed a .gitattributes file, and this Git cannot read attributes from the starting commit (Git 2.41 or later can).',
+  ignore_rules_changed: 'The task changed or added a .gitignore file that could hide files outside its write paths from the write-scope check.',
+  index_flags_set: 'The checkout has index entries Git does not compare (sparse checkout or assume-unchanged).',
+};
+
+/**
+ * Relay Git after the provider or a registered command found a repository file that the task
+ * could have changed and that would make Git run a program or read task-written settings, or
+ * (`index_flags_set`, before the provider runs) a checkout whose index Git would not fully compare.
+ * The task fails closed; `reason` says which check failed.
+ */
+export class RelayGitIsolationError extends Error {
+  readonly code = RELAY_GIT_ISOLATION_FAILED;
+
+  constructor(readonly reason: RelayGitIsolationReason, detail?: string) {
+    super(`${RELAY_GIT_ISOLATION_FAILED}: ${RELAY_GIT_ISOLATION_MESSAGES[reason]}${detail ? ` ${detail}` : ''}`);
+    this.name = 'RelayGitIsolationError';
+  }
 }
 
-async function git(repository: string, argv: string[]): Promise<void> {
-  const result = await relayGit(repository, argv);
+/**
+ * Relay-owned paths under the relay state folder that replace the user's Git locations: an empty
+ * home and configuration folder (also the working folder of every relay Git call), an empty hooks
+ * folder, an empty file that stands for the global configuration and the global attributes file,
+ * and a scratch folder. It also holds the operator's checkout settings and global exclude file,
+ * read before any task code runs.
+ */
+interface RelayGitIsolation {
+  home: string;
+  hooks: string;
+  emptyFile: string;
+  scratch: string;
+  /** `-c name=value` arguments for the operator's line-ending, long-path and Git LFS settings. */
+  checkoutSettings: string[];
+  /** The operator's global exclude file, or the empty file. */
+  excludesFile: string;
+}
+
+// Operator settings that decide how the checkout writes files. Later relay Git calls compare the
+// worktree with the same settings.
+const OPERATOR_CHECKOUT_SETTINGS = '^(core\\.(autocrlf|eol|longpaths)|filter\\.lfs\\.)';
+
+async function prepareRelayGitIsolation(relayStateDirectory: string, workspace: string): Promise<RelayGitIsolation> {
+  const root = resolve(relayStateDirectory, 'relay-git');
+  const isolation: RelayGitIsolation = {
+    home: resolve(root, 'home'), hooks: resolve(root, 'hooks'), emptyFile: resolve(root, 'empty'),
+    scratch: resolve(root, 'scratch'), checkoutSettings: [], excludesFile: resolve(root, 'empty'),
+  };
+  for (const folder of [isolation.home, isolation.hooks, isolation.scratch]) await mkdir(folder, { recursive: true, mode: 0o700 });
+  await writeFile(isolation.emptyFile, '', { mode: 0o600 });
+  const settings = await relayGit(workspace, ['config', '-z', '--get-regexp', OPERATOR_CHECKOUT_SETTINGS], isolation,
+    { operator: true, requireCompleteOutput: true });
+  if (settings.exitCode !== 0 && settings.exitCode !== 1) throw new Error(`Git operation failed: ${settings.stderr.slice(0, 500)}`);
+  // Every one of these settings has a single value; the last one Git reads wins.
+  const values = new Map<string, string | null>();
+  for (const entry of settings.stdout.split('\0').filter(Boolean)) {
+    const newline = entry.indexOf('\n');
+    values.set(newline < 0 ? entry : entry.slice(0, newline), newline < 0 ? null : entry.slice(newline + 1));
+  }
+  for (const [name, value] of values) isolation.checkoutSettings.push('-c', value === null ? name : `${name}=${value}`);
+  const excludes = await relayGit(workspace, ['config', '-z', '--type=path', '--get', 'core.excludesFile'], isolation,
+    { operator: true, requireCompleteOutput: true });
+  if (excludes.exitCode === 0) {
+    isolation.excludesFile = resolve(workspace, excludes.stdout.replace(/\0$/, ''));
+  } else if (excludes.exitCode === 1) {
+    isolation.excludesFile = defaultGitExcludesFile(operatorGitEnvironment(process.env, process.platform), process.platform)
+      ?? isolation.emptyFile;
+  } else {
+    throw new Error(`Git operation failed: ${excludes.stderr.slice(0, 500)}`);
+  }
+  return isolation;
+}
+
+/**
+ * Repository state read right after `git worktree add`, before the provider or any command ran.
+ * Relay Git uses the pinned paths instead of the worktree's `.git` pointer file, and checks the
+ * pointer and the pinned files before and after each call.
+ */
+interface PinnedRepository {
+  worktree: string;
+  gitDir: string;
+  pointer: Buffer;
+  isolation: RelayGitIsolation;
+  /**
+   * Files that must not change: repository configuration, Git-directory attributes and excludes.
+   * A configuration file may change only in entries that start no program in relay Git.
+   */
+  files: Array<{ path: string; bytes: Buffer | null; configuration: boolean }>;
+  /** The starting commit, when this Git reads attributes from it with `--attr-source` (Git 2.41 or later). */
+  attributeSource?: string;
+  /**
+   * Otherwise, the `.gitattributes` files of the starting commit: their index blob ids and the
+   * SHA-256 of the checked-out bytes (or null when not a regular file), checked before each diff.
+   */
+  startingAttributes?: Map<string, { id: string; sha256: string | null }>;
+  /** The submodule folders of the starting commit and a digest of what each held right after the checkout. */
+  gitlinks?: Map<string, string>;
+  /**
+   * A relay-owned copy of the worktree index, made right after the checkout and before any task code
+   * ran. The write-scope listings read it instead of the worktree index, which a provider can write:
+   * assume-unchanged and skip-worktree flags, forged stat data or staged entries there would hide changes.
+   */
+  index?: string;
+}
+
+async function readOptionalFile(path: string): Promise<Buffer | null> {
+  try {
+    return await readFile(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT' || (error as NodeJS.ErrnoException).code === 'ENOTDIR') return null;
+    throw error;
+  }
+}
+
+async function pinRepository(worktree: string, isolation: RelayGitIsolation): Promise<PinnedRepository> {
+  const pointer = await readFile(resolve(worktree, '.git'));
+  const match = /^gitdir: (.+?)\r?\n?$/.exec(pointer.toString('utf8'));
+  if (!match) throw new Error('Task worktree Git pointer is not a gitdir file.');
+  const gitDir = resolve(worktree, match[1]!);
+  const commonDirPointer = await readOptionalFile(resolve(gitDir, 'commondir'));
+  const commonDir = commonDirPointer ? resolve(gitDir, commonDirPointer.toString('utf8').trim()) : gitDir;
+  const configurations = new Set([resolve(gitDir, 'config.worktree'), resolve(commonDir, 'config'), resolve(commonDir, 'config.worktree')]);
+  const paths = [...new Set([
+    resolve(gitDir, 'commondir'), ...configurations, resolve(commonDir, 'info', 'attributes'), resolve(commonDir, 'info', 'exclude'),
+    isolation.emptyFile,
+  ])];
+  const files = await Promise.all(paths.map(async path => ({ path, bytes: await readOptionalFile(path), configuration: configurations.has(path) })));
+  return { worktree, gitDir, pointer, isolation, files };
+}
+
+// Entries that ordinary Git use writes to the shared repository configuration while a task runs
+// (`git push -u`, `git checkout -b x origin/x`, `git remote add`, Git LFS, `git submodule init`).
+// Relay Git never fetches, pushes or updates submodules, so none of them starts a program in its calls.
+const IGNORED_CONFIGURATION = /^(branch|remote)\.|^lfs\..*\.access$|^submodule\..+\.(url|active)$/;
+
+/** The entries of a Git configuration file that relay Git could act on, or null if Git cannot parse it. */
+async function relevantConfiguration(bytes: Buffer, isolation: RelayGitIsolation): Promise<string | null> {
+  const file = resolve(isolation.scratch, `config-${randomUUID()}`);
+  await writeFile(file, bytes, { mode: 0o600 });
+  try {
+    // With --file, Git does not follow include.path; include entries are compared as entries.
+    const result = await runProcess('git', ['config', '--file', file, '--list', '-z'], {
+      cwd: isolation.home, timeoutMs: 30_000, requireCompleteOutput: true,
+      childEnvironment: relayGitEnvironment(process.env, process.platform, isolation),
+    });
+    if (result.exitCode !== 0) return null;
+    return result.stdout.split('\0').filter(entry => entry && !IGNORED_CONFIGURATION.test(entry.split('\n', 1)[0]!)).join('\0');
+  } finally {
+    await rm(file, { force: true });
+  }
+}
+
+async function assertRepositoryPinned(pinned: PinnedRepository): Promise<void> {
+  const current = await readFile(resolve(pinned.worktree, '.git')).catch(() => Buffer.alloc(0));
+  if (!current.equals(pinned.pointer)) throw new RelayGitIsolationError('pointer_changed');
+  for (const file of pinned.files) {
+    const now = await readOptionalFile(file.path);
+    if (now === null ? file.bytes === null : file.bytes !== null && now.equals(file.bytes)) continue;
+    if (file.configuration && now !== null && file.bytes !== null) {
+      const before = await relevantConfiguration(file.bytes, pinned.isolation);
+      if (before !== null && before === await relevantConfiguration(now, pinned.isolation)) {
+        // Only ignored entries changed; later checks compare against these bytes.
+        file.bytes = now;
+        continue;
+      }
+    }
+    throw new RelayGitIsolationError('git_files_changed');
+  }
+  if ((await readdir(pinned.isolation.hooks)).length > 0) throw new RelayGitIsolationError('git_files_changed');
+}
+
+// Relay Git runs from a relay-owned folder (`-C` names the repository), so a program the task wrote
+// into the worktree is never found as `git` (Windows looks in the working folder first). It uses a
+// relay-owned empty hooks folder and turns off the file-system monitor and the untracked cache.
+// Calls with `operator` run before any task code (the checkout and the reads of the operator's
+// settings) and use the operator's Git configuration, so the task worktree matches the operator's
+// checkout. Every other call never reads the system or global configuration, turns off the global
+// attributes file, and uses the operator's checkout settings and global exclude file read before the
+// task, because a provider or registered command can change any of them. After `git worktree add`
+// it also uses the pinned repository paths, reads attributes from the starting commit, checks the
+// pointer and pinned files before and after each call, never looks inside submodule folders, and
+// turns off external diff and text-conversion drivers.
+async function relayGit(repository: string, argv: string[], isolation: RelayGitIsolation,
+  options: { requireCompleteOutput?: boolean; pinned?: PinnedRepository; operator?: boolean; input?: string;
+    maximumOutputBytes?: number; writeScope?: boolean } = {}) {
+  const { pinned, requireCompleteOutput, operator, input, maximumOutputBytes, writeScope } = options;
+  if (writeScope && !pinned?.index) throw new Error('Write-scope check has no pinned index.');
+  let globalOptions: string[] = [];
+  if (pinned) {
+    await assertRepositoryPinned(pinned);
+    const [subcommand, ...rest] = argv;
+    if (subcommand === 'diff' && pinned.startingAttributes) await assertAttributesUnchanged(pinned);
+    // A task can turn a submodule folder into a repository with its own filters; `git diff` would
+    // start `git status` inside it to look for changes there.
+    globalOptions = ['-c', 'submodule.recurse=false', '-c', 'diff.ignoreSubmodules=dirty',
+      ...(pinned.attributeSource ? [`--attr-source=${pinned.attributeSource}`] : []),
+      `--git-dir=${pinned.gitDir}`, `--work-tree=${pinned.worktree}`];
+    argv = [subcommand!, ...(subcommand === 'diff' ? ['--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty'] : []), ...rest];
+  }
+  const configuration = operator ? [] : [
+    '-c', `core.attributesFile=${isolation.emptyFile}`, '-c', `core.excludesFile=${isolation.excludesFile}`,
+    ...isolation.checkoutSettings,
+  ];
+  const result = await runProcess('git', [
+    '-C', repository,
+    '-c', `core.hooksPath=${isolation.hooks}`, '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
+    ...configuration, ...globalOptions, ...argv,
+  ], {
+    cwd: isolation.home,
+    timeoutMs: 30_000,
+    childEnvironment: operator ? operatorGitEnvironment(process.env, process.platform)
+      : { ...relayGitEnvironment(process.env, process.platform, isolation), ...(writeScope ? { GIT_INDEX_FILE: pinned!.index! } : {}) },
+    ...(requireCompleteOutput ? { requireCompleteOutput } : {}),
+    ...(input === undefined ? {} : { input }),
+    ...(maximumOutputBytes === undefined ? {} : { maximumOutputBytes }),
+  });
+  if (pinned) await assertRepositoryPinned(pinned);
+  return result;
+}
+
+async function git(repository: string, argv: string[], isolation: RelayGitIsolation,
+  options: { pinned?: PinnedRepository; operator?: boolean } = {}): Promise<void> {
+  const result = await relayGit(repository, argv, isolation, options);
   if (result.exitCode !== 0) throw new Error(`Git operation failed: ${result.stderr.slice(0, 500)}`);
 }
 
-async function gitOutput(repository: string, argv: string[]) {
-  const result = await relayGit(repository, argv, true);
+async function gitOutput(repository: string, argv: string[], isolation: RelayGitIsolation, pinned?: PinnedRepository) {
+  const result = await relayGit(repository, argv, isolation, { requireCompleteOutput: true, ...(pinned ? { pinned } : {}) });
   if (result.exitCode !== 0) throw new Error(`Git operation failed: ${result.stderr.slice(0, 500)}`);
   return result.stdout;
+}
+
+function gitPathList(output: string): string[] {
+  if (output && !output.endsWith('\0')) throw new Error('Git path output was incomplete.');
+  return output.split('\0').filter(Boolean);
+}
+
+// `icase`: on a case-insensitive file system Git reads `.GITIGNORE` or `.GITATTRIBUTES` as the
+// folder's file, so every case variant counts.
+const ATTRIBUTES_PATHSPEC = ':(glob,icase)**/.gitattributes';
+const IGNORE_RULES_PATHSPEC = ':(glob,icase)**/.gitignore';
+
+function stagedAttributes(output: string): Map<string, string> {
+  const entries = new Map<string, string>();
+  for (const line of gitPathList(output)) {
+    const match = /^\d+ ([0-9a-f]+) \d+\t(.+)$/s.exec(line);
+    if (!match) throw new Error('Git path output was incomplete.');
+    entries.set(match[2]!, match[1]!);
+  }
+  return entries;
+}
+
+// The SHA-256 of a worktree file's bytes, or null when it is missing or not a regular file.
+async function worktreeFileDigest(worktree: string, path: string): Promise<string | null> {
+  const file = resolve(worktree, path);
+  const stats = await lstat(file).catch(() => null);
+  if (!stats?.isFile()) return null;
+  return createHash('sha256').update(await readFile(file)).digest('hex');
+}
+
+/**
+ * Pins how relay Git reads attributes after the task. Git 2.41 or later reads them from the
+ * starting commit (the global `--attr-source` option; Git 2.40 has only `check-attr --source`),
+ * so task-written `.gitattributes` files are never consulted.
+ * An older Git cannot, so the relay records the starting `.gitattributes` files as checked out and
+ * refuses the task if any of them changed or a new one appeared.
+ */
+async function pinAttributes(pinned: PinnedRepository, startingCommit: string): Promise<void> {
+  const version = /^git version (\d+)\.(\d+)/.exec(await gitOutput(pinned.worktree, ['version'], pinned.isolation));
+  const major = Number(version?.[1] ?? 0);
+  const minor = Number(version?.[2] ?? 0);
+  if (major > 2 || (major === 2 && minor >= 41)) {
+    pinned.attributeSource = startingCommit;
+    return;
+  }
+  // Right after the worktree is created, its index is the starting commit. The checked-out bytes are
+  // recorded rather than compared with the blob, because the checkout may convert line endings.
+  const staged = stagedAttributes(await gitOutput(pinned.worktree,
+    ['ls-files', '-z', '-s', '--', ATTRIBUTES_PATHSPEC], pinned.isolation, pinned));
+  pinned.startingAttributes = new Map();
+  for (const [path, id] of staged) pinned.startingAttributes.set(path, { id, sha256: await worktreeFileDigest(pinned.worktree, path) });
+}
+
+// Neither `ls-files` call reads attributes or file content, so neither can start a filter.
+// `--others` without exclude rules also lists ignored files.
+async function assertAttributesUnchanged(pinned: PinnedRepository): Promise<void> {
+  const expected = pinned.startingAttributes!;
+  const untracked = await gitOutput(pinned.worktree, ['ls-files', '-z', '--others', '--', ATTRIBUTES_PATHSPEC],
+    pinned.isolation, pinned);
+  const staged = stagedAttributes(await gitOutput(pinned.worktree, ['ls-files', '-z', '-s', '--', ATTRIBUTES_PATHSPEC],
+    pinned.isolation, pinned));
+  if (untracked || staged.size !== expected.size || [...staged].some(([path, id]) => expected.get(path)?.id !== id)) {
+    throw new RelayGitIsolationError('attributes_changed');
+  }
+  for (const [path, { sha256 }] of expected) {
+    if (await worktreeFileDigest(pinned.worktree, path) !== sha256) throw new RelayGitIsolationError('attributes_changed');
+  }
+}
+
+// A digest of everything at `path` in the worktree, read with lstat (links are not followed).
+async function worktreeTreeDigest(worktree: string, path: string): Promise<string> {
+  const entries: string[] = [];
+  const visit = async (relativePath: string): Promise<void> => {
+    const file = resolve(worktree, relativePath);
+    const stats = await lstat(file).catch(() => null);
+    if (!stats) entries.push(`missing\0${relativePath}`);
+    else if (stats.isDirectory()) {
+      entries.push(`folder\0${relativePath}`);
+      for (const name of (await readdir(file)).sort()) await visit(`${relativePath}/${name}`);
+    } else if (stats.isFile()) entries.push(`file\0${relativePath}\0${await worktreeFileDigest(worktree, relativePath)}`);
+    else if (stats.isSymbolicLink()) entries.push(`link\0${relativePath}\0${await readlink(file)}`);
+    else entries.push(`other\0${relativePath}`);
+  };
+  await visit(path);
+  return createHash('sha256').update(entries.join('\0')).digest('hex');
+}
+
+const GITLINK_ENTRY = /^160000 commit [0-9a-f]+\t(.+)$/s;
+
+/**
+ * Neither `git diff` nor `git ls-files --others` looks inside a submodule folder, so the relay
+ * records what each submodule folder of the starting commit held right after the checkout
+ * (normally nothing) and the write-scope check compares it.
+ */
+async function pinGitlinks(pinned: PinnedRepository, startingCommit: string): Promise<void> {
+  // The whole tree listing can be larger than the usual output limit.
+  const result = await relayGit(pinned.worktree, ['ls-tree', '-r', '-z', '--full-tree', startingCommit], pinned.isolation,
+    { requireCompleteOutput: true, pinned, maximumOutputBytes: 256 * 1024 * 1024 });
+  if (result.exitCode !== 0) throw new Error(`Git operation failed: ${result.stderr.slice(0, 500)}`);
+  pinned.gitlinks = new Map();
+  for (const entry of gitPathList(result.stdout)) {
+    const path = GITLINK_ENTRY.exec(entry)?.[1];
+    if (path !== undefined) pinned.gitlinks.set(path, await worktreeTreeDigest(pinned.worktree, path));
+  }
+}
+
+/**
+ * Copies the worktree index right after the checkout, before any task code runs (see `PinnedRepository.index`).
+ * Git does not compare skip-worktree entries (tag `S`; a sparse checkout, whose settings Git 2.36 and
+ * later copy into a new worktree) or assume-unchanged entries (a lowercase tag) with the worktree, so
+ * a change to such a file outside the write paths would not be listed. The relay refuses the task.
+ */
+async function pinIndex(pinned: PinnedRepository): Promise<void> {
+  const index = resolve(pinned.isolation.scratch, `index-${randomUUID()}`);
+  await copyFile(resolve(pinned.gitDir, 'index'), index);
+  pinned.index = index;
+  const entries = await writeScopeListing(pinned.worktree, ['ls-files', '-v', '-z'], pinned, 256 * 1024 * 1024);
+  if (entries.some(entry => entry[0] === 'S' || /^[a-z]/.test(entry))) throw new RelayGitIsolationError('index_flags_set');
+}
+
+/**
+ * Runs a write-scope `ls-files` listing against the pinned index. Git skips a folder it cannot open
+ * with only a warning on standard error and exit code 0, so any standard error output fails the check
+ * closed.
+ */
+async function writeScopeListing(worktree: string, argv: string[], pinned: PinnedRepository,
+  maximumOutputBytes?: number): Promise<string[]> {
+  const result = await relayGit(worktree, argv, pinned.isolation,
+    { requireCompleteOutput: true, pinned, writeScope: true, ...(maximumOutputBytes === undefined ? {} : { maximumOutputBytes }) });
+  if (result.exitCode !== 0) throw new Error(`Git operation failed: ${result.stderr.slice(0, 500)}`);
+  if (result.stderr.trim()) {
+    throw new Error(`Write-scope check failed: Git reported a problem while listing files: ${result.stderr.trim().slice(0, 500)}`);
+  }
+  return gitPathList(result.stdout);
+}
+
+function folderWithinPolicy(folder: string, writePaths: string[]): boolean {
+  return folder ? pathWithinPolicy(folder, writePaths)
+    : writePaths.some(pattern => normalizePolicyPath(pattern).replace(/\/\*\*$/, '') === '.');
+}
+
+// Tool caches that write a self-ignoring `.gitignore` (`*`) into the folder they create.
+const TOOL_CACHE_FOLDERS = new Set(['.pytest_cache', '.mypy_cache', '.ruff_cache']);
+
+/**
+ * The write-scope check lists untracked files with the repository's ignore rules, which the task
+ * can change. A `.gitignore` file the task changed or added is accepted only when everything it
+ * could hide is inside the write paths, when its folder is a known tool cache (its rules reach only
+ * that folder), or when its folder is already ignored by rules the task did not write.
+ * `ls-files --others` without exclude rules also lists ignored and self-ignoring files, and
+ * `check-ignore -v` names the file whose rule decided.
+ */
+async function assertIgnoreRulesTrusted(worktree: string, trackedChanges: string[], writePaths: string[],
+  pinned: PinnedRepository): Promise<void> {
+  const isIgnoreFile = (path: string) => path.toLowerCase() === '.gitignore' || path.toLowerCase().endsWith('/.gitignore');
+  const untracked = await writeScopeListing(worktree, ['ls-files', '-z', '--others', '--', IGNORE_RULES_PATHSPEC], pinned);
+  const changed = new Set([...trackedChanges.filter(isIgnoreFile), ...untracked]);
+  const folders = [...new Set([...changed].map(path => path.slice(0, -'.gitignore'.length).replace(/\/$/, '')))]
+    .filter(folder => !folderWithinPolicy(folder, writePaths) && !TOOL_CACHE_FOLDERS.has(folder.slice(folder.lastIndexOf('/') + 1)));
+  const refuse = (folder: string) =>
+    new RelayGitIsolationError('ignore_rules_changed', `Folder: ${JSON.stringify(folder || '.').slice(0, 200)}.`);
+  if (folders.length === 0) return;
+  if (folders.includes('')) throw refuse('');
+  // `-z` output needs the paths on standard input. Git still reads each line as a pathspec, so the
+  // `./` prefix keeps a folder name such as `:dist` from being read as pathspec magic for `dist`.
+  const result = await relayGit(worktree, ['check-ignore', '-v', '-z', '--stdin'], pinned.isolation,
+    { requireCompleteOutput: true, pinned, writeScope: true, input: folders.map(folder => `./${folder}\0`).join('') });
+  if (result.exitCode !== 0 && result.exitCode !== 1) throw new Error(`Git operation failed: ${result.stderr.slice(0, 500)}`);
+  // Each match is four fields: source file, line number, pattern, path.
+  const fields = result.stdout.split('\0');
+  const ignored = new Set<string>();
+  // Git names the rule file by the case it looked for, which can differ from the case on disk.
+  const changedFiles = new Set([...changed].map(path => path.toLowerCase()));
+  for (let index = 0; index + 3 < fields.length; index += 4) {
+    const [source, , pattern, path] = fields.slice(index, index + 4) as [string, string, string, string];
+    if (!pattern.startsWith('!') && !changedFiles.has(source.toLowerCase())) ignored.add(path.replace(/^\.\//, ''));
+  }
+  const unignored = folders.find(folder => !ignored.has(folder));
+  if (unignored !== undefined) throw refuse(unignored);
+}
+
+/**
+ * `git ls-files --others` never lists an entry named `.git` (at any depth), anything inside a folder
+ * it cannot open, or a file that is neither a regular file nor a link (a named pipe or socket). The
+ * relay walks the worktree itself, with `lstat` semantics, and refuses each of these outside the
+ * write paths. It skips the root `.git` pointer (checked around every relay Git call), submodule
+ * folders (compared with their digest) and folders that the ignore rules ignore, except tool caches.
+ * `assertIgnoreRulesTrusted` has already refused task-written rules that reach outside the write paths.
+ */
+async function assertNoUnlistedEntries(worktree: string, writePaths: string[], actor: 'Provider' | 'Acceptance command',
+  pinned: PinnedRepository): Promise<void> {
+  if (folderWithinPolicy('', writePaths)) return;
+  // An ignored folder is listed once, with a trailing slash. Git also lists an untracked folder that
+  // holds only ignored files (it does not count `.git` entries), so `check-ignore` must confirm that
+  // the rules ignore the folder itself.
+  const candidates = (await writeScopeListing(worktree,
+    ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'], pinned, 256 * 1024 * 1024))
+    .filter(path => path.endsWith('/')).map(path => path.slice(0, -1)).filter(path => !pathWithinPolicy(path, writePaths));
+  const ignoredFolders = new Set<string>();
+  if (candidates.length > 0) {
+    // As in assertIgnoreRulesTrusted, the `./` prefix keeps a folder name from being read as pathspec magic.
+    const result = await relayGit(worktree, ['check-ignore', '-z', '--stdin'], pinned.isolation,
+      { requireCompleteOutput: true, pinned, writeScope: true, input: candidates.map(folder => `./${folder}\0`).join(''),
+        maximumOutputBytes: 256 * 1024 * 1024 });
+    if (result.exitCode !== 0 && result.exitCode !== 1) throw new Error(`Git operation failed: ${result.stderr.slice(0, 500)}`);
+    for (const path of gitPathList(result.stdout)) ignoredFolders.add(path.replace(/^\.\//, ''));
+  }
+  const refuse = (kind: string) => new Error(`${actor} changed a path outside the signed task authority (${kind}).`);
+  const visit = async (folder: string): Promise<void> => {
+    let entries: Dirent[];
+    try {
+      entries = await readdir(folder ? resolve(worktree, folder) : worktree, { withFileTypes: true });
+    } catch {
+      throw refuse('a folder the write-scope check cannot read');
+    }
+    for (const entry of entries) {
+      const path = folder ? `${folder}/${entry.name}` : entry.name;
+      if (path === '.git' || pinned.gitlinks?.has(path) || pathWithinPolicy(path, writePaths)) continue;
+      // Git compares `.git` without regard to case on case-insensitive file systems.
+      if (entry.name.toLowerCase() === '.git') throw refuse('a .git entry');
+      if (entry.isDirectory()) {
+        if (!ignoredFolders.has(path) || TOOL_CACHE_FOLDERS.has(entry.name)) await visit(path);
+      } else if (!entry.isFile() && !entry.isSymbolicLink()) {
+        throw refuse('a file that is neither a regular file nor a link');
+      }
+    }
+  };
+  await visit('');
+}
+
+async function assertTaskWriteScope(worktree: string, startingCommit: string, writePaths: string[],
+  actor: 'Provider' | 'Acceptance command', pinned: PinnedRepository): Promise<void> {
+  // --no-renames: a rename would list only its new name, which can be inside the write paths.
+  const tracked = await relayGit(worktree, [
+    'diff', '--name-only', '-z', '--no-renames', '--diff-filter=ACDMRTUXB', startingCommit, '--',
+  ], pinned.isolation, { requireCompleteOutput: true, pinned, writeScope: true });
+  if (tracked.exitCode !== 0) throw new Error(`Git operation failed: ${tracked.stderr.slice(0, 500)}`);
+  const trackedPaths = gitPathList(tracked.stdout);
+  const changedPaths = [...trackedPaths,
+    ...await writeScopeListing(worktree, ['ls-files', '-z', '--others', '--exclude-standard'], pinned)];
+  if (changedPaths.some(path => !pathWithinPolicy(path, writePaths))) {
+    throw new Error(`${actor} changed a path outside the signed task authority.`);
+  }
+  for (const [path, digest] of pinned.gitlinks ?? []) {
+    if (folderWithinPolicy(path, writePaths)) continue;
+    if (await worktreeTreeDigest(worktree, path) !== digest) {
+      throw new Error(`${actor} changed a path outside the signed task authority.`);
+    }
+  }
+  await assertIgnoreRulesTrusted(worktree, trackedPaths, writePaths, pinned);
+  await assertNoUnlistedEntries(worktree, writePaths, actor, pinned);
 }
 
 export function verifyTaskEnvelope(
@@ -605,6 +1248,15 @@ function assertValidTaskReceipt(value: unknown, expectedTaskId?: string): assert
   if (receipt.externalEffectReceipt !== undefined) {
     assertValidExternalEffectReceipt(receipt.externalEffectReceipt);
   }
+  const revision: unknown = receipt.schema;
+  if (revision === undefined) {
+    // Revision 1, written before receipts recorded the command sandbox.
+    if (receipt.commandSandbox !== undefined) throw new Error('Task receipt is invalid.');
+  } else if (revision !== TASK_RECEIPT_SCHEMA) {
+    throw new Error('Task receipt is invalid.');
+  } else {
+    assertValidTaskReceiptCommandSandbox(receipt.commandSandbox);
+  }
 }
 
 export class FileTaskReceiptStore {
@@ -651,6 +1303,8 @@ export interface ActionExecutionJournalRecord {
   updatedAt: string;
   providerResultDigest?: string;
   receipt?: TaskReceipt;
+  /** The command sandbox the execution was admitted with. Absent in records written before receipts carried it. */
+  commandSandbox?: TaskReceiptCommandSandbox;
 }
 
 export interface ActionExecutionClaim {
@@ -727,6 +1381,7 @@ export class FileActionExecutionJournal {
       if (record.state === 'receipt_recorded' && !record.receipt) {
         throw new Error('Action execution journal is missing its recorded receipt.');
       }
+      if (record.commandSandbox !== undefined) assertValidTaskReceiptCommandSandbox(record.commandSandbox);
       if (record.receipt) {
         assertValidTaskReceipt(record.receipt, taskId);
         const acknowledgement = record.receipt.actionAcknowledgement;
@@ -1018,7 +1673,8 @@ function requiresActionDecisionReceipt(task: TaskEnvelope): boolean {
   return task.requiredCapabilities?.includes('action_decision_receipts_v1') ?? false;
 }
 
-function interruptedActionReceipt(record: ActionExecutionJournalRecord, now: Date): TaskReceipt {
+function interruptedActionReceipt(record: ActionExecutionJournalRecord, now: Date,
+  current: TaskReceiptCommandSandbox): TaskReceipt {
   const commandResults: CommandResult[] = [{
     commandId: 'runner', exitCode: null, signal: null, timedOut: false,
     stdoutSha256: `sha256:${'0'.repeat(64)}`,
@@ -1026,6 +1682,7 @@ function interruptedActionReceipt(record: ActionExecutionJournalRecord, now: Dat
     stdout: '', stderr: 'External effect outcome is unknown after receiver restart; execution was not repeated.',
   }];
   return {
+    schema: TASK_RECEIPT_SCHEMA,
     taskId: record.taskId, status: 'failed', worktree: record.worktree, branch: record.branch,
     commandResults,
     actionAcknowledgement: buildActionDecisionAcknowledgement({
@@ -1034,7 +1691,50 @@ function interruptedActionReceipt(record: ActionExecutionJournalRecord, now: Dat
       result: { status: 'failed', recovery: 'abandoned_execution_claim', commandResults },
     }, now),
     startedAt: record.preparedAt, completedAt: now.toISOString(),
+    // The sandbox the interrupted execution was admitted with, not one probed after the restart. A
+    // record from before receipts carried it leaves it unknown, unless the task names no commands.
+    commandSandbox: record.commandSandbox ?? (current.state === 'not_used' ? current : { state: 'unavailable' }),
   };
+}
+
+/**
+ * Probes this host's sandbox for registered commands. The relay calls it before every task that
+ * names registered commands and passes the result to `executeTask()`.
+ */
+export function detectRegisteredCommandSandbox(options: { relayStateDirectory: string } & Partial<ProbeDependencies>) {
+  return probeRegisteredCommandSandbox({
+    platform: process.platform,
+    execPath: process.execPath,
+    homedir,
+    relayPid: process.pid,
+    env: process.env,
+    lstat: path => lstat(path),
+    readlink: path => readlink(path),
+    realpath: path => realpath(path),
+    readFile: path => readFile(path),
+    execFile: (file, args, execOptions) => new Promise((accept, reject) => {
+      execFile(file, args, { ...execOptions, shell: false, windowsHide: true }, (error, stdout, stderr) => {
+        if (error) reject(error);
+        else accept({ stdout: String(stdout), stderr: String(stderr) });
+      });
+    }),
+    runSandboxed: async (sandbox, run) => {
+      const [command, ...argv] = run.argv;
+      try {
+        const result = await runProcess(command!, argv, { cwd: run.cwd, timeoutMs: run.timeoutMs,
+          childEnvironment: run.env, maximumOutputBytes: 64_000, sandbox: { sandbox, worktree: run.worktree } });
+        return { started: true, exitCode: result.exitCode, timedOut: result.timedOut, stdout: result.stdout, stderr: result.stderr };
+      } catch (error) {
+        if (error instanceof RegisteredCommandSandboxFailedError) {
+          return { started: false, exitCode: null, timedOut: false, stdout: '', stderr: error.stderrFirstLine };
+        }
+        throw error;
+      }
+    },
+    commandEnvironment: (source, cwd) => acceptanceCommandEnvironment({ source, platform: process.platform, cwd,
+      command: { argv: ['node'], timeoutSeconds: 10 }, commandId: 'sandbox.probe' }),
+    ...options,
+  });
 }
 
 export async function executeTask(input: {
@@ -1051,6 +1751,17 @@ export async function executeTask(input: {
   requiredSkillFiles?: Array<{ skillId: string; path: string }>;
   actionDecisions?: ActionDecisionReceiver;
   actionExecutionJournal?: FileActionExecutionJournal;
+  /**
+   * The sandbox the relay probed for this task. Required, and usable, for any task that names
+   * registered commands; such a task is refused without it.
+   */
+  registeredCommandSandbox?: RegisteredCommandSandbox;
+  /**
+   * The command policy the relay read for this task at admission
+   * (`snapshotRegisteredCommandPolicy`). Without it, the runner takes the snapshot from `policy`
+   * before anything runs. Either way, commands resolve only from the snapshot.
+   */
+  commandPolicy?: RegisteredCommandPolicySnapshot;
 }): Promise<TaskReceipt> {
   verifyTaskEnvelope(input.task, input.serverPublicKey, new Date(), input.serverPublicKeyResolver);
   const taskExpiresAt = Date.parse(input.task.expiresAt);
@@ -1059,6 +1770,14 @@ export async function executeTask(input: {
   if (input.task.organizationId !== input.policy.organizationId) throw new Error('Task organization does not match policy.');
   const previous = await input.receiptStore.get(input.task.taskId);
   if (previous) return previous;
+  const admission = registeredCommandAdmission(input.task, input.registeredCommandSandbox);
+  if (!admission.admitted) throw new RegisteredCommandsRefusedError(admission.reason);
+  const commandSandbox = taskNamesRegisteredCommands(input.task) && input.registeredCommandSandbox?.usable
+    ? input.registeredCommandSandbox : null;
+  // Recorded in the journal and the receipt; checked here, before anything runs.
+  const receiptCommandSandbox = taskReceiptCommandSandbox(input.task, commandSandbox ?? undefined);
+  const commandPolicy = input.commandPolicy ?? snapshotRegisteredCommandPolicy(input.task, input.policy);
+  assertCommandPolicySnapshotForTask(commandPolicy, input.task, input.policy);
   if (input.task.execution.isolation !== 'git_worktree') throw new Error('Only Git worktree isolation is supported.');
   if (input.task.authority.git !== 'task_branch') throw new Error('Pilot tasks require task_branch Git authority.');
   assertTaskWithinLocalPolicy(input.task, input.policy);
@@ -1101,6 +1820,7 @@ export async function executeTask(input: {
       taskId: input.task.taskId, decisionId: decisionReceipt.decisionId,
       endpointId: input.task.target.endpointId, actionDigest: decisionReceipt.actionDigest,
       externalIdempotencyKey: decisionReceipt.decisionId, worktree, branch,
+      commandSandbox: receiptCommandSandbox,
     });
     journalRecord = prepared.record;
     if (journalRecord.state === 'receipt_recorded') {
@@ -1114,7 +1834,8 @@ export async function executeTask(input: {
         throw new Error('Action execution claim conflicts with the signed decision.');
       }
       if (journal.isClaimOwnerAlive(priorClaim)) throw new Error('Action execution is already in progress.');
-      const recovered = interruptedActionReceipt(journalRecord, input.actionDecisions.now?.() ?? new Date());
+      const recovered = interruptedActionReceipt(journalRecord, input.actionDecisions.now?.() ?? new Date(),
+        receiptCommandSandbox);
       await journal.recordReceipt(recovered);
       await input.receiptStore.put(recovered);
       return recovered;
@@ -1122,7 +1843,8 @@ export async function executeTask(input: {
     if (journalRecord.state === 'replay_authorization_started'
       || journalRecord.state === 'executing'
       || journalRecord.state === 'effect_observed') {
-      const recovered = interruptedActionReceipt(journalRecord, input.actionDecisions.now?.() ?? new Date());
+      const recovered = interruptedActionReceipt(journalRecord, input.actionDecisions.now?.() ?? new Date(),
+        receiptCommandSandbox);
       await journal.recordReceipt(recovered);
       await input.receiptStore.put(recovered);
       return recovered;
@@ -1170,12 +1892,19 @@ export async function executeTask(input: {
   }
 
   if (!contained) {
+    let pinnedIndex: string | undefined;
     try {
       await mkdir(worktreeRoot, { recursive: true, mode: 0o700 });
       await rm(worktree, { recursive: true, force: true });
-      await git(input.workspace, ['worktree', 'add', '--detach', worktree, 'HEAD']);
-      await git(worktree, ['switch', '-c', branch]);
-      const startingCommit = (await gitOutput(worktree, ['rev-parse', 'HEAD'])).trim();
+      const gitIsolation = await prepareRelayGitIsolation(input.relayStateDirectory, input.workspace);
+      await git(input.workspace, ['worktree', 'add', '--detach', worktree, 'HEAD'], gitIsolation, { operator: true });
+      const pinnedRepository = await pinRepository(worktree, gitIsolation);
+      await git(worktree, ['switch', '-c', branch], gitIsolation, { pinned: pinnedRepository });
+      const startingCommit = (await gitOutput(worktree, ['rev-parse', 'HEAD'], gitIsolation, pinnedRepository)).trim();
+      await pinAttributes(pinnedRepository, startingCommit);
+      await pinGitlinks(pinnedRepository, startingCommit);
+      // The copy is removed after the task, also when pinIndex refuses the checkout.
+      try { await pinIndex(pinnedRepository); } finally { pinnedIndex = pinnedRepository.index; }
     const assertArtifactCurrent = () => {
       if (input.signal?.aborted) throw new Error('required_artifact_interrupted');
       if (remainingTaskMs() <= 0) throw new Error('required_artifact_expired');
@@ -1184,9 +1913,11 @@ export async function executeTask(input: {
     const readOnlyPaths = new Set(readOnlyArtifacts);
     const readOnlyFingerprints = await verifyRequiredArtifacts(worktree, readOnlyArtifacts, assertArtifactCurrent, { paths: readOnlyPaths });
     const artifactIntegrity = { paths: readOnlyPaths, expected: readOnlyFingerprints };
-    const allowedCommands = input.task.authority.commands.map(({ commandId }) => resolveRegisteredCommand(input.policy, commandId).argv);
+    // Every named command must resolve in the snapshot taken at admission. The provider gets none
+    // of them as tools: registered commands run only in the sandboxed acceptance loop.
+    for (const { commandId } of input.task.authority.commands) snapshotCommand(commandPolicy, commandId);
     for (const { commandId } of input.task.acceptance.commands) {
-      acceptanceCommandEnvironmentPolicy(resolveRegisteredCommand(input.policy, commandId), commandId);
+      acceptanceCommandEnvironmentPolicy(snapshotCommand(commandPolicy, commandId), commandId);
     }
     const formattedTask = formatProviderInstructionsForTask(input.task);
     const artifactContext = formattedTask.artifactMetadataLength
@@ -1213,7 +1944,7 @@ export async function executeTask(input: {
       workspace: worktree,
       instructions: providerInstructions,
       timeoutSeconds: providerTimeBudgetSeconds,
-      allowedCommandArgv: allowedCommands,
+      allowedCommandArgv: [] as string[][],
       allowWrites: input.task.authority.writePaths.length > 0,
       ...(skillFileInstructions ? { requiredSkillPaths: (input.requiredSkillFiles ?? []).map(({ path }) => path) } : {}),
       ...(knowledgeDirectory && input.verifiedRepositoryKnowledge && input.task.target.provider === 'codex' ? {
@@ -1254,24 +1985,12 @@ export async function executeTask(input: {
     });
     if (providerResult.exitCode !== 0 || providerResult.timedOut) status = input.signal?.aborted ? 'cancelled' : 'failed';
     await verifyRequiredArtifacts(worktree, readOnlyArtifacts, assertArtifactCurrent, artifactIntegrity);
-    const trackedChanges = await gitOutput(worktree, [
-      'diff', '--name-only', '-z', '--diff-filter=ACDMRTUXB', startingCommit, '--',
-    ]);
-    const untrackedChanges = await gitOutput(worktree, ['ls-files', '-z', '--others', '--exclude-standard']);
-    if ((trackedChanges && !trackedChanges.endsWith('\0')) || (untrackedChanges && !untrackedChanges.endsWith('\0'))) {
-      throw new Error('Git path output was incomplete.');
-    }
-    const changedPaths = [...trackedChanges.split('\0'), ...untrackedChanges.split('\0')].filter(Boolean);
-    if (changedPaths.length > 0) {
-      const writes = input.task.authority.writePaths;
-      if (writes.length === 0 || changedPaths.some((path) => !pathWithinPolicy(path, writes))) {
-        throw new Error('Provider changed a path outside the signed task authority.');
-      }
-    }
+    await assertTaskWriteScope(worktree, startingCommit, input.task.authority.writePaths, 'Provider', pinnedRepository);
     for (const { commandId } of input.task.acceptance.commands) {
       if (status !== 'completed') break;
       if (input.signal?.aborted) { status = 'cancelled'; break; }
-      const command = resolveRegisteredCommand(input.policy, commandId);
+      // From the admission snapshot, never from the policy file the provider may have rewritten.
+      const command = snapshotCommand(commandPolicy, commandId);
       const cwd = command.workingDirectory
         ? assertPathWithinWorkspace(worktree, command.workingDirectory)
         : worktree;
@@ -1280,6 +1999,7 @@ export async function executeTask(input: {
       if (acceptanceTimeBudgetMs <= 0) throw new Error('Task expired before acceptance verification.');
       const result = await runProcess(executable!, argv, {
         cwd,
+        ...(commandSandbox ? { sandbox: { sandbox: commandSandbox, worktree } } : {}),
         timeoutMs: Math.min(
           command.timeoutSeconds * 1_000,
           input.task.execution.timeoutSeconds * 1_000,
@@ -1302,6 +2022,10 @@ export async function executeTask(input: {
       });
       if (remainingTaskMs() <= 0) throw new Error('Task expired during acceptance verification.');
       commandResults.push({ commandId, ...result });
+      await verifyRequiredArtifacts(worktree, readOnlyArtifacts, assertArtifactCurrent, artifactIntegrity);
+      await assertTaskWriteScope(worktree, startingCommit, input.task.authority.writePaths, 'Acceptance command',
+        pinnedRepository);
+      assertArtifactCurrent();
       if (receiptRequired && commandId === input.task.acceptance.externalEffectReceiptCommandId
         && decisionReceipt) {
         externalEffectReceipt = parseExternalEffectReceipt(result.stdout, {
@@ -1322,6 +2046,10 @@ export async function executeTask(input: {
         stderrSha256: `sha256:${createHash('sha256').update(String(error)).digest('hex')}`,
         stdout: '', stderr: error instanceof Error ? error.message : String(error),
       });
+    } finally {
+      // A failed removal (a busy file on Windows, or a folder the provider put in its place) must not
+      // replace the receipt recorded above.
+      if (pinnedIndex) await rm(pinnedIndex, { force: true }).catch(() => undefined);
     }
   }
   if (receiptRequired && !contained && status === 'completed' && input.task.authority.network !== 'deny'
@@ -1351,6 +2079,7 @@ export async function executeTask(input: {
     }, input.actionDecisions?.now?.() ?? new Date())
     : undefined;
   const receipt: TaskReceipt = {
+    schema: TASK_RECEIPT_SCHEMA,
     taskId: input.task.taskId,
     status,
     worktree,
@@ -1360,6 +2089,7 @@ export async function executeTask(input: {
     ...(actionAcknowledgement ? { actionAcknowledgement } : {}),
     startedAt,
     completedAt: new Date().toISOString(),
+    commandSandbox: receiptCommandSandbox,
   };
   if (receiptRequired) await journal.recordReceipt(receipt);
   await input.receiptStore.put(receipt);

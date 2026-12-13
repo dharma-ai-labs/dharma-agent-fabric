@@ -38,11 +38,24 @@ import {
   FileActionExecutionJournal,
   FileTaskReceiptStore,
   providerInstructionsForTask,
+  REGISTERED_COMMANDS_REFUSED,
+  detectRegisteredCommandSandbox,
+  registeredCommandAdmission,
+  registeredCommandSandboxLogLine,
+  snapshotRegisteredCommandPolicy,
+  taskNamesRegisteredCommands,
+  type RegisteredCommandSandbox,
   type TaskEnvelope,
   type TaskReceipt,
 } from '@dharma-ai-labs/agent-fabric-task-runner';
 import { CLI_USAGE } from './usage.js';
 import { renameDemoStateFile, type DemoStateRenameDependencies } from './demoStateRename.js';
+import {
+  assertRelaySandboxStatusOptions,
+  formatRelaySandboxStatus,
+  readRelaySandboxStatus,
+  relaySandboxStatusExitCode,
+} from './relaySandboxStatus.js';
 import { claudeSignInPreflight } from './claudeSignInPreflight.js';
 import {runDeviceSigningMaintenanceController} from './deviceSigningMaintenanceController.js';
 import {withLegacySigningMaintenanceBoundary,type LegacySigningMaintenanceBoundary} from './legacySigningMaintenanceBoundary.js';
@@ -289,6 +302,8 @@ export function formatCommandOutput(value:unknown):string{
 
 export function commandExitCode(argv: string[], value: Output): number {
   const { positional, flags } = parseCliOptions(argv);
+  // A refused command sandbox is an answer, not an error: exit 1 with the typed reason printed.
+  if (positional[0] === 'relay' && positional[1] === 'sandbox' && positional[2] === 'status') return relaySandboxStatusExitCode(value);
   if(positional[0]==='relay'&&positional[1]==='upgrade'
     &&(flags.has('stage-signing-maintenance')||flags.has('finish-signing-maintenance'))){
     if(!value||typeof value!=='object'||Array.isArray(value))return 2;
@@ -6376,12 +6391,14 @@ async function syncWorkspacePolicyHoldingRefreshLock(
     policyRevision, providers,
   }, telemetry);
   const canonical = reconcileWorkspaceRegistration(await registry(), item, response);
+  const config = await readDeviceConfig();
   const generated = await materializeWorkspacePolicy({
     workspace: canonical.path,
     organizationId: canonical.organizationId,
     revision: String((response.workspace as Record<string, unknown> | undefined)?.policyRevision || policyRevision),
     serverPolicyAuthorization: response.organizationPolicyAuthorization,
-    serverPublicKeyEd25519: (await readDeviceConfig())?.serverPublicKeyEd25519,
+    // The anchored pin, read before anything is verified or written.
+    serverPublicKeyEd25519: config ? (await anchoredServerSigningTrust(config)).serverPublicKeyEd25519 : undefined,
     workspaceId: canonical.workspaceId,
     dryRun: !apply,
     renewalOf,
@@ -6591,6 +6608,30 @@ async function readDeviceConfig(): Promise<DeviceConfig | null> {
   return scope ? scope.step(() => readExistingDeviceConfig(configPath())) : readExistingDeviceConfig(configPath());
 }
 
+/** The server signing trust (pin and keyset) for verifying the workspace policy authorization and
+ * signed tasks. device.json alone is not trusted for it: anything that runs as the relay user can
+ * rewrite that file. The value comes from the secure-store enrollment anchor, which refuses a config
+ * whose pin or keyset differs from it ("does not match the secure enrollment anchor") and a device
+ * that has no anchor ("not anchored in secure storage"); both name `dharma login` as the remedy.
+ * Read-only: it takes no enrollment lock and migrates nothing. Only on a mismatch does it run the verified
+ * enrollment recovery, which takes the enrollment lock under signing control (reentrant within a hold). */
+async function anchoredServerSigningTrust(config: DeviceConfig) {
+  const hostScope = currentBootstrapHostScope();
+  let enrollment: Awaited<ReturnType<typeof loadDeviceEnrollmentAnchor>>;
+  try { enrollment = await loadDeviceEnrollmentAnchor({ config, hostScope, readOnly: true }); }
+  catch (error) {
+    if ((error as Error | undefined)?.message
+      !== 'Device configuration does not match the secure enrollment anchor. Run dharma login again.') throw error;
+    // An interrupted keyset install leaves the anchor, its write-ahead record, one keyset ahead of device.json.
+    // This check runs before session open, which completes that install, so complete it here the same way.
+    // The recovery verifies the keyset and refuses a pin that differs from the anchor.
+    const recovered = await recoverDeviceEnrollmentConsistency({ configPath: configPath(), hostScope });
+    if (recovered.serverPublicKeyEd25519 !== config.serverPublicKeyEd25519) throw error;
+    enrollment = await loadDeviceEnrollmentAnchor({ config: recovered, hostScope, readOnly: true });
+  }
+  return { serverPublicKeyEd25519: enrollment.serverPublicKeyEd25519, serverSigningKeyset: enrollment.serverSigningKeyset };
+}
+
 async function enrolledDeviceIdentity(config: DeviceConfig, store?: SecureSecretStore) {
   const hostScope = currentBootstrapHostScope();
   return loadDeviceIdentity({config, store, hostScope});
@@ -6784,23 +6825,45 @@ async function refreshRunningRelayWorkspacePolicy(input: { fabric: AgentFabricCl
 
 async function loadVerifiedWorkspacePolicy(path: string, workspaceId?: string) {
   const policy = await loadOrganizationPolicy(path);
-  if (policy.evidence.automaticDisclosure?.mode !== 'customer_authorized_content') return policy;
+  const authorization = policy.serverAuthorization;
+  // The signed grant decides too: a file relabelled no-content still holds a content grant to the expiry check.
+  const content = policy.evidence.automaticDisclosure?.mode === 'customer_authorized_content'
+    || authorization?.policy?.evidence?.automaticDisclosure?.mode === 'customer_authorized_content';
+  const authorizedWorkspaceId = workspaceId || authorization?.workspaceId;
+  if (!content && !authorization) {
+    // Local operator configuration with no server-derived field: the workspace was never registered or
+    // the server returned no authorization. A workspace that accepted one keeps a replay record, so a
+    // file whose authorization was removed fails closed instead of loading as local configuration.
+    if (authorizedWorkspaceId && await pathExistsOrThrow(workspaceAuthorizationStatePath(authorizedWorkspaceId))) {
+      throw new Error('Workspace policy lost its server authorization. Run dharma workspace sync again.');
+    }
+    return policy;
+  }
   const config = await readDeviceConfig();
-  const authorizedWorkspaceId = workspaceId || policy.serverAuthorization?.workspaceId;
   const registered = authorizedWorkspaceId
     ? (await registry()).some((item) => item.workspaceId === authorizedWorkspaceId && item.organizationId === policy.organizationId)
     : false;
   if (!config || policy.organizationId !== config.organizationId || !authorizedWorkspaceId || !registered) {
-    throw new Error('Content policy does not match an enrolled organization and workspace.');
+    throw new Error(content ? 'Content policy does not match an enrolled organization and workspace.'
+      : 'Workspace policy does not match an enrolled organization and workspace.');
   }
-  const verified = applyServerEvidencePolicy(
-    { ...structuredClone(policy), evidence: { ...structuredClone(policy.evidence), automaticDisclosure: { mode: 'local_analysis' } }, serverAuthorization: undefined },
-    policy.serverAuthorization,
-    config.serverPublicKeyEd25519,
-    config.organizationId,
-    authorizedWorkspaceId,
-  );
-  await assertWorkspaceAuthorizationCurrent(authorizedWorkspaceId, verified.serverAuthorization!);
+  const base: OrganizationPolicy = { ...structuredClone(policy),
+    evidence: { ...structuredClone(policy.evidence), automaticDisclosure: { mode: 'local_analysis' } }, serverAuthorization: undefined };
+  let verified: OrganizationPolicy;
+  if (content) {
+    verified = applyServerEvidencePolicy(base, authorization, config.serverPublicKeyEd25519, config.organizationId, authorizedWorkspaceId);
+    await assertWorkspaceAuthorizationCurrent(authorizedWorkspaceId, verified.serverAuthorization!);
+  } else {
+    // A no-content authorization is verified too, and its signed fields replace the file's. One that has
+    // expired still loads, as before, so local commands keep working offline: it grants no disclosure,
+    // and a content grant always needs a current authorization.
+    const expiresAt = Date.parse(String(authorization!.expiresAt));
+    const at = Number.isFinite(expiresAt) && expiresAt <= Date.now() ? new Date(expiresAt - 1) : new Date();
+    verified = applyServerEvidencePolicy(base, authorization, config.serverPublicKeyEd25519, config.organizationId,
+      authorizedWorkspaceId, at);
+  }
+  // The pin used above is device.json's; nothing verified is returned unless the secure-store anchor holds it.
+  await anchoredServerSigningTrust(config);
   return verified;
 }
 
@@ -8202,12 +8265,34 @@ async function executeOneTask(
     });
     return { ok: false, taskId: task.taskId, code: 'knowledge_only_task_denied' };
   }
+  // Registered commands run only inside an operating-system sandbox. Before policy sync, locks,
+  // `started` or skill hashing, a task that names them needs network `deny` (checked first) and
+  // a usable sandbox from a live probe of this host. Otherwise it gets one terminal `failed`
+  // event with the reason and the relay loop keeps running. The runner checks the same again.
+  let registeredCommandSandbox: RegisteredCommandSandbox | undefined;
+  if (taskNamesRegisteredCommands(task)) {
+    const sandbox = task.authority.network === 'deny'
+      ? await detectRegisteredCommandSandbox({ relayStateDirectory: resolve(dharmaHome(), 'relay') })
+      : undefined;
+    const admission = registeredCommandAdmission(task, sandbox);
+    if (!admission.admitted) {
+      await fabric.postTaskEvent(task.taskId, 'failed', {
+        phase: 'preflight', code: REGISTERED_COMMANDS_REFUSED, reason: admission.reason,
+      });
+      return { ok: false, taskId: task.taskId, code: REGISTERED_COMMANDS_REFUSED, reason: admission.reason };
+    }
+    registeredCommandSandbox = sandbox;
+  }
   const taskPolicy = await refreshVerifiedWorkspacePolicyForTransmission(
     resolve(workspace.path, '.dharma', 'approved-policy.json'),
     workspace.workspaceId,
     fabric,
   );
   assertTaskWorkspacePolicy({ task, workspace, policy: taskPolicy });
+  // The registered commands this task may run are read here, once, before locks, `started` and
+  // the provider. The runner resolves commands only from this frozen copy. The provider runs
+  // unsandboxed and may rewrite the approved policy file; nothing reads it again for this task.
+  const commandPolicy = snapshotRegisteredCommandPolicy(task, taskPolicy);
   if (await relayProviderUnsafePath(task.target.provider)) {
     await fabric.postTaskEvent(task.taskId, 'failed', { phase: 'preflight', code: PROVIDER_UNSAFE_PATH });
     return { ok: false, taskId: task.taskId, code: PROVIDER_UNSAFE_PATH };
@@ -8223,9 +8308,10 @@ async function executeOneTask(
   try {
   return await withWorkspaceSkillActivationLock(task.workspaceId, task.target.provider, async () => {
   if (task.target.deviceId !== config.deviceId) throw new Error('Task target does not match this enrolled device.');
-  const serverPublicKey = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: config.serverPublicKeyEd25519 }, format: 'jwk' });
-  const serverPublicKeyResolver = config.serverSigningKeyset
-    ? createActionDecisionPublicKeyResolver(config.serverSigningKeyset)
+  const serverTrust = await anchoredServerSigningTrust(config);
+  const serverPublicKey = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: serverTrust.serverPublicKeyEd25519 }, format: 'jwk' });
+  const serverPublicKeyResolver = serverTrust.serverSigningKeyset
+    ? createActionDecisionPublicKeyResolver(serverTrust.serverSigningKeyset)
     : undefined;
   const activeSkill = await activeSkillAuthorization(
     task.target.provider, task.workspaceId, String(workspace.repositoryAgentId || ''), config,
@@ -8266,6 +8352,8 @@ async function executeOneTask(
       } } : {}),
       requiredSkillFiles,
       ...(serverPublicKeyResolver ? { serverPublicKeyResolver } : {}),
+      ...(registeredCommandSandbox ? { registeredCommandSandbox } : {}),
+      commandPolicy,
       receiptStore: new FileTaskReceiptStore(resolve(dharmaHome(), 'relay', 'receipts')),
       ...(task.actionDecision ? {
         actionDecisions: {
@@ -8284,6 +8372,8 @@ async function executeOneTask(
     response: taskResponsePreview(receipt),
     commandResults: receipt.commandResults.map(({ commandId, exitCode, signal, timedOut, stdoutSha256, stderrSha256 }) => ({ commandId, exitCode, signal, timedOut, stdoutSha256, stderrSha256 })),
     startedAt: receipt.startedAt, completedAt: receipt.completedAt,
+    // The sandbox the task was admitted with, as the receipt records it (revision 2 receipts only).
+    ...(receipt.commandSandbox ? { commandSandbox: receipt.commandSandbox } : {}),
   };
   const collectedAt = receipt.completedAt;
   const prepared = receipt.status === 'completed' && task.skillBundle
@@ -9906,7 +9996,9 @@ async function currentSessionOpenFailure() {
     const current = currentRepositoryRelayFailure({ receipt: await read(resolve(repository, 'last-failure.json')),
       organizationId: String(config?.organizationId), deviceId: String(config?.deviceId), workspaceId, pid,
       relayPidMtimeMs: pidState?.mtimeMs ?? null, relayPidCtimeMs: pidState?.ctimeMs ?? null, lastSuccessfulPollAt: null });
-    if (current?.stage === 'session_open' && (!failure || Date.parse(String(current.at)) > Date.parse(String(failure.at)))) {
+    // The workspace policy check before session open reads the same enrollment anchor; only its known codes count here.
+    const opening = current?.stage === 'session_open' || (current?.stage === 'policy_verification' && Boolean(current.failureCode));
+    if (current && opening && (!failure || Date.parse(String(current.at)) > Date.parse(String(failure.at)))) {
       failure = current;
     }
   }
@@ -9969,6 +10061,10 @@ async function relayStart(flags: Map<string, string | boolean>,
   await loadVerifiedWorkspacePolicyUnlessReplayAhead(anchor, selected.workspaceId);
   const release = await acquireRelayProcessLease();
   startup.leased = true;
+  // One start line that says whether this host can run registered commands. Each task that
+  // names them is probed again before it runs; this line is for the operator only.
+  process.stderr.write(`${registeredCommandSandboxLogLine(
+    await detectRegisteredCommandSandbox({ relayStateDirectory: resolve(dharmaHome(), 'relay') }))}\n`);
   const controller = new AbortController();
   const stop = () => controller.abort();
   process.once('SIGINT', stop);
@@ -10573,6 +10669,15 @@ export async function run(argv: string[]): Promise<Output> {
     try { return { ok: true, ...await runOwnedContainerEntrypoint({ home: dharmaHome(), signal: controller.signal }) }; }
     finally { process.removeListener('SIGTERM', stop); process.removeListener('SIGINT', stop); }
   }
+  // Before help and version: the command takes only --json, so --help and --version are refused (docs/22).
+  if (command === 'relay' && subcommand === 'sandbox') {
+    if (positional[2] !== 'status') throw new Error('Use dharma relay sandbox status [--json].');
+    // Read-only: the relay's own probe, once, on the relay state directory; no enrollment is read.
+    assertRelaySandboxStatusOptions(positional, flags, repeated);
+    const status = await readRelaySandboxStatus({ relayStateDirectory: resolve(dharmaHome(), 'relay'),
+      probe: detectRegisteredCommandSandbox });
+    return flags.has('json') ? status : formatRelaySandboxStatus(status);
+  }
   if (flags.has('help') || command === 'help') return USAGE;
   if (flags.has('version') || command === 'version') return { version: VERSION };
   if(command==='signing-recovery'){
@@ -10843,9 +10948,11 @@ export async function run(argv: string[]): Promise<Output> {
     const lastSuccessfulPollAt = acknowledgedWorkspace && typeof lastPoll?.at === 'string' ? lastPoll.at : null;
     const pollAge = lastSuccessfulPollAt ? Date.now() - Date.parse(lastSuccessfulPollAt) : NaN;
     const sessionOpenFailure = relay === 'running' ? await currentSessionOpenFailure() : null;
-    const lastFailure = sessionOpenFailure ?? (relay !== 'running' && supervisor === 'running'
+    const childFailure = !sessionOpenFailure && relay !== 'running' && supervisor === 'running'
       ? currentRelayChildFailure(await readFile(relayChildFailurePath(), 'utf8')
-        .then(value => JSON.parse(value) as unknown).catch(() => null), supervisorPid) : null);
+        .then(value => JSON.parse(value) as unknown).catch(() => null), supervisorPid) : null;
+    const childRemedy = childFailure ? await relayOpenFailureRemedyForHost(childFailure.code) : undefined;
+    const lastFailure = sessionOpenFailure ?? (childFailure ? { ...childFailure, ...(childRemedy ? { remedy: childRemedy } : {}) } : null);
     // #514: a later success hides lastFailure, so name each workspace that failed in the last 24 hours.
     const failureHistories = relay === 'running' ? await currentRepositoryRelayFailureHistories()
       : new Map<string, RepositoryRelayFailureHistory>();
