@@ -171,7 +171,7 @@ server uses standard MCP OAuth with dynamic client registration and PKCE, so no
 API key is needed. Validate changes with
 `claude plugin validate --profile directory --strict plugins/claude/dharma-agent-fabric`.
 
-Grok support is a preview, not GA. The same plugin (version 1.0.10) installs in the Grok CLI:
+Grok support is a preview, not GA. The same plugin (version 1.0.11) installs in the Grok CLI:
 
 ```bash
 grok plugin marketplace add dharma-ai-labs/dharma-agent-fabric
@@ -213,7 +213,9 @@ concurrent device connections, 10,000 relayed request envelopes, and a
 - only registered workspaces are eligible;
 - secrets, credentials, private keys, excluded paths, and unrelated sessions
   are removed before capsule creation;
-- remote tasks use isolated worktrees and registered commands;
+- remote tasks use isolated worktrees; a task that names registered commands
+  is refused with `registered_commands_refused` unless the local relay can run
+  them inside a usable operating-system command sandbox;
 - installed Skills are immutable signed bundles, never mutable branch heads;
 - merge, deploy, secret, and destructive authority are denied by default.
 

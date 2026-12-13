@@ -23,13 +23,13 @@ const read = (path: string) => readFileSync(join(root, path), 'utf8');
 const json = (path: string) => JSON.parse(read(path)) as Record<string, unknown>;
 const PREVIEW = 'plugins/claude/dharma-agent-fabric-preview';
 
-test('the marketplace lists only the stable 1.0.10 entry; the 1.0.7-preview folder stays unlisted', () => {
+test('the marketplace lists only the stable 1.0.11 entry; the 1.0.7-preview folder stays unlisted', () => {
   const plugins = json('.claude-plugin/marketplace.json').plugins as Array<Record<string, unknown>>;
   assert.equal(plugins.length, 1);
   const stable = plugins.find(item => item.name === 'dharma-agent-fabric')!;
-  assert.equal(stable.version, '1.0.10');
+  assert.equal(stable.version, '1.0.11');
   assert.equal(stable.source, './plugins/claude/dharma-agent-fabric');
-  assert.equal(json('plugins/claude/dharma-agent-fabric/.claude-plugin/plugin.json').version, '1.0.10');
+  assert.equal(json('plugins/claude/dharma-agent-fabric/.claude-plugin/plugin.json').version, '1.0.11');
   assert.equal(existsSync(join(root, 'plugins/claude/dharma-agent-fabric/hooks')), false, 'the stable plugin gets no hooks');
   // The preview listing waits for the SessionStart hook fix; it returns with a version bump.
   assert.equal(plugins.some(item => item.name === 'dharma-agent-fabric-preview' || item.source === `./${PREVIEW}`), false);

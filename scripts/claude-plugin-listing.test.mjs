@@ -10,7 +10,7 @@ const repository = resolve(import.meta.dirname, '..');
 const read = path => readFileSync(resolve(repository, path), 'utf8').replace(/\r\n/g, '\n');
 const json = path => JSON.parse(read(path));
 const PLUGIN = 'plugins/claude/dharma-agent-fabric';
-const VERSION = '1.0.10';
+const VERSION = '1.0.11';
 const MAINTAINER_GUIDE = 'docs/engineering/claude-plugin-maintainers.md';
 const manifest = () => json(`${PLUGIN}/.claude-plugin/plugin.json`);
 const entry = () => json('.claude-plugin/marketplace.json').plugins.find(item => item.name === 'dharma-agent-fabric');
@@ -19,10 +19,10 @@ const codex = () => json('plugins/dharma-agent-fabric/.codex-plugin/plugin.json'
 const readme = () => read(`${PLUGIN}/README.md`);
 const sections = text => Object.fromEntries(text.split(/^## /m).slice(1).map(part => [part.split('\n')[0], part]));
 
-test('the Claude listing is release 1.0.10 in plugin.json, the marketplace entry and the root README', () => {
+test('the Claude listing is release 1.0.11 in plugin.json, the marketplace entry and the root README', () => {
   assert.equal(manifest().version, VERSION);
   assert.equal(entry().version, VERSION);
-  assert.match(read('README.md'), /The same plugin \(version 1\.0\.10\) installs in the Grok CLI/);
+  assert.match(read('README.md'), /The same plugin \(version 1\.0\.11\) installs in the Grok CLI/);
 });
 
 test('display name and short description match the approved Codex and OpenAI listing', () => {
@@ -90,5 +90,5 @@ test('maintainer text lives in the maintainer guide, not in the listing', () => 
   const guide = read(MAINTAINER_GUIDE);
   assert.match(guide, /^## Source parity$/m);
   assert.match(guide, /npm run plugin:skills:check/);
-  assert.match(guide, /Claude\/Grok `1\.0\.10`; Codex remains `0\.1\.1`/);
+  assert.match(guide, /Claude\/Grok `1\.0\.11`; Codex is `0\.1\.2`/);
 });

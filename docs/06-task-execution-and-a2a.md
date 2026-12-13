@@ -64,11 +64,12 @@ A standard remote task may:
 - read the registered repository;
 - create an isolated Git worktree;
 - modify approved repository paths;
-- run approved repository commands;
 - use the selected local provider's existing authentication;
 - commit changes;
 - push a task branch to an approved remote;
 - produce evidence and artifacts.
+
+Running approved repository commands is not active in this release. Until command isolation exists, a task that names registered commands is refused with `registered_commands_refused` (see step 9 of the worktree lifecycle).
 
 It may not by default:
 
@@ -93,7 +94,7 @@ It may not by default:
 6. Record base commit, worktree path, provider version, policy revision, and skill bundle.
 7. Start the provider through its task adapter.
 8. Stream normalized events and bounded progress.
-9. Run acceptance commands after the provider stops.
+9. Run acceptance commands after the provider stops. Until command isolation exists, the task runner refuses any task that names registered commands (`authority.commands` or `acceptance.commands`) before step 1, with the code `registered_commands_refused`. The local relay applies the same check right after it polls the task: it posts one terminal `failed` event with `{phase: 'preflight', code: 'registered_commands_refused'}`, never posts `started`, and keeps polling.
 10. Commit only when policy and task require it.
 11. Push only the task branch.
 12. Preserve or delete the worktree according to result and retention policy.
@@ -127,6 +128,8 @@ export DHARMA_CLAUDE_MODEL=claude-sonnet-5
 `DHARMA_CLAUDE_MODEL` is passed as a single validated `claude --model` argument and is included in the execution setup rather than inferred from a mutable Claude default. Provider credentials remain local to the device.
 
 ## Command policy
+
+Not active in this release. Until command isolation exists, the task runner and the local relay refuse any task that names registered commands, with the code `registered_commands_refused`, so no registered or acceptance command runs. This section describes the command path that the isolation work will re-enable.
 
 A task does not receive unrestricted shell text. It receives one of:
 

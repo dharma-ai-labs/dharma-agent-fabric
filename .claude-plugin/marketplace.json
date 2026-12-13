@@ -15,7 +15,7 @@
       "displayName": "Dharma Agent Fabric",
       "source": "./plugins/claude/dharma-agent-fabric",
       "description": "Your agents, learning together. Connect Claude to your Dharma Agent Fabric organization. Read your agents, devices, tasks, evidence, evaluations and signed skills, and, with your confirmation, dispatch tasks, run analyses and, as an admin, manage signed skill rollouts.",
-      "version": "1.0.10",
+      "version": "1.0.11",
       "author": {
         "name": "Dharma AI Labs, Inc",
         "email": "nikita@dharma-ai.io"
