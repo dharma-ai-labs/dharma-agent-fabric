@@ -56,6 +56,7 @@ import {
 export {
   PROBE_CHECKS,
   SANDBOX_FIX,
+  SANDBOX_FIX_APPARMOR_USERNS,
   SANDBOX_HOME,
   SANDBOX_POLICY_VERSION,
   parseSandboxStatus,

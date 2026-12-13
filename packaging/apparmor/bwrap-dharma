@@ -1,0 +1,40 @@
+# Dharma Agent Fabric command sandbox, for hosts where kernel.apparmor_restrict_unprivileged_userns=1
+# (Ubuntu 23.10 and later) and no other AppArmor profile covers /usr/bin/bwrap.
+# Any local user or program can run bubblewrap. bubblewrap may create user namespaces and use
+# capabilities inside them to set up its sandbox. Every program it starts runs under
+# bwrap-dharma-child, stacked on bwrap-dharma: it has no capabilities and cannot create user
+# namespaces, even when bubblewrap is asked to keep capabilities. Modelled on AppArmor's
+# bwrap-userns-restrict profile.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap-dharma /usr/bin/bwrap flags=(attach_disconnected,mediate_deleted) {
+  allow capability,
+  allow file rwlkm /{**,},
+  allow network,
+  allow unix,
+  allow ptrace,
+  allow signal,
+  allow mqueue,
+  allow io_uring,
+  allow userns,
+  allow mount,
+  allow umount,
+  allow pivot_root,
+  allow dbus,
+  allow pix /** -> &bwrap-dharma//&bwrap-dharma-child,
+}
+
+profile bwrap-dharma-child flags=(attach_disconnected,mediate_deleted) {
+  allow file rwlkm /{**,},
+  allow network,
+  allow unix,
+  allow ptrace,
+  allow signal,
+  allow mqueue,
+  allow io_uring,
+  allow dbus,
+  allow pix /** -> &bwrap-dharma-child,
+  audit deny capability,
+}

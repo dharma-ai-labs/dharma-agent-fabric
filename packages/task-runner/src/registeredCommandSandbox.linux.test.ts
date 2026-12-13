@@ -388,6 +388,29 @@ if (!expectation) {
     assert.equal(spawnSync('git', argv, { cwd, windowsHide: true }).status, 0, argv.join(' '));
   }
 
+  // Git 2.41 or later reads attributes from the starting commit, so a task-written .gitattributes
+  // is never consulted and the task completes. An older Git (stock Ubuntu 22.04 has 2.34) cannot,
+  // so the relay fails the task closed with relay_git_isolation_failed (attributes_changed). Either
+  // way relay Git starts no filter. Read once from the Git this host's relay uses.
+  const HOST_GIT_VERSION = spawnSync('git', ['version'], { windowsHide: true, encoding: 'utf8' }).stdout.trim();
+  const HOST_GIT_READS_ATTRIBUTE_SOURCE = (() => {
+    const match = /^git version (\d+)\.(\d+)/.exec(HOST_GIT_VERSION);
+    const major = Number(match?.[1] ?? 0);
+    const minor = Number(match?.[2] ?? 0);
+    return major > 2 || (major === 2 && minor >= 41);
+  })();
+
+  function assertAttributesOutcome(t: TestContext, receipt: Awaited<ReturnType<typeof runWritingTask>>) {
+    const results = JSON.stringify(receipt.commandResults.map(({ commandId, stderr }) => ({ commandId, stderr })));
+    t.diagnostic(`${HOST_GIT_VERSION}: expecting ${HOST_GIT_READS_ATTRIBUTE_SOURCE ? 'completed' : 'failed closed'}`);
+    if (HOST_GIT_READS_ATTRIBUTE_SOURCE) {
+      assert.equal(receipt.status, 'completed', results);
+      return;
+    }
+    assert.equal(receipt.status, 'failed', results);
+    assert.match(receipt.commandResults.at(-1)?.stderr || '', /^relay_git_isolation_failed: The task changed a \.gitattributes file, and this Git cannot read attributes from the starting commit \(Git 2\.41 or later can\)\./, results);
+  }
+
   test('relay Git ignores a global Git configuration whose filter a task-written .gitattributes names', async (t) => {
     const sandbox = await probe(t);
     const fixture = await repository(t);
@@ -404,7 +427,7 @@ if (!expectation) {
       { path: 'reports/.keep', content: 'changed by the command\n' },
     ]);
     assert.equal(await exists(filter.canary), false, 'relay Git ran a filter from the global configuration');
-    assert.equal(receipt.status, 'completed', JSON.stringify(receipt.commandResults.map(({ commandId, stderr }) => ({ commandId, stderr }))));
+    assertAttributesOutcome(t, receipt);
   });
 
   test('relay Git does not start a repository-configured filter that a task-written .gitattributes assigns', async (t) => {
@@ -418,7 +441,7 @@ if (!expectation) {
       { path: 'reports/.keep', content: 'changed by the command\n' },
     ]);
     assert.equal(await exists(filter.canary), false, 'relay Git ran a filter that the task assigned');
-    assert.equal(receipt.status, 'completed', JSON.stringify(receipt.commandResults.map(({ commandId, stderr }) => ({ commandId, stderr }))));
+    assertAttributesOutcome(t, receipt);
   });
 
   test('relay Git does not run a hook the task wrote into the repository hooks path', async (t) => {

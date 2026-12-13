@@ -6,6 +6,7 @@ import test, { type TestContext } from 'node:test';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import { SANDBOX_FIX, type RegisteredCommandSandbox, type SandboxRefusalReason } from '@dharma-ai-labs/agent-fabric-task-runner';
 import { commandExitCode, parseCliOptions, run } from './index.js';
+import { printsGlobalUsage } from './usage.js';
 import {
   HOST_SANDBOX_REFUSAL_REASONS,
   RELAY_SANDBOX_STATUS_SCHEMA,
@@ -131,8 +132,6 @@ test('the exit code is 1 for anything that is not a usable status', () => {
     { schema: RELAY_SANDBOX_STATUS_SCHEMA, usable: 'true' }]) {
     assert.equal(relaySandboxStatusExitCode(value), 1, JSON.stringify(value));
   }
-  // Help and version keep exit code 0.
-  assert.equal(commandExitCode([...COMMAND, '--help'], 'usage'), 0);
 });
 
 test('the command is read-only: the folders it had to create for the probe are removed and existing ones are kept', async (t) => {
@@ -183,6 +182,25 @@ test('the command takes only --json; any other option or argument is refused bef
     [...COMMAND, '--json', '--json'], [...COMMAND, '--policy', 'approved-policy.json'], [...COMMAND, '--fix']]) {
     assert.throws(() => accept(args), /relay_sandbox_status_options_invalid/, args.join(' '));
   }
+});
+
+// docs/22: the command accepts only --json and refuses any other option before probing. --help,
+// -h and --version are options too: they get the typed options error (exit 2), never the general
+// CLI usage, from the entry point and from run().
+test('help and version options are refused with the typed options error, not the general usage', async () => {
+  for (const option of ['--help', '-h', '--version']) {
+    const args = [...COMMAND, option];
+    assert.equal(printsGlobalUsage(args), false, args.join(' '));
+    await assert.rejects(run(args), /^Error: relay_sandbox_status_options_invalid: use dharma relay sandbox status \[--json\]/, args.join(' '));
+    await assert.rejects(run([...COMMAND, '--json', option]), /relay_sandbox_status_options_invalid/, `${args.join(' ')} --json`);
+  }
+  await assert.rejects(run(['relay', 'sandbox', '--help']), /Use dharma relay sandbox status/);
+  assert.equal(printsGlobalUsage(['relay', 'sandbox', '--help']), false);
+  // Everywhere else --help and -h still print the general usage.
+  for (const args of [['--help'], ['-h'], ['relay', 'probe', '--help'], ['status', '-h']]) {
+    assert.equal(printsGlobalUsage(args), true, args.join(' '));
+  }
+  assert.equal(printsGlobalUsage(COMMAND), false);
 });
 
 test('the CLI routes relay sandbox status to this command and refuses unknown sandbox subcommands', async () => {

@@ -154,6 +154,18 @@ jobs:
           /usr/bin/bwrap --version
           echo "apparmor_restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
 
+      # The runner image adds a newer Git from the git-core PPA; stock Ubuntu 22.04 has Git 2.34.
+      # The sandbox steps use the distribution's Git (the newest version not from a PPA), so the
+      # job proves a stock host: on Git older than 2.41 a task that writes a .gitattributes file
+      # fails closed. The build above keeps the image's Git.
+      - name: Use the distribution Git
+        shell: bash
+        run: |
+          distro=$(apt-cache madison git | awk -F'|' '$3 !~ /launchpadcontent/ && !found { gsub(/ /, "", $2); print $2; found = 1 }')
+          test -n "$distro"
+          sudo apt-get install -y --no-install-recommends --allow-downgrades "git=$distro" "git-man=$distro"
+          git --version | grep -E '^git version 2\.34\.'
+
       - name: Run real-sandbox tests
         env:
           DHARMA_SANDBOX_EXPECT: usable
@@ -185,3 +197,105 @@ jobs:
           node -e "const s = JSON.parse(require('node:fs').readFileSync(process.argv[1], 'utf8')); if (s.usable !== false || s.reason !== 'user_namespaces_unavailable') process.exit(1)" "$RUNNER_TEMP/sandbox-refused.json"
           test ! -e "$home"
           sudo sysctl -w user.max_user_namespaces="$original"
+
+  # Stock Ubuntu 24.04 sets kernel.apparmor_restrict_unprivileged_userns=1 and has no AppArmor
+  # profile for bubblewrap, so the sandbox is refused there (bubblewrap cannot set up its
+  # namespaces). The ubuntu-latest image (26.04) ships a profile for bubblewrap, so it does not
+  # show this. This job sets the restriction itself, so it does not depend on the image default,
+  # proves the typed refusal and its fix line, installs the
+  # documented profile packaging/apparmor/bwrap-dharma exactly as the customer guide says, with the
+  # restriction still on, proves that programs bubblewrap starts get no capabilities and no user
+  # namespaces, and proves the sandbox usable with the full real-sandbox file.
+  sandbox-ubuntu-2404-restricted:
+    name: Command sandbox (ubuntu-24.04 restricted)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Use Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.22.0
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Build packages
+        run: npm run build
+
+      - name: Prepare command sandbox
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          /usr/bin/bwrap --version
+          echo "apparmor_restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
+
+      - name: Restrict user namespaces through AppArmor
+        shell: bash
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
+          sudo aa-status | grep -E 'unprivileged_userns|bwrap' || echo "no unprivileged_userns or bwrap profile listed"
+
+      # The operator command must refuse with exit code 1, the typed reason, the AppArmor setting in
+      # the detail and the profile in the fix, and leave no Dharma home behind.
+      - name: Prove the restricted host refuses
+        shell: bash
+        run: |
+          home="$RUNNER_TEMP/dharma-home-restricted"
+          code=0
+          DHARMA_HOME="$home" node packages/cli/dist/bin.js relay sandbox status --json > "$RUNNER_TEMP/sandbox-restricted.json" || code=$?
+          cat "$RUNNER_TEMP/sandbox-restricted.json"
+          test "$code" = 1
+          node -e "const s = JSON.parse(require('node:fs').readFileSync(process.argv[1], 'utf8')); if (s.usable !== false || s.reason !== 'user_namespaces_unavailable' || !s.detail.includes('apparmor_restrict_unprivileged_userns=1') || !s.fix.includes('/etc/apparmor.d/bwrap-dharma')) process.exit(1)" "$RUNNER_TEMP/sandbox-restricted.json"
+          test ! -e "$home"
+
+      # Exactly the documented commands, with the repository file the customer guide prints.
+      - name: Install the documented AppArmor profile
+        shell: bash
+        run: |
+          sudo install -o root -g root -m 0644 packaging/apparmor/bwrap-dharma /etc/apparmor.d/bwrap-dharma
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap-dharma
+          test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
+
+      # Any local user can run bubblewrap, so the profile must not hand its user namespaces on. A
+      # program bubblewrap starts, even one that asks for every capability (--cap-add ALL as uid 0),
+      # may use no capability and may not create a user namespace of its own. Each check first
+      # proves the program started, so a bubblewrap failure cannot pass for a denial.
+      - name: Prove programs bubblewrap starts stay restricted
+        shell: bash
+        run: |
+          code=0
+          out=$(/usr/bin/bwrap --unshare-user --unshare-uts --uid 0 --cap-add ALL --ro-bind / / sh -c 'echo started; if hostname dharma-capability-check; then echo capability-used; fi' 2>&1) || code=$?
+          printf '%s\n' "$out"
+          sudo dmesg | awk '/apparmor=/' | tail -n 8
+          test "$code" = 0
+          grep -qx started <<<"$out"
+          if grep -q capability-used <<<"$out"; then exit 1; fi
+          code=0
+          out=$(/usr/bin/bwrap --unshare-user --ro-bind / / sh -c 'echo started; if unshare --user true; then echo userns-created; fi' 2>&1) || code=$?
+          printf '%s\n' "$out"
+          sudo dmesg | awk '/apparmor=/' | tail -n 8
+          test "$code" = 0
+          grep -qx started <<<"$out"
+          if grep -q userns-created <<<"$out"; then exit 1; fi
+
+      - name: Check the operator sandbox status
+        shell: bash
+        run: |
+          home="$RUNNER_TEMP/dharma-home-usable"
+          DHARMA_HOME="$home" node packages/cli/dist/bin.js relay sandbox status --json > "$RUNNER_TEMP/sandbox-usable.json"
+          cat "$RUNNER_TEMP/sandbox-usable.json"
+          node -e "const s = JSON.parse(require('node:fs').readFileSync(process.argv[1], 'utf8')); if (s.schema !== 'dharma.relay-sandbox-status/v1' || s.usable !== true) process.exit(1)" "$RUNNER_TEMP/sandbox-usable.json"
+          test ! -e "$home"
+
+      - name: Run real-sandbox tests
+        env:
+          DHARMA_SANDBOX_EXPECT: usable
+        run: node --test packages/task-runner/dist/registeredCommandSandbox.linux.test.js
