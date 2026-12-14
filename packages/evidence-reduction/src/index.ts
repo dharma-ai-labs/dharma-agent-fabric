@@ -382,6 +382,70 @@ function referencesExcludedCandidate(value: unknown, excluded: (candidate: strin
   return false;
 }
 
+// Provider records link a tool call to its result only through a call id. A result rarely names
+// the file it came from (`cat .env` output carries no path), so exclusion has to follow the link.
+const TOOL_LINK_KEYS = new Set(['callid', 'tooluseid', 'toolcallid', 'parenttooluseid', 'sourcetooluseid']);
+const TOOL_CALL_TYPES = /^(?:tool_use|server_tool_use|mcp_tool_use|function_call|custom_tool_call|local_shell_call|tool_call)$|_begin$/;
+const TOOL_OUTPUT_TYPES = /^(?:tool_result|function_call_output|custom_tool_call_output|local_shell_call_output|exec_command_output_delta|progress|bash_progress)$|_end$/;
+
+interface ToolLinks { ids: Set<string>; calls: Set<string>; output: boolean }
+
+function toolLinks(native: unknown, kind: string | undefined): ToolLinks {
+  const links: ToolLinks = { ids: new Set(), calls: new Set(), output: kind === 'tool_result' };
+  const pending: Array<{ value: unknown; depth: number }> = [{ value: native, depth: 0 }];
+  while (pending.length > 0) {
+    const { value, depth } = pending.pop()!;
+    if (depth > 64 || !value || typeof value !== 'object') continue;
+    if (Array.isArray(value)) {
+      for (const item of value) pending.push({ value: item, depth: depth + 1 });
+      continue;
+    }
+    const node = value as Record<string, unknown>;
+    const type = typeof node.type === 'string' ? node.type.toLowerCase() : '';
+    const output = TOOL_OUTPUT_TYPES.test(type);
+    const call = !output && TOOL_CALL_TYPES.test(type);
+    if (output) links.output = true;
+    for (const [key, child] of Object.entries(node)) {
+      const linkKey = key.toLowerCase().replace(/[_-]/g, '');
+      if (typeof child === 'string' && child && (TOOL_LINK_KEYS.has(linkKey) || (call && linkKey === 'id'))) {
+        links.ids.add(child);
+        if (call) links.calls.add(child);
+      } else if (child && typeof child === 'object') {
+        pending.push({ value: child, depth: depth + 1 });
+      }
+    }
+  }
+  return links;
+}
+
+/**
+ * Which records must be omitted because of configured excluded paths, judged across the records
+ * together rather than one at a time: a record that names an excluded path, every record that
+ * shares a tool call id with one, and every tool result whose call is not among these records
+ * (its source cannot be qualified). Returns one flag per record.
+ */
+export function excludedToolRecords(
+  records: ReadonlyArray<{ native: unknown; kind?: string }>,
+  excludePaths: string[],
+): boolean[] {
+  const matcher = excludePathMatcher(excludePaths);
+  const direct = records.map((record) => referencesExcludedCandidate(record.native, matcher, '', 0));
+  // With nothing excluded there is no source to protect; only the direct check (depth bound) applies.
+  if (excludePaths.length === 0) return direct;
+  const links = records.map((record) => toolLinks(record.native, record.kind));
+  const excludedIds = new Set<string>();
+  const knownCalls = new Set<string>();
+  links.forEach((link, index) => {
+    if (direct[index]) link.ids.forEach((id) => excludedIds.add(id));
+    link.calls.forEach((id) => knownCalls.add(id));
+  });
+  return records.map((_, index) => {
+    const link = links[index]!;
+    if (direct[index] || [...link.ids].some((id) => excludedIds.has(id))) return true;
+    return link.output && ![...link.ids].some((id) => knownCalls.has(id));
+  });
+}
+
 const LOCAL_PATH_PATTERNS = [
   /\bfile:\/{2,3}(?:[^\s"'<>|,}\]]*[A-Za-z0-9_~@%+=/-])?/gi,
   /(?<![A-Za-z0-9_:/])\/(?:home|users|root|usr|srv|tmp|var|etc|opt|boot|dev|proc|sys|workspace|repo|mnt\/[a-z])(?:[\\/][^\s"'<>|,}\]]*|$)/gi,
@@ -922,9 +986,10 @@ export function buildTrajectoryCapsule(input: {
   let automaticInputBytes = 0;
   let automaticOutputBytes = 0;
   let eventPayloadBytes = 0;
+  const excludedRecords = excludedToolRecords(input.session.records, input.policy.evidence.excludePaths);
   for (const [index, record] of input.session.records.entries()) {
     const recordKind = normalizedReducedEventKind(record.kind);
-    const excludedPath = referencesExcludedPath(record.native, input.policy.evidence.excludePaths);
+    const excludedPath = excludedRecords[index]!;
     if (excludedPath) {
       stats.classes.add('configured_excluded_path');
       stats.excludedPaths += 1;

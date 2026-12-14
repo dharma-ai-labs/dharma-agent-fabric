@@ -13,7 +13,7 @@ import {
   validateTrustedServerSigningKeysetContract, verifyCanonicalObject, verifyInitialServerSigningKeyset,
   type ProviderCapability, type ProviderId, type TrustedServerSigningKeyset,
 } from '@dharma-ai-labs/agent-fabric-contracts';
-import { buildTrajectoryCapsule, captureContentRecord, containsDisallowedLocalPath, isCaptureContent, policyCaptureContent, redactValue, referencesExcludedPath, trajectoryCapsuleHash, trajectorySegmentSessionLink, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
+import { buildTrajectoryCapsule, captureContentRecord, containsDisallowedLocalPath, isCaptureContent, policyCaptureContent, redactValue, excludedToolRecords, trajectoryCapsuleHash, trajectorySegmentSessionLink, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import { assertPolicy, loadOrganizationPolicy, verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import { agyAdapter, claudeAdapter, codexAdapter, hermesAdapter, listProviderSessionFiles, providerAdapters, providerExecutionRecords, providerLaunch, providerProcessEnvironment, providerSessionId, sessionWorkspaceQualified, type ProviderSession } from '@dharma-ai-labs/agent-fabric-provider-adapters';
 import { assertSessionSegmentUploadAvailable, captureSessionSegments, relaySessionCaptureBlocked, relaySessionCaptureSettings, runRelaySessionCaptureTick, isDefinitiveSecretDisclosureRejection, sessionFailureDetail, type SessionSegmentCaptureReport, type SessionSegmentStore } from './sessionSegmentCapture.js';
@@ -7699,6 +7699,15 @@ export function evidenceExpansionContent(sourceRecords: unknown[], policy: Organ
   })).map((record) => JSON.stringify(record)).join('\n');
 }
 
+/**
+ * Whether a requested evidence range must be withheld for a configured excluded path. The records
+ * are judged together: a tool result is withheld with its excluded call, and a result whose call
+ * lies outside the range cannot be qualified and is withheld too.
+ */
+export function evidenceRangeExcluded(sourceRecords: unknown[], policy: OrganizationPolicy): boolean {
+  return excludedToolRecords(sourceRecords.map((native) => ({ native })), policy.evidence.excludePaths).some(Boolean);
+}
+
 async function processEvidenceRequest(
   fabric: AgentFabricClient,
   policy: Awaited<ReturnType<typeof loadOrganizationPolicy>>,
@@ -7805,7 +7814,7 @@ async function processEvidenceRequest(
           excluded.push({ contentId: selector.contentId, reasonCode: 'malformed_structured_content' });
           continue;
         }
-        if (referencesExcludedPath(sourceRecords, policy.evidence.excludePaths)) {
+        if (evidenceRangeExcluded(sourceRecords, policy)) {
           excluded.push({ contentId: selector.contentId, reasonCode: 'configured_excluded_path' });
           continue;
         }
