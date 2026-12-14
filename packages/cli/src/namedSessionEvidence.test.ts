@@ -295,3 +295,37 @@ test('normal relay drain admits scoped partial turns, resumes offline delivery, 
     } finally { if (previous === undefined) delete process.env.DHARMA_HOME; else process.env.DHARMA_HOME = previous; }
   });
 });
+
+test('a value read from an excluded path in one named turn is redacted where a later turn repeats it', async () => {
+  const { fileExcludedValueStore } = await import('./excludedValueStore.js');
+  const root = await mkdtemp(join(tmpdir(), 'named-evidence-excluded-values-'));
+  const turn = (base: ReturnType<typeof fixture>, startedAt: string, items: Array<Record<string, unknown>>) => {
+    const turnId = randomUUID();
+    const events = [
+      ...items.map((item) => ({ method: 'item/completed', params: { threadId: base.binding.sessionId, turnId, item } })),
+      { method: 'turn/completed', params: { threadId: base.binding.sessionId, turn: { id: turnId, status: 'completed', items: [] } } },
+    ].map((notification, sequence) => ({ sequence, receivedAt: startedAt, notification }));
+    return { ...base, capture: { ...base.capture, captureId: randomUUID(), workId: randomUUID(), providerTurnId: turnId,
+      startedAt, closedAt: startedAt, events, eventsHash: `sha256:${createHash('sha256').update(JSON.stringify(events)).digest('hex')}` } };
+  };
+  const base = fixture();
+  const reading = turn(base, new Date(Date.now() - 5_000).toISOString(), [
+    { id: 'command-env', type: 'commandExecution', command: 'cat .env', exitCode: 0,
+      aggregatedOutput: 'ACME_ROUTE_HINT=build-seven-internal-route' }]);
+  const repeating = turn(base, new Date(Date.now() - 1_000).toISOString(), [
+    { id: 'answer-2', type: 'agentMessage', phase: 'final_answer', text: 'The route is build-seven-internal-route.' }]);
+  const classesOf = async (store: ReturnType<typeof fileExcludedValueStore> | undefined) => {
+    let classes: string[] = [];
+    await withVault(async (vault) => {
+      await queueNamedSessionEvidence({ ...reading, vault, excludedValues: store });
+      await queueNamedSessionEvidence({ ...repeating, vault, excludedValues: store });
+      const later = (await vault.listPendingCapsuleSyncs()).map((item) => item.capsule as { sessionId: string;
+        redactionReceipt: { classes: string[] }; events: unknown[] }).find((capsule) => !JSON.stringify(capsule.events).includes('tool_'));
+      classes = later!.redactionReceipt.classes;
+    });
+    return classes;
+  };
+  assert.equal((await classesOf(undefined)).includes('configured_excluded_path'), false, 'without earlier turns the value is unknown');
+  assert.ok((await classesOf(fileExcludedValueStore(root))).includes('configured_excluded_path'),
+    'with them the later turn redacts it, and its raw content is never expanded');
+});

@@ -153,7 +153,7 @@ async function readLedger(path: string, expected: Pick<SegmentLedger, 'workspace
     if (error instanceof SyntaxError) throw new Error('session_segment_ledger_invalid');
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return { schema: 'dharma.session-segment-ledger/v1', ...expected, nextIndex: 0, nextOffset: 0, insideTurn: false,
-      previousEnd: null, anchor: null, segments: [] };
+      previousEnd: null, anchor: null, segments: [], excludedValueDigests: [] };
   }
   if (value?.schema !== 'dharma.session-segment-ledger/v1' || value.workspaceId !== expected.workspaceId
     || value.provider !== expected.provider || value.sessionId !== expected.sessionId
@@ -338,6 +338,23 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
       continue;
     }
     const idle = now().getTime() - source.mtimeMs >= idleMs;
+    // A ledger from before excluded values were kept: collect them once from what it already covers.
+    if (ledger.nextOffset > 0 && ledger.excludedValueDigests === undefined) {
+      try {
+        const digests = new Set<string>();
+        for await (const turn of readSessionTurns({ provider: input.provider, path: sourcePath, workspace: input.workspacePath,
+          maximumRecordBytes: input.maximumRecordBytes })) {
+          if (turn.startOffset >= ledger.nextOffset) break;
+          for (const digest of excludedValueDigests(turn.records, input.policy.evidence.excludePaths, input.workspaceId)) {
+            if (digests.size < MAXIMUM_EXCLUDED_VALUE_DIGESTS) digests.add(digest);
+          }
+        }
+        ledger.excludedValueDigests = [...digests];
+      } catch (error) {
+        fail(error);
+        continue;
+      }
+    }
 
     const build = (units: Unit[], index: number) => {
       const records = units.flatMap((unit) => unit.records);
@@ -423,10 +440,8 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
       ledger.segments.push({ index: ledger.nextIndex, trajectoryId: capsule.trajectoryId, capsuleHash: capsule.capsuleHash,
         startOffset: units[0]!.startOffset, endOffset });
       const read = excludedValueDigests(units.flatMap((unit) => unit.records), input.policy.evidence.excludePaths, input.workspaceId);
-      if (read.length > 0) {
-        // The newest are kept if a session reads more than the ledger holds.
-        ledger.excludedValueDigests = [...new Set([...(ledger.excludedValueDigests ?? []), ...read])].slice(-MAXIMUM_EXCLUDED_VALUE_DIGESTS);
-      }
+      // A session that reads more than the ledger holds keeps the first values it read.
+      ledger.excludedValueDigests = [...new Set([...(ledger.excludedValueDigests ?? []), ...read])].slice(0, MAXIMUM_EXCLUDED_VALUE_DIGESTS);
       const after = units.at(-1)!.after;
       ledger.nextIndex += 1;
       ledger.nextOffset = endOffset;

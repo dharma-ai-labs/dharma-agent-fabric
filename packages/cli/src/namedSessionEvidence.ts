@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { validateContract } from '@dharma-ai-labs/agent-fabric-contracts';
-import { buildTrajectoryCapsule, trajectoryCapsuleHash } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
+import { buildTrajectoryCapsule, excludedValueDigests, trajectoryCapsuleHash } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import type { LocalVault, ScopedLocalVault, LocalProviderSessionBinding } from '@dharma-ai-labs/agent-fabric-local-vault';
 import type { OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import { assertPolicy } from '@dharma-ai-labs/agent-fabric-policy';
@@ -9,6 +9,7 @@ import type { ProviderSession, SourceRecord } from '@dharma-ai-labs/agent-fabric
 import { stripProtectedNativeContent } from '@dharma-ai-labs/agent-fabric-provider-adapters';
 import type { CodexLocalWorkCapture } from '@dharma-ai-labs/agent-fabric-provider-adapters/experimental/codex-session';
 import { assertCodexWorkPrompt, codexWorkCaptureSchemaId } from '@dharma-ai-labs/agent-fabric-provider-adapters/experimental/codex-session';
+import type { ExcludedValueStore } from './excludedValueStore.js';
 
 export interface NamedSessionEvidenceReceipt {
   schema: 'dharma.named-session-evidence/v1';
@@ -78,6 +79,8 @@ export async function queueNamedSessionEvidence(input: {
   binding: Pick<LocalProviderSessionBinding, 'organizationId' | 'repositoryBindingId' | 'workspaceId' | 'deviceId'
     | 'endpointId' | 'membershipId' | 'provider' | 'bindingId' | 'sessionId' | 'workspaceRoot'>;
   policy: OrganizationPolicy;
+  /** Values read from excluded paths in earlier turns of the session, redacted where this turn repeats them. */
+  excludedValues?: ExcludedValueStore;
 }): Promise<NamedSessionEvidenceReceipt> {
   const { capture, binding, vault, policy } = input;
   const valid = await validateContract(join(import.meta.dirname, 'schemas'),
@@ -120,9 +123,12 @@ export async function queueNamedSessionEvidence(input: {
     coverage: 'partial', startedAt: capture.startedAt, endedAt: capture.closedAt };
   if (!session.records.length) return { ...base, state: 'unavailable', trajectoryId: null, capsuleHash: null,
     code: 'native_turn_unavailable' };
+  const sessionKey = `${binding.bindingId}:${binding.sessionId}`;
   const capsule = buildTrajectoryCapsule({ organizationId: binding.organizationId, deviceId: binding.deviceId,
     workspaceId: binding.workspaceId, session, policy, rawContentId: captureHash, rawBytes: raw.length,
-    rawKind: 'raw-provider-turn' });
+    rawKind: 'raw-provider-turn', excludedValueDigests: await input.excludedValues?.before(sessionKey, capture.startedAt) ?? [] });
+  await input.excludedValues?.record(sessionKey, { turnId: capture.providerTurnId, startedAt: capture.startedAt,
+    digests: excludedValueDigests(session.records, policy.evidence.excludePaths, binding.workspaceId) });
   capsule.coverage.missingFields = [...new Set([...capsule.coverage.missingFields.filter(field => field !== 'workspace_on_some_events'),
     capture.schema === 'dharma.codex-local-work-capture/v2' ? 'retained_context_unavailable' : 'turn_notifications_only',
     'executed_model_unreported', 'applied_skill_unverified', ...capture.limitations])];

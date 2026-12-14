@@ -338,14 +338,25 @@ function excludeRepresentative(pattern: string) {
   return { segments: path.split('/'), anywhere, directory };
 }
 
-// A shell glob segment as a regular expression. As in a shell, a wildcard does not match a leading dot.
+// A shell glob segment as a regular expression: `*`, `?`, `[...]` and `{a,b}`. As in a shell, a
+// wildcard does not match a leading dot.
 function globSegment(segment: string): RegExp {
   let source = '';
   for (let index = 0; index < segment.length; index += 1) {
     const char = segment[index]!;
-    if (char === '*') source += index === 0 ? '(?!\\.)[^/]*' : '[^/]*';
-    else if (char === '?') source += index === 0 ? '(?!\\.)[^/]' : '[^/]';
-    else source += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    const leading = index === 0 ? '(?!\\.)' : '';
+    if (char === '*') source += `${leading}[^/]*`;
+    else if (char === '?') source += `${leading}[^/]`;
+    else if (char === '[' && segment.indexOf(']', index + 2) > index) {
+      const end = segment.indexOf(']', index + 2);
+      const body = segment.slice(index + 1, end).replace(/^[!^]/, '^').replace(/\\/g, '\\\\');
+      source += `${leading}[${body}]`;
+      index = end;
+    } else if (char === '{' && segment.indexOf('}', index) > index) {
+      const end = segment.indexOf('}', index);
+      source += `(?:${segment.slice(index + 1, end).split(',').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`;
+      index = end;
+    } else source += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
   }
   return new RegExp(`^${source}$`, 'i');
 }
@@ -363,14 +374,19 @@ export function excludePathMatcher(excludePaths: readonly string[]): ExcludeMatc
     return compiled.some((matches) => matches(segments, candidate));
   }, {
     glob(candidate: string) {
-      const globs = candidate.split('/').filter(Boolean).map(globSegment);
-      if (globs.length === 0) return false;
+      const parts = candidate.split('/').filter(Boolean);
+      if (parts.length === 0) return false;
+      const globs = parts.map(globSegment);
+      // A last segment of wildcards only (`*`, `dir/*`) names every file, not an excluded one in
+      // particular; it counts only inside an excluded directory.
+      const unspecific = /^[*?]+$/.test(parts.at(-1)!);
       return representatives.some(({ segments, anywhere, directory }) => {
-        // The glob names the excluded path, a directory above it, or (for a directory pattern) a
-        // path inside it; for a pattern that applies anywhere, a file of the same name anywhere.
         const shared = Math.min(globs.length, segments.length);
         const prefix = globs.slice(0, shared).every((glob, index) => glob.test(segments[index]!));
-        if (prefix && (globs.length <= segments.length || directory)) return true;
+        // Inside an excluded directory, named by more than wildcards (`*/x` is any directory).
+        if (directory) return prefix && globs.length > segments.length && parts.slice(0, segments.length).every((part) => !/^[*?]+$/.test(part));
+        if (unspecific) return false;
+        if (prefix && globs.length === segments.length) return true;
         return anywhere && globs.at(-1)!.test(segments.at(-1)!);
       });
     },
@@ -388,9 +404,22 @@ export function referencesExcludedPath(value: unknown, excludePaths: string[], k
   return referencesExcludedCandidate(value, excludePathMatcher(excludePaths), key, depth);
 }
 
+// The unquoted words of a shell command that the shell expands as globs. Quoted words, and words
+// with `=` (an option value or an assignment), are not expanded.
+function shellGlobWords(command: string): string[] {
+  return [...command.matchAll(/"(?:[^"\\]|\\.)*"|'[^']*'|[^\s;|&<>()]+/g)]
+    .map((match) => match[0])
+    .filter((word) => !/^["']/.test(word) && !word.includes('=') && /[*?[{]/.test(word))
+    .map((word) => word.replace(/^\.\//, ''));
+}
+
 function referencesExcludedCandidate(value: unknown, excluded: ExcludeMatcher, key: string, depth: number): boolean {
   if (depth > 64) return true;
   if (typeof value === 'string') {
+    // A shell command, or a tool's file glob, that could name an excluded path counts as naming it.
+    const field = normalizedFieldName(key);
+    if (/(?:^|_)(?:command|cmd|chars)(?:$|_)/.test(field) && shellGlobWords(value).some((word) => excluded.glob(word))) return true;
+    if (/^(?:glob|include)$/.test(field) && /[*?[{]/.test(value) && excluded.glob(value.replace(/^\.\//, ''))) return true;
     if (/^[\[{]/.test(value.trim())) {
       let parsed: unknown;
       try { parsed = JSON.parse(value); } catch {}
@@ -407,12 +436,7 @@ function referencesExcludedCandidate(value: unknown, excluded: ExcludeMatcher, k
           .map((match) => match[1] || match[2] || match[3] || match[4])
           .filter((candidate): candidate is string => Boolean(candidate)),
       ];
-      // In a shell command, a glob that could name an excluded path counts as naming it.
-      const commandKey = /(?:^|_)(?:command|cmd|chars)(?:$|_)/i.test(normalizedKey);
-      if (candidates.some((candidate) => {
-        const path = candidate.replace(/^\.\//, '');
-        return excluded(path) || (commandKey && /[*?]/.test(path) && excluded.glob(path));
-      })) {
+      if (candidates.some((candidate) => excluded(candidate.replace(/^\.\//, '')))) {
         return true;
       }
     }
@@ -532,11 +556,18 @@ export function excludedToolRecords(
   records: ReadonlyArray<{ native: unknown; kind?: string }>,
   excludePaths: string[],
 ): Array<ToolRecordOmission | null> {
+  return correlateToolRecords(records, excludePaths).result;
+}
+
+function correlateToolRecords(
+  records: ReadonlyArray<{ native: unknown; kind?: string }>,
+  excludePaths: string[],
+): { result: Array<ToolRecordOmission | null>; links: ToolLinks[] | null } {
   const matcher = excludePathMatcher(excludePaths);
   const result: Array<ToolRecordOmission | null> = records.map((record) => (
     referencesExcludedCandidate(record.native, matcher, '', 0) ? 'configured_excluded_path' : null));
   // With nothing excluded there is no source to protect; only the direct check (depth bound) applies.
-  if (excludePaths.length === 0) return result;
+  if (excludePaths.length === 0) return { result, links: null };
   const links = records.map((record) => toolLinks(record.native, record.kind));
   const keysOf = (link: ToolLinks) => [
     ...[...link.ids].map((id) => `id:${id}`),
@@ -579,22 +610,25 @@ export function excludedToolRecords(
       || [...link.reads].some((handle) => !startedHandles.has(handle))) ? [index] : []);
   for (const index of unqualified) result[index] = 'unqualified_tool_result';
   spread('unqualified_tool_result', unqualified, false);
-  return result;
+  return { result, links };
 }
 
 // Values read from an excluded path can come back in other records of the session: an agent
-// repeating them, or a summary of the conversation. The long, value-like tokens of every omitted
-// record are kept as digests, and any other record that contains one has it redacted.
+// repeating them, or a summary of the conversation. The values in the output of every read omitted
+// for an excluded path are kept as digests, and any other record that contains one has it redacted.
+// Only values are kept: the right side of a `NAME=value` or `name: value` line, or a long token,
+// and only if it holds a character other than a letter, so ordinary words are never matched.
 const STRUCTURAL_VALUE_KEYS = new Set(['type', 'role', 'id', 'name', 'kind', 'status', 'timestamp', 'uuid', 'parentuuid',
   'sessionid', 'cwd', 'version', 'gitbranch', 'model', 'callid', 'tooluseid', 'toolcallid', 'turnid']);
-const VALUE_TOKEN = /[^\s"'`,;(){}[\]<>=|]+/g;
+// A token stops at whitespace, quotes, separators and at an escape sequence (`\n`, `\"`) of text
+// that is itself JSON-encoded, as Codex arguments and outputs often are.
+const VALUE_TOKEN = /(?:[^\s"'`,;(){}[\]<>=|\\]|\\(?![nrt"\\/u]))+/g;
+const ASSIGNED_VALUE = /[A-Za-z_][\w.-]*[ \t]*(?:=|:[ \t])[ \t]*["']?((?:[^\s"'`,;\\]|\\(?![nrt"\\/u]))+)/g;
 const EDGE_PUNCTUATION = /^[.,:;!?*]+|[.,:;!?*]+$/g;
 const ECHO_MARKER = '[REDACTED:configured_excluded_path]';
 
-// Long enough, and unlike an ordinary word: short words would match unrelated text.
-function valueLike(token: string): boolean {
-  if (token.length < 8) return false;
-  return token.length >= 16 || /[^A-Za-z]/.test(token) || (/[a-z]/.test(token) && /[A-Z]/.test(token));
+function excludedValue(token: string, assigned: boolean): boolean {
+  return token.length >= (assigned ? 8 : 16) && /[^A-Za-z]/.test(token);
 }
 
 function excludedValueDigest(workspaceId: string, token: string): string {
@@ -603,7 +637,13 @@ function excludedValueDigest(workspaceId: string, token: string): string {
 
 function contentStrings(value: unknown, visit: (text: string) => void, depth = 0) {
   if (depth > 64) return;
-  if (typeof value === 'string') { visit(value); return; }
+  if (typeof value === 'string') {
+    if (/^[\[{]/.test(value.trim())) {
+      try { contentStrings(JSON.parse(value), visit, depth + 1); return; } catch {}
+    }
+    visit(value);
+    return;
+  }
   if (Array.isArray(value)) { for (const item of value) contentStrings(item, visit, depth + 1); return; }
   if (!value || typeof value !== 'object') return;
   for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
@@ -612,26 +652,37 @@ function contentStrings(value: unknown, visit: (text: string) => void, depth = 0
   }
 }
 
+function digestsOfOmittedOutput(
+  records: ReadonlyArray<{ native: unknown; kind?: string }>,
+  correlated: ReturnType<typeof correlateToolRecords>, workspaceId: string,
+): string[] {
+  const digests = new Set<string>();
+  records.forEach((record, index) => {
+    // Only what an excluded read returned: tool output omitted for an excluded path.
+    if (correlated.result[index] !== 'configured_excluded_path' || !correlated.links?.[index]?.output) return;
+    contentStrings(record.native, (text) => {
+      for (const match of text.matchAll(ASSIGNED_VALUE)) {
+        const token = match[1]!.replace(EDGE_PUNCTUATION, '');
+        if (excludedValue(token, true)) digests.add(excludedValueDigest(workspaceId, token));
+      }
+      for (const raw of text.match(VALUE_TOKEN) ?? []) {
+        const token = raw.replace(EDGE_PUNCTUATION, '');
+        if (excludedValue(token, false)) digests.add(excludedValueDigest(workspaceId, token));
+      }
+    });
+  });
+  return [...digests].sort();
+}
+
 /**
- * Digests of the value-like tokens in the records `excludedToolRecords` omits. A caller that builds
- * a session in several capsules passes the digests of earlier capsules to later ones.
+ * Digests of the values in tool output omitted for an excluded path. A caller that builds a session
+ * in several capsules passes the digests of earlier capsules to later ones.
  */
 export function excludedValueDigests(
   records: ReadonlyArray<{ native: unknown; kind?: string }>, excludePaths: string[], workspaceId: string,
 ): string[] {
   if (excludePaths.length === 0) return [];
-  const omissions = excludedToolRecords(records, excludePaths);
-  const digests = new Set<string>();
-  records.forEach((record, index) => {
-    if (!omissions[index]) return;
-    contentStrings(record.native, (text) => {
-      for (const raw of text.match(VALUE_TOKEN) ?? []) {
-        const token = raw.replace(EDGE_PUNCTUATION, '');
-        if (valueLike(token)) digests.add(excludedValueDigest(workspaceId, token));
-      }
-    });
-  });
-  return [...digests].sort();
+  return digestsOfOmittedOutput(records, correlateToolRecords(records, excludePaths), workspaceId);
 }
 
 function redactExcludedValues(value: unknown, digests: ReadonlySet<string>, workspaceId: string, stats: RedactionStats, depth = 0): unknown {
@@ -639,7 +690,7 @@ function redactExcludedValues(value: unknown, digests: ReadonlySet<string>, work
   if (typeof value === 'string') {
     return value.replace(VALUE_TOKEN, (raw) => {
       const token = raw.replace(EDGE_PUNCTUATION, '');
-      if (!valueLike(token) || !digests.has(excludedValueDigest(workspaceId, token))) return raw;
+      if (!excludedValue(token, true) || !digests.has(excludedValueDigest(workspaceId, token))) return raw;
       stats.redactedValues += 1;
       stats.classes.add('configured_excluded_path');
       return raw.replace(token, ECHO_MARKER);
@@ -1200,10 +1251,11 @@ export function buildTrajectoryCapsule(input: {
   let automaticInputBytes = 0;
   let automaticOutputBytes = 0;
   let eventPayloadBytes = 0;
-  const excludedRecords = excludedToolRecords(input.session.records, input.policy.evidence.excludePaths);
+  const correlated = correlateToolRecords(input.session.records, input.policy.evidence.excludePaths);
+  const excludedRecords = correlated.result;
   const echoDigests = new Set([
     ...(input.excludedValueDigests ?? []),
-    ...excludedValueDigests(input.session.records, input.policy.evidence.excludePaths, input.workspaceId),
+    ...digestsOfOmittedOutput(input.session.records, correlated, input.workspaceId),
   ]);
   for (const [index, record] of input.session.records.entries()) {
     const recordKind = normalizedReducedEventKind(record.kind);
