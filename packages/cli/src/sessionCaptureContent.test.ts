@@ -474,3 +474,121 @@ test('an evidence range is withheld when its tool result belongs to an excluded-
   }
   assert.equal(exclusion!(kept, policy), null, 'an unrelated call and result are sent');
 });
+
+test('a value read from an excluded path in one capture run is redacted where a later run sees it repeated', async () => {
+  const base = await sessionFixture('codex');
+  const secretValue = 'build-seven-internal-route';
+  const turn = (id: string, second: number, items: unknown[]) => [
+    { type: 'event_msg', timestamp: at(second), payload: { type: 'task_started', turn_id: id } },
+    { type: 'turn_context', timestamp: at(second), payload: { turn_id: id, cwd: base.workspace } },
+    ...items,
+    { type: 'event_msg', timestamp: at(second + 2), payload: { type: 'task_complete', turn_id: id } },
+  ];
+  await writeFile(base.source, jsonl([
+    { type: 'session_meta', timestamp: at(0), payload: { id: 'session-echo', cwd: base.workspace } },
+    ...turn('11111111-1111-4111-8111-111111111111', 1, [
+      { type: 'response_item', timestamp: at(1), payload: { type: 'function_call', name: 'shell', call_id: 'call_env',
+        arguments: JSON.stringify({ command: ['bash', '-lc', 'cat .env'] }) } },
+      { type: 'response_item', timestamp: at(2), payload: { type: 'function_call_output', call_id: 'call_env',
+        output: `ACME_ROUTE_HINT=${secretValue}` } },
+    ]),
+  ]));
+  const first = await capture('codex', contentPolicy(), 'echo-runs', base);
+  assert.equal(canonicalize(first).includes(secretValue), false, 'the read itself is omitted');
+  const { appendFile } = await import('node:fs/promises');
+  await appendFile(base.source, jsonl(turn('22222222-2222-4222-8222-222222222222', 10, [
+    { type: 'response_item', timestamp: at(11), payload: { type: 'message', role: 'assistant',
+      content: [{ type: 'output_text', text: `The route was ${secretValue}. ECHO-TURN-MARKER` }] } },
+  ])));
+  const second = await capture('codex', contentPolicy(), 'echo-runs', base);
+  const encoded = canonicalize(second);
+  assert.ok(encoded.includes('ECHO-TURN-MARKER'), 'the later turn is captured');
+  assert.equal(encoded.includes(secretValue), false, 'the repeated value is redacted in the later run');
+});
+
+test('a ledger from before excluded values were kept collects them once and keeps them', async () => {
+  const { readdir, readFile: read, writeFile: write, appendFile } = await import('node:fs/promises');
+  const base = await sessionFixture('codex');
+  const secretValue = 'backfilled-route-value-9';
+  const turn = (id: string, second: number, items: unknown[]) => [
+    { type: 'event_msg', timestamp: at(second), payload: { type: 'task_started', turn_id: id } },
+    { type: 'turn_context', timestamp: at(second), payload: { turn_id: id, cwd: base.workspace } },
+    ...items,
+    { type: 'event_msg', timestamp: at(second + 2), payload: { type: 'task_complete', turn_id: id } },
+  ];
+  await write(base.source, jsonl([
+    { type: 'session_meta', timestamp: at(0), payload: { id: 'session-backfill', cwd: base.workspace } },
+    ...turn('33333333-3333-4333-8333-333333333333', 1, [
+      { type: 'response_item', timestamp: at(1), payload: { type: 'function_call', name: 'shell', call_id: 'call_env',
+        arguments: JSON.stringify({ command: ['bash', '-lc', 'cat .env'] }) } },
+      { type: 'response_item', timestamp: at(2), payload: { type: 'function_call_output', call_id: 'call_env',
+        output: `ROUTE=${secretValue}` } },
+    ]),
+  ]));
+  await capture('codex', contentPolicy(), 'backfill', base);
+  const ledgerRoot = join(base.root, 'ledger-backfill');
+  const files = (await readdir(ledgerRoot, { recursive: true })).map(String).filter((name) => name.endsWith('.json'));
+  assert.equal(files.length, 1);
+  const ledgerFile = join(ledgerRoot, files[0]!);
+  const older = JSON.parse(await read(ledgerFile, 'utf8')) as Record<string, unknown>;
+  delete older.excludedValueDigests;
+  await write(ledgerFile, `${JSON.stringify(older)}\n`);
+  await appendFile(base.source, jsonl(turn('44444444-4444-4444-8444-444444444444', 10, [
+    { type: 'response_item', timestamp: at(11), payload: { type: 'message', role: 'assistant',
+      content: [{ type: 'output_text', text: `Still using ${secretValue}. BACKFILL-MARKER` }] } },
+  ])));
+  const later = canonicalize(await capture('codex', contentPolicy(), 'backfill', base));
+  assert.ok(later.includes('BACKFILL-MARKER'));
+  assert.equal(later.includes(secretValue), false, 'a value read before the ledger kept values is still redacted');
+  const kept = JSON.parse(await read(ledgerFile, 'utf8')) as { excludedValueDigests?: string[] };
+  assert.ok(Array.isArray(kept.excludedValueDigests) && kept.excludedValueDigests.length > 0, 'the collected values are kept');
+});
+
+test('after an upgrade, the first segment an earlier version already sent is accepted rather than stopping the session', async () => {
+  const { readdir, readFile: read, writeFile: write, appendFile } = await import('node:fs/promises');
+  const base = await sessionFixture('codex');
+  const turn = (id: string, second: number, text: string) => [
+    { type: 'event_msg', timestamp: at(second), payload: { type: 'task_started', turn_id: id } },
+    { type: 'turn_context', timestamp: at(second), payload: { turn_id: id, cwd: base.workspace } },
+    { type: 'response_item', timestamp: at(second + 1), payload: { type: 'message', role: 'assistant',
+      content: [{ type: 'output_text', text }] } },
+    { type: 'event_msg', timestamp: at(second + 2), payload: { type: 'task_complete', turn_id: id } },
+  ];
+  await write(base.source, jsonl([
+    { type: 'session_meta', timestamp: at(0), payload: { id: 'session-upgrade', cwd: base.workspace } },
+    ...turn('55555555-5555-4555-8555-555555555555', 1, 'FIRST-TURN'),
+  ]));
+  await capture('codex', contentPolicy(), 'upgrade', base);
+  const ledgerRoot = join(base.root, 'ledger-upgrade');
+  const ledgerFile = join(ledgerRoot, (await readdir(ledgerRoot, { recursive: true })).map(String).find((name) => name.endsWith('.json'))!);
+  const older = JSON.parse(await read(ledgerFile, 'utf8')) as Record<string, unknown>;
+  delete older.excludedValueDigests;
+  await write(ledgerFile, `${JSON.stringify(older)}\n`);
+  // A run that collects the older ledger's values and stops before its first segment.
+  const stopped = await captureSessionSegments({
+    organizationId: ORGANIZATION, deviceId: DEVICE, workspaceId: WORKSPACE_ID, workspacePath: base.workspace,
+    provider: 'codex', sources: [base.source], policy: contentPolicy(), ledgerRoot, idleMinutes: 30, now: () => new Date(Date.now() + 3_600_000),
+    store: { async commit() {}, async head() { return null; }, async sync() {} },
+  });
+  assert.equal(stopped.segments.length, 0, 'nothing new to send yet');
+  assert.equal((JSON.parse(await read(ledgerFile, 'utf8')) as { acceptEarlierHead?: boolean }).acceptEarlierHead, true);
+  await appendFile(base.source, jsonl(turn('66666666-6666-4666-8666-666666666666', 10, 'SECOND-TURN')));
+  const sentEarlier = `sha256:${'e'.repeat(64)}`;
+  const committed: TrajectoryCapsule[] = [];
+  const report = await captureSessionSegments({
+    organizationId: ORGANIZATION, deviceId: DEVICE, workspaceId: WORKSPACE_ID, workspacePath: base.workspace,
+    provider: 'codex', sources: [base.source], policy: contentPolicy(), ledgerRoot, idleMinutes: 30,
+    now: () => new Date(Date.now() + 3_600_000),
+    store: {
+      async commit({ capsule }) { committed.push(capsule); },
+      async head() { return { revision: 1, capsuleHash: sentEarlier }; },
+      async sync() {},
+    },
+  });
+  assert.deepEqual(report.sessions.map((session) => [session.failure, session.stoppedReason]), [[null, null]]);
+  assert.equal(committed.length, 0, 'the copy already sent is kept, nothing is committed again');
+  const ledger = JSON.parse(await read(ledgerFile, 'utf8')) as { segments: Array<{ capsuleHash: string }>; excludedValueDigests?: string[] };
+  assert.equal(ledger.segments.at(-1)!.capsuleHash, sentEarlier);
+  assert.ok(Array.isArray(ledger.excludedValueDigests));
+  assert.equal((ledger as { acceptEarlierHead?: boolean }).acceptEarlierHead, undefined, 'the acceptance is used once');
+});
