@@ -386,7 +386,10 @@ function referencesExcludedCandidate(value: unknown, excluded: (candidate: strin
 // the file it came from (`cat .env` output carries no path), so exclusion has to follow the link,
 // and through a background job's handle to later reads of that job's output.
 const TOOL_LINK_KEYS = new Set(['callid', 'tooluseid', 'toolcallid', 'parenttooluseid', 'sourcetooluseid']);
-const TOOL_HANDLE_KEYS = new Set(['bashid', 'shellid', 'backgroundtaskid', 'taskid']);
+// Keys that report a background job a record started, and the job tools that read one by handle.
+const JOB_START_KEYS = new Set(['backgroundtaskid', 'bashid', 'shellid', 'agentid']);
+const JOB_READ_KEYS = new Set(['bashid', 'shellid', 'taskid']);
+const JOB_READ_TOOLS = new Set(['BashOutput', 'KillShell', 'KillBash', 'TaskOutput', 'TaskStop', 'write_stdin']);
 const TOOL_CALL_TYPES = /^(?:tool_use|server_tool_use|mcp_tool_use|function_call|custom_tool_call|local_shell_call|tool_call|function)$|_begin$/;
 const TOOL_OUTPUT_TYPES = /^(?:tool_result|function_call_output|custom_tool_call_output|local_shell_call_output|exec_command_output_delta|progress|bash_progress)$|_end$/;
 // Fields with which a result states the invocation it came from; such a result is judged on its own.
@@ -402,15 +405,18 @@ interface ToolLinks {
   /** Background job handles a call reads by (BashOutput, KillShell, TaskOutput, write_stdin). */
   reads: Set<string>;
   calls: Set<string>;
+  /** Ids of this record's calls that read a job; their results echo the handle without starting it. */
+  readCalls: Set<string>;
   output: boolean;
   selfDescribing: boolean;
 }
 
 function toolLinks(native: unknown, kind: string | undefined): ToolLinks {
   const links: ToolLinks = {
-    ids: new Set(), handles: new Set(), reads: new Set(), calls: new Set(), output: kind === 'tool_result', selfDescribing: false,
+    ids: new Set(), handles: new Set(), reads: new Set(), calls: new Set(), readCalls: new Set(),
+    output: kind === 'tool_result', selfDescribing: false,
   };
-  type Scope = 'call' | 'output' | null;
+  type Scope = 'call' | 'read' | 'output' | null;
   const pending: Array<{ value: unknown; depth: number; scope: Scope }> = [{ value: native, depth: 0, scope: null }];
   // Only tool output reports the job a command started; the same words elsewhere are conversation.
   const scanOutput = (text: string) => {
@@ -433,7 +439,8 @@ function toolLinks(native: unknown, kind: string | undefined): ToolLinks {
     const type = typeof node.type === 'string' ? node.type.toLowerCase() : '';
     const output = TOOL_OUTPUT_TYPES.test(type) || node.role === 'tool';
     const call = !output && TOOL_CALL_TYPES.test(type);
-    const scope: Scope = output ? 'output' : call ? 'call' : parentScope;
+    const readsJob = call && typeof node.name === 'string' && JOB_READ_TOOLS.has(node.name);
+    const scope: Scope = output ? 'output' : readsJob ? 'read' : call ? 'call' : parentScope;
     if (output) {
       links.output = true;
       if (Object.keys(node).some((key) => SELF_DESCRIBING_KEYS.has(key.toLowerCase()))) links.selfDescribing = true;
@@ -450,8 +457,11 @@ function toolLinks(native: unknown, kind: string | undefined): ToolLinks {
       if (scalar && (TOOL_LINK_KEYS.has(linkKey) || ((call || output) && linkKey === 'id'))) {
         links.ids.add(scalar);
         if (call) links.calls.add(scalar);
-      } else if (scalar && TOOL_HANDLE_KEYS.has(linkKey)) {
-        (scope === 'call' ? links.reads : links.handles).add(`job:${scalar}`);
+        if (readsJob) links.readCalls.add(scalar);
+      } else if (scalar && scope === 'read' && JOB_READ_KEYS.has(linkKey)) {
+        links.reads.add(`job:${scalar}`);
+      } else if (scalar && scope !== 'call' && scope !== 'read' && JOB_START_KEYS.has(linkKey)) {
+        links.handles.add(`job:${scalar}`);
       } else if (child && typeof child === 'object') {
         pending.push({ value: child, depth: depth + 1, scope });
       } else if (typeof child === 'string' && scope === 'output') {
@@ -512,7 +522,10 @@ export function excludedToolRecords(
   };
   spread('configured_excluded_path', result.flatMap((reason, index) => reason ? [index] : []), true);
   const knownCalls = new Set(links.flatMap((link) => [...link.calls]));
-  const startedHandles = new Set(links.flatMap((link) => [...link.handles]));
+  // A job read's own result repeats the handle it read; only other records can show the job started.
+  const readCalls = new Set(links.flatMap((link) => [...link.readCalls]));
+  const startedHandles = new Set(links.flatMap((link) => (
+    [...link.ids].some((id) => readCalls.has(id)) ? [] : [...link.handles])));
   // A result without its call, or a read of a background job that was not started among these
   // records, cannot be qualified; the read call's own results go with it.
   const unqualified = links.flatMap((link, index) => !result[index]
