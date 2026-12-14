@@ -4558,6 +4558,16 @@ async function login(flags: Map<string, string | boolean>): Promise<Output> {
     || !/^dfe1\.[A-Za-z0-9_-]{16,256}\.[A-Za-z0-9_-]{43}$/.test(enrollmentClaim))) {
     throw new Error('connection_enrollment_claim_invalid: copy the login command from the portal again.');
   }
+  if (typeof enrollmentClaim === 'string') {
+    // An expired claim is refused here, before a key or file is created; the portal would refuse it too.
+    let claimExpiresAt = Number.NaN;
+    try {
+      const payload = JSON.parse(Buffer.from(enrollmentClaim.split('.')[1]!, 'base64url').toString('utf8')) as {e?: unknown};
+      claimExpiresAt = typeof payload.e === 'number' ? payload.e * 1_000 : Number.NaN;
+    } catch {}
+    if (!Number.isFinite(claimExpiresAt)) throw new Error('connection_enrollment_claim_invalid: copy the login command from the portal again.');
+    if (claimExpiresAt <= Date.now()) throw new Error('connection_enrollment_claim_expired: copy a new login command from the portal.');
+  }
   const preference = connectionPreference(flags);
   if (flags.has('reauthenticate') && (flags.get('reauthenticate') !== true || flags.has('resume') || flags.has('no-wait'))) {
     throw new Error('connection_reauthentication_options_invalid');
@@ -4681,7 +4691,14 @@ async function login(flags: Map<string, string | boolean>): Promise<Output> {
       const identity = await loadOrCreateDeviceIdentity({ hqUrl, organizationId, installationId });
       const enrollment = await beginEnrollment({ hqUrl, organizationId, name, platform: devicePlatform,
         publicKeyEd25519: identity.publicKeyEd25519, idempotencyKey: installationId, fetcher: enrollmentFetcher(),
-        ...(typeof enrollmentClaim === 'string' ? { enrollmentClaim } : {}) });
+        ...(typeof enrollmentClaim === 'string' ? { enrollmentClaim } : {}) }).catch(async (error: unknown) => {
+        // When the portal refuses the start for its claim, this run's installation identity is removed
+        // again, so the next login with a new command starts over instead of needing recovery.
+        if (/^enrollment_claim_(?:required|invalid): /.test(String((error as {message?: unknown} | null)?.message ?? ''))) {
+          await rm(installationIdentityPath(), {force: true});
+        }
+        throw error;
+      });
       let approvalUrl: URL;
       try {approvalUrl = new URL(enrollment.verificationUri);}
       catch {throw new Error('connection_enrollment_approval_invalid');}

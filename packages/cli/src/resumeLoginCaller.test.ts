@@ -45,7 +45,7 @@ async function fixture(t: {after(fn: () => Promise<void>): void}) {
   await writeFile(installationPath, JSON.stringify({schema: 'dharma.installation-identity/v1', installationId: config.installationId}));
   const effects: string[] = [];
   const deps: Record<string, unknown> = {
-    readFile, writeFile, resolve, mkdir: async () => {}, rm: async () => {}, randomUUID, AbortSignal, fetch, setTimeout, URL,
+    readFile, writeFile, resolve, mkdir: async () => {}, rm: async () => {}, randomUUID, AbortSignal, fetch, setTimeout, URL, Buffer,
     isIsolatedDeviceSession, runInIsolatedDeviceSession, saveDeviceConnectionPreference, admitSignedRequests,
     configPath: () => configPath, pendingEnrollmentPath: () => join(home, 'pending.json'),
     workspaceRegistryPath: () => join(home, 'workspaces.json'), dharmaHome: () => home,
@@ -983,7 +983,9 @@ for (const variant of ['expired candidate', 'future-issued candidate', 'valid su
   });
 }
 
-const PORTAL_CLAIM = `dfe1.${'c'.repeat(40)}.${'d'.repeat(43)}`;
+const claimFor = (expiresAtSeconds: number) => `dfe1.${Buffer.from(JSON.stringify({o: 'org_fixture', e: expiresAtSeconds,
+  n: 'synthetic-nonce'})).toString('base64url')}.${'d'.repeat(43)}`;
+const PORTAL_CLAIM = claimFor(Math.floor(Date.now() / 1_000) + 1_800);
 
 test('first enrollment passes the portal enrollment claim to the enrollment start', async t => {
   const f = await firstEnrollmentFixture(t);
@@ -1028,5 +1030,27 @@ test('reauthentication passes the enrollment claim and reports when the portal r
   assert.equal(starts[0]!.enrollmentClaim, PORTAL_CLAIM);
   f.deps.beginEnrollment = async () => {throw Error('socket hang up');};
   await assert.rejects((await caller('login', f.deps))(new Map([['reauthenticate', true]])), /connection_reauthentication_transport_unavailable/);
+});
+
+test('an expired enrollment claim is refused before any key, request or file', async t => {
+  const f = await firstEnrollmentFixture(t);
+  f.flags.set('enrollment-claim', claimFor(Math.floor(Date.now() / 1_000) - 60));
+  f.deps.beginEnrollment = async () => {throw Error('unexpected_enrollment');};
+  const login = await caller('login', f.deps);
+  await assert.rejects(login(f.flags), /connection_enrollment_claim_expired/);
+  assert.deepEqual(f.effects, []);
+  await assert.rejects(readFile(join(f.home, 'installation.json')), {code: 'ENOENT'});
+});
+
+test('a start the portal refuses for its claim leaves no state, so the next login starts over', async t => {
+  const f = await firstEnrollmentFixture(t);
+  f.flags.set('enrollment-claim', PORTAL_CLAIM);
+  f.deps.beginEnrollment = async () => {throw Error('enrollment_claim_invalid: The enrollment claim is invalid or expired.');};
+  await assert.rejects((await caller('login', f.deps))(f.flags), /^Error: enrollment_claim_invalid: /);
+  await assert.rejects(readFile(join(f.home, 'installation.json')), {code: 'ENOENT'});
+  await assert.rejects(readFile(f.pendingPath), {code: 'ENOENT'});
+  f.deps.beginEnrollment = async () => ({deviceCode: 'synthetic', browserCode: 'synthetic',
+    verificationUri: 'https://hq.example/approve', expiresInSeconds: 60});
+  assert.equal((await (await caller('login', f.deps))(f.flags))?.status, 'pending', 'a new login proceeds');
 });
 
