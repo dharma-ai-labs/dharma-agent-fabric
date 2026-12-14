@@ -13,7 +13,7 @@ import {
   validateTrustedServerSigningKeysetContract, verifyCanonicalObject, verifyInitialServerSigningKeyset,
   type ProviderCapability, type ProviderId, type TrustedServerSigningKeyset,
 } from '@dharma-ai-labs/agent-fabric-contracts';
-import { buildTrajectoryCapsule, captureContentRecord, containsDisallowedLocalPath, isCaptureContent, policyCaptureContent, redactValue, excludedToolRecords, trajectoryCapsuleHash, trajectorySegmentSessionLink, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
+import { buildTrajectoryCapsule, captureContentRecord, containsDisallowedLocalPath, isCaptureContent, policyCaptureContent, redactValue, excludedToolRecords, excludedValueDigests, trajectoryCapsuleHash, trajectorySegmentSessionLink, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import { assertPolicy, loadOrganizationPolicy, verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import { agyAdapter, claudeAdapter, codexAdapter, hermesAdapter, listProviderSessionFiles, providerAdapters, providerExecutionRecords, providerLaunch, providerProcessEnvironment, providerSessionId, sessionWorkspaceQualified, type ProviderSession } from '@dharma-ai-labs/agent-fabric-provider-adapters';
 import { assertSessionSegmentUploadAvailable, captureSessionSegments, relaySessionCaptureBlocked, relaySessionCaptureSettings, runRelaySessionCaptureTick, isDefinitiveSecretDisclosureRejection, sessionFailureDetail, type SessionSegmentCaptureReport, type SessionSegmentStore } from './sessionSegmentCapture.js';
@@ -4839,6 +4839,7 @@ async function capture(flags: Map<string, string | boolean>, batch = false): Pro
     const capsules = [];
     const syncResults = [];
     if (fabric) await syncPendingRetentionCapsules(vault, fabric, policy, registered.workspaceId);
+    const echoDigests = excludedValueDigestsBySource(sessions, policy, registered.workspaceId);
     for (const selected of batch ? sessions : [session]) {
       const rawTurn = Buffer.from(`${selected.records.map((record) => JSON.stringify(record.native)).join('\n')}\n`);
       const rawContentId = sha256(rawTurn);
@@ -4846,6 +4847,7 @@ async function capture(flags: Map<string, string | boolean>, batch = false): Pro
         organizationId: device.organizationId, deviceId: device.deviceId, workspaceId: registered.workspaceId,
         session: selected, policy, rawContentId, rawBytes: rawTurn.byteLength, rawKind: 'raw-provider-turn',
         captureProvenance: captureProvenance(selected.endedAt),
+        excludedValueDigests: echoDigests.get(selected.sourcePath) ?? [],
       });
       const serverHead = fabric
         ? acceptedTrajectoryHead(await fabric.getTrajectoryHead({
@@ -5108,6 +5110,7 @@ async function evidencePreview(flags: Map<string, string | boolean>): Promise<Ou
       collectedAt,
       taskReceiptHash: null,
     });
+    const echoDigests = excludedValueDigestsBySource(sessions, policy, registered.workspaceId);
     const capsules = sessions.map((session) => {
       const rawTurn = Buffer.from(`${session.records.map((record) => JSON.stringify(record.native)).join('\n')}\n`);
       return buildTrajectoryCapsule({
@@ -5120,6 +5123,7 @@ async function evidencePreview(flags: Map<string, string | boolean>): Promise<Ou
         rawBytes: rawTurn.byteLength,
         rawKind: 'raw-provider-turn',
         captureProvenance: captureProvenance(session.endedAt),
+        excludedValueDigests: echoDigests.get(session.sourcePath) ?? [],
       });
     });
     const disclosureFailures = capsules.map((capsule) => {
@@ -7700,6 +7704,16 @@ export function evidenceExpansionContent(sourceRecords: unknown[], policy: Organ
 }
 
 /**
+ * Digests of values read from excluded paths, per session file. Discovery returns a file as one
+ * session per turn; each turn's capsule redacts values read in any turn of the same file.
+ */
+export function excludedValueDigestsBySource(sessions: ProviderSession[], policy: OrganizationPolicy, workspaceId: string) {
+  const bySource = new Map<string, ProviderSession['records']>();
+  for (const session of sessions) bySource.set(session.sourcePath, [...(bySource.get(session.sourcePath) ?? []), ...session.records]);
+  return new Map([...bySource].map(([source, records]) => [source, excludedValueDigests(records, policy.evidence.excludePaths, workspaceId)]));
+}
+
+/**
  * Why a requested evidence range must be withheld, or null to send it. The records are judged
  * together: a tool result is withheld with its excluded call, and a result whose call lies outside
  * the range cannot be qualified and is withheld too.
@@ -7778,7 +7792,10 @@ async function processEvidenceRequest(
     }
     const capsuleReceipt = capsule.redactionReceipt && typeof capsule.redactionReceipt === 'object' && !Array.isArray(capsule.redactionReceipt)
       ? capsule.redactionReceipt as Record<string, unknown> : {};
-    const expansionBlockedByExcludedPath = Number(capsuleReceipt.excludedPaths || 0) > 0;
+    // A capsule that omitted a record for an excluded path, or redacted a value read from one in an
+    // earlier capsule of the session, has raw content that holds it: none of that content is expanded.
+    const expansionBlockedByExcludedPath = Number(capsuleReceipt.excludedPaths || 0) > 0
+      || (Array.isArray(capsuleReceipt.classes) && capsuleReceipt.classes.includes('configured_excluded_path'));
     const contentIndex = Array.isArray(capsule.contentIndex) ? capsule.contentIndex : [];
     const available = new Set(contentIndex.flatMap((item) => {
       if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
