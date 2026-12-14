@@ -311,3 +311,22 @@ test('CLI pins task-runner published with the registered-command sandbox', async
   assert.ok(runner.version.localeCompare('0.1.51', undefined, {numeric: true}) >= 0, `task-runner ${runner.version} has no command sandbox`);
   assert.equal(cli.dependencies[runner.name], runner.version);
 });
+
+test('CLI and its runtime packages pin the releases with the evidence and keychain hardening', async () => {
+  const manifest = async workspace => JSON.parse(await readFile(resolve(sourceRoot, 'packages', workspace, 'package.json'), 'utf8'));
+  const [cli, store, provider, evidence, vault, relay, runner] = await Promise.all(
+    ['cli', 'secure-store', 'provider-adapters', 'evidence-reduction', 'local-vault', 'relay-client', 'task-runner'].map(manifest));
+  const atLeast = (version, floor) => version.localeCompare(floor, undefined, {numeric: true}) >= 0;
+  // secure-store 0.1.10, provider-adapters 0.1.47 and evidence-reduction 0.2.49 are on npm without the hardening:
+  // macOS keychain values on stdin, workspace attribution by provider context only, and tool results linked to an
+  // excluded-path call kept local. Every package that pins one of them pins the release that has it.
+  assert.ok(atLeast(store.version, '0.1.11'), `secure-store ${store.version} lacks the keychain hardening`);
+  assert.ok(atLeast(provider.version, '0.1.48'), `provider-adapters ${provider.version} lacks the workspace attribution fix`);
+  assert.ok(atLeast(evidence.version, '0.2.50'), `evidence-reduction ${evidence.version} lacks the linked-result exclusion`);
+  for (const consumer of [vault, relay, cli]) assert.equal(consumer.dependencies[store.name], store.version);
+  for (const consumer of [evidence, runner, cli]) assert.equal(consumer.dependencies[provider.name], provider.version);
+  for (const consumer of [vault, cli]) assert.equal(consumer.dependencies[evidence.name], evidence.version);
+  assert.equal(cli.dependencies[vault.name], vault.version);
+  assert.equal(cli.dependencies[relay.name], relay.version);
+  assert.equal(cli.dependencies[runner.name], runner.version);
+});
