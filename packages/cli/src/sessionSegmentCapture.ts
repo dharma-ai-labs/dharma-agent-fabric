@@ -5,6 +5,7 @@ import { canonicalize, sha256 } from '@dharma-ai-labs/agent-fabric-contracts';
 import {
   TRAJECTORY_SEGMENT_TOO_LARGE,
   buildTrajectoryCapsule,
+  excludedValueDigests,
   type TrajectoryCapsule,
 } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import type { OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
@@ -91,7 +92,14 @@ interface SegmentLedger {
   previousEnd: string | null;
   anchor: string | null;
   segments: Array<{ index: number; trajectoryId: string; capsuleHash: string; startOffset: number; endOffset: number }>;
+  /**
+   * Digests of values read from excluded paths in committed segments, so later segments redact
+   * them where they are repeated. Local only; the session file itself holds the values.
+   */
+  excludedValueDigests?: string[];
 }
+
+const MAXIMUM_EXCLUDED_VALUE_DIGESTS = 20_000;
 
 /**
  * The state after a unit that ends inside a turn: the part it is in, its Codex
@@ -151,7 +159,10 @@ async function readLedger(path: string, expected: Pick<SegmentLedger, 'workspace
     || value.provider !== expected.provider || value.sessionId !== expected.sessionId
     || !Number.isSafeInteger(value.nextIndex) || value.nextIndex < 0
     || !Number.isSafeInteger(value.nextOffset) || value.nextOffset < 0 || !Array.isArray(value.segments)
-    || !validResume(value.resume, value.nextOffset)) {
+    || !validResume(value.resume, value.nextOffset)
+    || (value.excludedValueDigests !== undefined && (!Array.isArray(value.excludedValueDigests)
+      || value.excludedValueDigests.length > MAXIMUM_EXCLUDED_VALUE_DIGESTS
+      || value.excludedValueDigests.some((digest) => typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest))))) {
     throw new Error('session_segment_ledger_invalid');
   }
   return value;
@@ -342,6 +353,7 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
             records, coverage, startedAt: range.startedAt, endedAt: range.endedAt,
           },
           policy: input.policy, rawContentId, rawBytes: raw.byteLength, rawKind: 'raw-provider-turn',
+          excludedValueDigests: ledger.excludedValueDigests ?? [],
           captureProvenance: { sourceClass: input.sourceClass ?? 'provider_discovery', collectedAt: range.endedAt, taskReceiptHash: null },
           segment: { index },
         });
@@ -410,6 +422,11 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
       }
       ledger.segments.push({ index: ledger.nextIndex, trajectoryId: capsule.trajectoryId, capsuleHash: capsule.capsuleHash,
         startOffset: units[0]!.startOffset, endOffset });
+      const read = excludedValueDigests(units.flatMap((unit) => unit.records), input.policy.evidence.excludePaths, input.workspaceId);
+      if (read.length > 0) {
+        // The newest are kept if a session reads more than the ledger holds.
+        ledger.excludedValueDigests = [...new Set([...(ledger.excludedValueDigests ?? []), ...read])].slice(-MAXIMUM_EXCLUDED_VALUE_DIGESTS);
+      }
       const after = units.at(-1)!.after;
       ledger.nextIndex += 1;
       ledger.nextOffset = endOffset;

@@ -1481,7 +1481,7 @@ test('tool results linked by id, OpenAI-style tool calls and self-describing res
 });
 
 test('values read from an excluded path are redacted where an agent or a summary repeats them', () => {
-  const [route, partition, lane] = UNRECOGNIZED_ENV.map((line) => line.split('=')[1]!);
+  const [route, partition, lane] = UNRECOGNIZED_ENV.map((line) => line.split('=')[1]!) as [string, string, string];
   const claude = excludedPathCapsule('claude', [
     { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
       { type: 'tool_use', id: 'toolu_env', name: 'Bash', input: { command: 'cat .env' } }] } } },
@@ -1510,7 +1510,7 @@ test('values read from an excluded path are redacted where an agent or a summary
 });
 
 test('values read in an earlier capsule of a session are redacted in a later one', () => {
-  const [route] = UNRECOGNIZED_ENV.map((line) => line.split('=')[1]!);
+  const [route] = UNRECOGNIZED_ENV.map((line) => line.split('=')[1]!) as [string, string, string];
   const reading = [
     { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
       { type: 'tool_use', id: 'toolu_env', name: 'Read', input: { file_path: '/repo/.env' } }] } } },

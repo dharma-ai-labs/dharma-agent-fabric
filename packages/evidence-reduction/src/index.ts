@@ -321,19 +321,60 @@ function compileExcludePattern(pattern: string): CompiledExclude {
   };
 }
 
-const excludeMatchers = new Map<string, (candidate: string) => boolean>();
+/** Matches a path candidate against the exclude patterns; `glob` asks whether a shell glob could name an excluded path. */
+export type ExcludeMatcher = ((candidate: string) => boolean) & { glob(candidate: string): boolean };
+
+const excludeMatchers = new Map<string, ExcludeMatcher>();
+
+// A path each exclude pattern matches, standing in for it when a shell glob is tested against it:
+// `.env.*` is represented by `.env.x`, `**/*.key` by `x.key` (anywhere), `private/**` by the
+// directory `private`.
+function excludeRepresentative(pattern: string) {
+  const normalized = pattern.replaceAll('\\', '/').replace(/^\.\//, '');
+  const anywhere = normalized.startsWith('**/') || !normalized.includes('/');
+  const directory = /\/\*\*$/.test(normalized);
+  const path = normalized.replace(/^(?:\*\*\/)+/, '').replace(/\/\*\*$/, '').replace(/\*\*/g, 'x').replace(/[*?]/g, 'x')
+    .replace(/\[!?\^?([^\]])[^\]]*\]/g, '$1');
+  return { segments: path.split('/'), anywhere, directory };
+}
+
+// A shell glob segment as a regular expression. As in a shell, a wildcard does not match a leading dot.
+function globSegment(segment: string): RegExp {
+  let source = '';
+  for (let index = 0; index < segment.length; index += 1) {
+    const char = segment[index]!;
+    if (char === '*') source += index === 0 ? '(?!\\.)[^/]*' : '[^/]*';
+    else if (char === '?') source += index === 0 ? '(?!\\.)[^/]' : '[^/]';
+    else source += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`^${source}$`, 'i');
+}
 
 /** Whether one path candidate matches any exclude pattern, as the policy glob defines it. */
-export function excludePathMatcher(excludePaths: readonly string[]): (candidate: string) => boolean {
+export function excludePathMatcher(excludePaths: readonly string[]): ExcludeMatcher {
   const key = JSON.stringify(excludePaths);
   const cached = excludeMatchers.get(key);
   if (cached) return cached;
   const compiled = excludePaths.map(compileExcludePattern);
-  const matcher = (candidate: string) => {
+  const representatives = excludePaths.map(excludeRepresentative);
+  const matcher = Object.assign((candidate: string) => {
     if (!compiled.length) return false;
     const segments = candidate.split('/').map((raw) => ({ folded: foldCase(raw), dotLine: DOT_LINE.test(raw) }));
     return compiled.some((matches) => matches(segments, candidate));
-  };
+  }, {
+    glob(candidate: string) {
+      const globs = candidate.split('/').filter(Boolean).map(globSegment);
+      if (globs.length === 0) return false;
+      return representatives.some(({ segments, anywhere, directory }) => {
+        // The glob names the excluded path, a directory above it, or (for a directory pattern) a
+        // path inside it; for a pattern that applies anywhere, a file of the same name anywhere.
+        const shared = Math.min(globs.length, segments.length);
+        const prefix = globs.slice(0, shared).every((glob, index) => glob.test(segments[index]!));
+        if (prefix && (globs.length <= segments.length || directory)) return true;
+        return anywhere && globs.at(-1)!.test(segments.at(-1)!);
+      });
+    },
+  });
   if (excludeMatchers.size >= 64) excludeMatchers.clear();
   excludeMatchers.set(key, matcher);
   return matcher;
@@ -347,7 +388,7 @@ export function referencesExcludedPath(value: unknown, excludePaths: string[], k
   return referencesExcludedCandidate(value, excludePathMatcher(excludePaths), key, depth);
 }
 
-function referencesExcludedCandidate(value: unknown, excluded: (candidate: string) => boolean, key: string, depth: number): boolean {
+function referencesExcludedCandidate(value: unknown, excluded: ExcludeMatcher, key: string, depth: number): boolean {
   if (depth > 64) return true;
   if (typeof value === 'string') {
     if (/^[\[{]/.test(value.trim())) {
@@ -366,7 +407,12 @@ function referencesExcludedCandidate(value: unknown, excluded: (candidate: strin
           .map((match) => match[1] || match[2] || match[3] || match[4])
           .filter((candidate): candidate is string => Boolean(candidate)),
       ];
-      if (candidates.some((candidate) => excluded(candidate.replace(/^\.\//, '')))) {
+      // In a shell command, a glob that could name an excluded path counts as naming it.
+      const commandKey = /(?:^|_)(?:command|cmd|chars)(?:$|_)/i.test(normalizedKey);
+      if (candidates.some((candidate) => {
+        const path = candidate.replace(/^\.\//, '');
+        return excluded(path) || (commandKey && /[*?]/.test(path) && excluded.glob(path));
+      })) {
         return true;
       }
     }
@@ -534,6 +580,82 @@ export function excludedToolRecords(
   for (const index of unqualified) result[index] = 'unqualified_tool_result';
   spread('unqualified_tool_result', unqualified, false);
   return result;
+}
+
+// Values read from an excluded path can come back in other records of the session: an agent
+// repeating them, or a summary of the conversation. The long, value-like tokens of every omitted
+// record are kept as digests, and any other record that contains one has it redacted.
+const STRUCTURAL_VALUE_KEYS = new Set(['type', 'role', 'id', 'name', 'kind', 'status', 'timestamp', 'uuid', 'parentuuid',
+  'sessionid', 'cwd', 'version', 'gitbranch', 'model', 'callid', 'tooluseid', 'toolcallid', 'turnid']);
+const VALUE_TOKEN = /[^\s"'`,;(){}[\]<>=|]+/g;
+const EDGE_PUNCTUATION = /^[.,:;!?*]+|[.,:;!?*]+$/g;
+const ECHO_MARKER = '[REDACTED:configured_excluded_path]';
+
+// Long enough, and unlike an ordinary word: short words would match unrelated text.
+function valueLike(token: string): boolean {
+  if (token.length < 8) return false;
+  return token.length >= 16 || /[^A-Za-z]/.test(token) || (/[a-z]/.test(token) && /[A-Z]/.test(token));
+}
+
+function excludedValueDigest(workspaceId: string, token: string): string {
+  return createHash('sha256').update(`dharma.excluded-value/v1\0${workspaceId}\0${token}`).digest('hex');
+}
+
+function contentStrings(value: unknown, visit: (text: string) => void, depth = 0) {
+  if (depth > 64) return;
+  if (typeof value === 'string') { visit(value); return; }
+  if (Array.isArray(value)) { for (const item of value) contentStrings(item, visit, depth + 1); return; }
+  if (!value || typeof value !== 'object') return;
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof child === 'string' && STRUCTURAL_VALUE_KEYS.has(key.toLowerCase().replace(/[_-]/g, ''))) continue;
+    contentStrings(child, visit, depth + 1);
+  }
+}
+
+/**
+ * Digests of the value-like tokens in the records `excludedToolRecords` omits. A caller that builds
+ * a session in several capsules passes the digests of earlier capsules to later ones.
+ */
+export function excludedValueDigests(
+  records: ReadonlyArray<{ native: unknown; kind?: string }>, excludePaths: string[], workspaceId: string,
+): string[] {
+  if (excludePaths.length === 0) return [];
+  const omissions = excludedToolRecords(records, excludePaths);
+  const digests = new Set<string>();
+  records.forEach((record, index) => {
+    if (!omissions[index]) return;
+    contentStrings(record.native, (text) => {
+      for (const raw of text.match(VALUE_TOKEN) ?? []) {
+        const token = raw.replace(EDGE_PUNCTUATION, '');
+        if (valueLike(token)) digests.add(excludedValueDigest(workspaceId, token));
+      }
+    });
+  });
+  return [...digests].sort();
+}
+
+function redactExcludedValues(value: unknown, digests: ReadonlySet<string>, workspaceId: string, stats: RedactionStats, depth = 0): unknown {
+  if (depth > 64) return value;
+  if (typeof value === 'string') {
+    return value.replace(VALUE_TOKEN, (raw) => {
+      const token = raw.replace(EDGE_PUNCTUATION, '');
+      if (!valueLike(token) || !digests.has(excludedValueDigest(workspaceId, token))) return raw;
+      stats.redactedValues += 1;
+      stats.classes.add('configured_excluded_path');
+      return raw.replace(token, ECHO_MARKER);
+    });
+  }
+  if (Array.isArray(value)) return value.map((item) => redactExcludedValues(item, digests, workspaceId, stats, depth + 1));
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, child]) => [key,
+    typeof child === 'string' && STRUCTURAL_VALUE_KEYS.has(key.toLowerCase().replace(/[_-]/g, ''))
+      ? child : redactExcludedValues(child, digests, workspaceId, stats, depth + 1)]));
+}
+
+/** Redacts, in records about to be sent, values that came from an excluded path elsewhere in the session. */
+export function redactEchoedExcludedValues(value: unknown, digests: Iterable<string>, workspaceId: string, stats: RedactionStats): unknown {
+  const set = digests instanceof Set ? digests as ReadonlySet<string> : new Set(digests);
+  return set.size === 0 ? value : redactExcludedValues(value, set, workspaceId, stats);
 }
 
 const LOCAL_PATH_PATTERNS = [
@@ -1019,6 +1141,8 @@ export function buildTrajectoryCapsule(input: {
   taskId?: string | null;
   captureProvenance?: TrajectoryCapsule['captureProvenance'];
   segment?: { index: number };
+  /** Digests (from `excludedValueDigests`) of values omitted from earlier capsules of the same session. */
+  excludedValueDigests?: Iterable<string>;
 }): TrajectoryCapsule {
   assertPolicy(input.policy);
   const captureProvenance = input.captureProvenance ?? {
@@ -1077,6 +1201,10 @@ export function buildTrajectoryCapsule(input: {
   let automaticOutputBytes = 0;
   let eventPayloadBytes = 0;
   const excludedRecords = excludedToolRecords(input.session.records, input.policy.evidence.excludePaths);
+  const echoDigests = new Set([
+    ...(input.excludedValueDigests ?? []),
+    ...excludedValueDigests(input.session.records, input.policy.evidence.excludePaths, input.workspaceId),
+  ]);
   for (const [index, record] of input.session.records.entries()) {
     const recordKind = normalizedReducedEventKind(record.kind);
     const omission = excludedRecords[index] ?? null;
@@ -1088,11 +1216,11 @@ export function buildTrajectoryCapsule(input: {
     }
     const redactedNative = omission
       ? { contentOmitted: true, omissionReason: omission }
-      : redactValue(captureContentRecord(record.native, captureContent), stats, '', {
+      : redactEchoedExcludedValues(redactValue(captureContentRecord(record.native, captureContent), stats, '', {
         pseudonymizeIdentity: input.policy.evidence.pseudonymizeIdentity,
         replaceSecretFieldNames: true,
         redactTokenCredentials: true,
-      });
+      }), echoDigests, input.workspaceId, stats);
     const payload: Record<string, unknown> & { recordBytes: number } = {
       nativeKind: mode === 'customer_authorized_content' ? safeSourceKind(record) : recordKind,
       recordBytes: nativeRecordBytes(record),
