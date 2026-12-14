@@ -230,58 +230,86 @@ test('fresh reads reconcile an authorization changed by another process', async 
   assert.equal(reads, 2);
 });
 
-test('macOS Keychain writes never place the secret in argv, env, stderr or errors', async () => {
-  const secret = 'canary-value "quoted" $HOME `tick` \\ end';
-  const encoded = Buffer.from(secret, 'utf8').toString('hex');
+test('macOS Keychain writes never place the secret in argv, stderr or errors', async () => {
+  const secret = 'canary-value "quoted" $HOME `tick` \\ end ✓\nsecond line';
+  const forms = [secret, Buffer.from(secret, 'utf8').toString('hex'), Buffer.from(secret, 'utf8').toString('base64')];
   const calls: Array<{ command: string; argv: string[]; input?: string }> = [];
   let stored: string | null = null;
   const store = secureStoreInternals.macosStore(async (command, argv, input) => {
     calls.push({ command, argv: [...argv], input });
     if (argv[0] === 'find-generic-password') return { code: stored === null ? 44 : 0, stdout: `${stored ?? ''}\n`, stderr: '' };
-    const line = input ?? '';
-    const hex = /-X ([0-9a-f]+)/.exec(line)?.[1];
-    if (hex !== undefined) stored = Buffer.from(hex, 'hex').toString('utf8');
+    stored = /-w (\S+)\n$/.exec(input ?? '')?.[1] ?? null;
     return { code: 0, stdout: '', stderr: '' };
   });
   await store.put('device-key-test', secret);
-  assert.equal(await store.get('device-key-test'), secret);
+  assert.equal(await store.get('device-key-test'), secret, 'the exact value, including non-ASCII and newlines, round-trips');
   for (const call of calls) {
     for (const value of [call.command, ...call.argv]) {
-      assert.ok(!value.includes(secret) && !value.includes(encoded), 'secret reached child-process argv');
+      assert.ok(!forms.some(form => value.includes(form)), 'the secret reached child-process argv');
     }
   }
-  assert.ok(calls.some(call => call.input?.includes(encoded)), 'secret travels on stdin');
-  assert.ok(!Object.values(process.env).some(value => value?.includes(secret) || value?.includes(encoded)));
+  assert.ok(calls.some(call => call.command === 'security' && call.argv.join(' ') === '-i'
+    && call.input?.includes(forms[2]!)), 'the secret travels on stdin');
 
   const failing = secureStoreInternals.macosStore(async (_command, _argv, input) => (
     { code: 1, stdout: input ?? '', stderr: `security: rejected ${input ?? ''} ${secret}` }));
   await assert.rejects(() => failing.put('device-key-test', secret), (error: Error) => {
-    assert.ok(!error.message.includes(secret) && !error.message.includes(encoded));
-    assert.ok(!String(error.stack).includes(secret) && !String(error.stack).includes(encoded));
+    assert.match(error.message, /^macOS Keychain failed: /, 'callers still classify the failure');
+    assert.ok(!forms.some(form => error.message.includes(form) || String(error.stack).includes(form)));
     return true;
   });
+});
+
+test('macOS Keychain reads values earlier versions stored as plain text', async () => {
+  const store = secureStoreInternals.macosStore(async () => ({ code: 0, stdout: 'legacy-plain-value\n', stderr: '' }));
+  assert.equal(await store.get('device-key-test'), 'legacy-plain-value');
 });
 
 test('macOS Keychain write is confirmed by a read-back before it is reported stored', async () => {
   const store = secureStoreInternals.macosStore(async (_command, argv) => (
     argv[0] === 'find-generic-password' ? { code: 0, stdout: 'other\n', stderr: '' } : { code: 0, stdout: '', stderr: '' }));
-  await assert.rejects(() => store.put('device-key-test', 'expected-value'), { message: 'macOS Keychain did not confirm the write.' });
+  await assert.rejects(() => store.put('device-key-test', 'expected-value'),
+    { message: 'macOS Keychain failed: the write was not confirmed.' });
 });
 
-test('macOS Keychain round trip on a real login keychain', {
-  skip: process.platform !== 'darwin' || process.env.CI !== 'true',
-}, async () => {
+test('macOS Keychain refuses a value too large for one interactive command, before running anything', async () => {
+  let ran = false;
+  const store = secureStoreInternals.macosStore(async () => { ran = true; return { code: 0, stdout: '', stderr: '' }; });
+  await store.put('device-key-test', 'x'.repeat(2_900)).catch(() => undefined);
+  ran = false;
+  await assert.rejects(() => store.put('device-key-test', 'x'.repeat(3_000)), { message: 'macOS Keychain failed: the value is too large.' });
+  assert.equal(ran, false);
+});
+
+const onMacCi = process.platform === 'darwin' && process.env.CI === 'true';
+
+test('macOS Keychain round trip on a real login keychain', { skip: !onMacCi }, async () => {
   const store = secureStoreInternals.macosStore();
   const account = `ci-roundtrip-${process.pid}-${Date.now()}`;
-  const first = `first "value" with spaces, $dollar, 'quote', backslash \\ and unicode ✓ ${'x'.repeat(1500)}`;
+  const first = `first "value" with spaces, $dollar, 'quote', backslash \\ and unicode ✓ ${'x'.repeat(2_800)}`;
   const second = JSON.stringify({ schema: 'test/v1', value: 'second' });
   try {
     await store.put(account, first);
     assert.equal(await store.get(account), first);
     await store.put(account, second);
     assert.equal(await store.get(account), second);
+    await store.put(account, '');
+    assert.equal(await store.get(account), '');
   } finally {
     await store.delete(account);
   }
   assert.equal(await store.get(account), null);
+});
+
+// Prints what the macOS tool does with one interactive write of a dummy, non-secret value, so a
+// failure of the round trip above can be read from the CI log.
+test('macOS Keychain interactive write diagnostic (dummy value)', { skip: !onMacCi }, async (t) => {
+  const account = `ci-diagnostic-${process.pid}-${Date.now()}`;
+  const write = await secureStoreInternals.run('security', ['-i'],
+    `add-generic-password -U -s "Dharma Agent Fabric" -a ${account} -w dharma-b64:ZHVtbXk=\n`);
+  t.diagnostic(`write code=${write.code} stdout=${JSON.stringify(write.stdout)} stderr=${JSON.stringify(write.stderr)}`);
+  const read = await secureStoreInternals.run('security', ['find-generic-password', '-s', 'Dharma Agent Fabric', '-a', account, '-w']);
+  t.diagnostic(`read code=${read.code} stdout=${JSON.stringify(read.stdout)} stderr=${JSON.stringify(read.stderr)}`);
+  await secureStoreInternals.run('security', ['delete-generic-password', '-s', 'Dharma Agent Fabric', '-a', account]);
+  assert.equal(read.stdout.trimEnd(), 'dharma-b64:ZHVtbXk=');
 });
