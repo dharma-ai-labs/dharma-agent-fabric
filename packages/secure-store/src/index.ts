@@ -257,6 +257,9 @@ function linuxStore(): SecureSecretStore {
   };
 }
 
+// `security -i` reads each command into a fixed-size line buffer.
+const macosInteractiveLineLimit = 4000;
+
 type CommandRunner = (command: string, argv: string[], input?: string) => Promise<ProcessResult>;
 
 function macosStore(runner: CommandRunner = run): SecureSecretStore {
@@ -271,8 +274,15 @@ function macosStore(runner: CommandRunner = run): SecureSecretStore {
     },
     async put(account, secret) {
       assertAccount(account);
-      const result = await runner('security', ['add-generic-password', '-U', '-s', 'Dharma Agent Fabric', '-a', account, '-w', secret]);
-      if (result.code !== 0) throw new Error(`macOS Keychain failed: ${result.stderr.trim()}`);
+      // The value travels hex-encoded on stdin to `security -i`, never in argv or the environment,
+      // where other local processes could read it. The tool's output may echo the command line,
+      // so it is never included in the error.
+      const line = `add-generic-password -U -s "Dharma Agent Fabric" -a ${account} -X ${Buffer.from(secret, 'utf8').toString('hex')}\n`;
+      if (line.length > macosInteractiveLineLimit) throw new Error('macOS Keychain value is too large.');
+      const result = await runner('security', ['-i'], line);
+      if (result.code !== 0) throw new Error(`macOS Keychain write failed (exit ${result.code ?? 'timeout'}).`);
+      // Interactive mode can exit 0 after a failed command, so confirm the write by reading it back.
+      if (await this.get(account) !== secret.trimEnd()) throw new Error('macOS Keychain did not confirm the write.');
     },
     async delete(account) {
       assertAccount(account);
