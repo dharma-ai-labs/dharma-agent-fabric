@@ -1432,6 +1432,23 @@ test('reads of a background job started outside these records are omitted as unq
   assert.equal(JSON.stringify(codex).includes(UNRECOGNIZED_ENV[1]!.split('=')[1]!), false, 'a poll of an unseen session stays local');
 });
 
+test('a job read whose result repeats its handle does not count as the job starting', () => {
+  const capsule = excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_task_output', name: 'TaskOutput', input: { task_id: 'bash_3' } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_task_output', content: UNRECOGNIZED_ENV[0] }] },
+      toolUseResult: { shellId: 'bash_3', task: { task_id: 'bash_3' } } } },
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_task_update', name: 'TaskUpdate', input: { taskId: '1', status: 'completed' } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_task_update', content: 'TASK-LIST-MARKER' }] } } },
+  ]);
+  const encoded = JSON.stringify(capsule);
+  assert.equal(encoded.includes(UNRECOGNIZED_ENV[0]!.split('=')[1]!), false, 'the read of a job started elsewhere stays local');
+  assert.ok(encoded.includes('TASK-LIST-MARKER'), 'task-list calls are not job reads');
+});
+
 test('a command typed into a Codex interactive shell is checked against excluded paths', () => {
   const capsule = excludedPathCapsule('codex', [
     { kind: 'tool_call', native: { type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: 'call_shell',
