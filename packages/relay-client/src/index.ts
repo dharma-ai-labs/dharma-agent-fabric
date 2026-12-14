@@ -1041,11 +1041,14 @@ export async function beginEnrollment(input: {
   platform: DeviceConfig['platform'];
   publicKeyEd25519: string;
   idempotencyKey?: string;
+  /** The short-lived claim from the portal's login command, which lets this device start enrolling. */
+  enrollmentClaim?: string;
   fetcher?: typeof fetch;
 }): Promise<EnrollmentResult> {
   const response = await (input.fetcher || fetch)(`${normalizeHqUrl(input.hqUrl)}/api/v1/agent-fabric/enrollments`, {
     method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': input.idempotencyKey || randomUUID() },
-    body: JSON.stringify({ organizationId: input.organizationId, name: input.name, platform: input.platform, publicKeyEd25519: input.publicKeyEd25519 }),
+    body: JSON.stringify({ organizationId: input.organizationId, name: input.name, platform: input.platform, publicKeyEd25519: input.publicKeyEd25519,
+      ...(input.enrollmentClaim ? { enrollmentClaim: input.enrollmentClaim } : {}) }),
   });
   const body = await response.json() as EnrollmentResult & { error?: unknown };
   if (!response.ok) throw new Error(errorMessage(body, response.status));

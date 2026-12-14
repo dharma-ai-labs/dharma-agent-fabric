@@ -23,7 +23,7 @@ Windows and WSL are separate device environments. A user may enroll both under t
 
 ## Device enrollment
 
-1. The user runs `dharma login`.
+1. The user runs `dharma login` as the portal shows it. The portal's command carries `--enrollment-claim`, a claim issued to the signed-in member that expires after 30 minutes; the server starts an enrollment for an organization only with a valid claim for it (CLIs released before claims keep a small separate allowance during a migration window).
 2. The CLI uses OAuth device authorization in a browser.
 3. The CLI generates an Ed25519 keypair locally.
 4. The private key is sealed through Windows Credential Manager, macOS Keychain, or Linux Secret Service.
