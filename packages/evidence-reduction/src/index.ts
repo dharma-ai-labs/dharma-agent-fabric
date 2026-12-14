@@ -644,7 +644,7 @@ const ASSIGNED_VALUE = /[A-Za-z_][\w.-]*["']?[ \t]*(?:=|:[ \t]?)[ \t]*["']?((?:[
 // A whole value as it is repeated: split only at whitespace, quotes and escape sequences, so a value
 // with separators in it (`a>b(c`, base64 padding) is matched whole.
 const WIDE_TOKEN = /(?:[^\s"'`\\]|\\(?![nrt"\\/u]))+/g;
-const EDGE_PUNCTUATION = /^[.,:;!?*]+|[.,:;!?*]+$/g;
+const EDGE_PUNCTUATION = /^[.,:;!?*()[\]{}<>]+|[.,:;!?*()[\]{}<>]+$/g;
 const ECHO_MARKER = '[REDACTED:configured_excluded_path]';
 
 function excludedValue(token: string, assigned: boolean): boolean {
@@ -656,22 +656,27 @@ function excludedValueDigest(workspaceId: string, token: string): string {
   return createHash('sha256').update(`dharma.excluded-value/v1\0${workspaceId}\0${token}`).digest('hex');
 }
 
-// Visits the content strings of a record; `keyed` marks the value of an object key, which is itself
-// a value (as in `{"password": "..."}`) when it is a single word.
-function contentStrings(value: unknown, visit: (text: string, keyed: boolean) => void, depth = 0, keyed = false) {
+// Fields that hold what a tool returned, as opposed to metadata about it.
+const OUTPUT_CONTENT_KEYS = new Set(['content', 'output', 'stdout', 'stderr', 'text', 'result', 'aggregatedoutput', 'formattedoutput']);
+
+// Visits the content strings of a record. `keyed` marks a single value of a key inside returned
+// content (as in `{"password": "..."}` read from a file), which is itself a value.
+function contentStrings(value: unknown, visit: (text: string, keyed: boolean) => void, depth = 0, keyed = false, inContent = false) {
   if (depth > 64) return;
   if (typeof value === 'string') {
     if (/^[\[{]/.test(value.trim())) {
-      try { contentStrings(JSON.parse(value), visit, depth + 1); return; } catch {}
+      try { contentStrings(JSON.parse(value), visit, depth + 1, false, inContent); return; } catch {}
     }
     visit(value, keyed);
     return;
   }
-  if (Array.isArray(value)) { for (const item of value) contentStrings(item, visit, depth + 1); return; }
+  if (Array.isArray(value)) { for (const item of value) contentStrings(item, visit, depth + 1, false, inContent); return; }
   if (!value || typeof value !== 'object') return;
   for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-    if (typeof child === 'string' && STRUCTURAL_VALUE_KEYS.has(key.toLowerCase().replace(/[_-]/g, ''))) continue;
-    contentStrings(child, visit, depth + 1, true);
+    const field = key.toLowerCase().replace(/[_-]/g, '');
+    if (typeof child === 'string' && STRUCTURAL_VALUE_KEYS.has(field)) continue;
+    const content = inContent || OUTPUT_CONTENT_KEYS.has(field);
+    contentStrings(child, visit, depth + 1, inContent, content);
   }
 }
 
@@ -721,7 +726,17 @@ function redactExcludedValues(value: unknown, digests: ReadonlySet<string>, work
     };
     // First whole values (and the value of a `NAME=value` word), then the narrower tokens inside them.
     const wide = value.replace(WIDE_TOKEN, (raw) => {
-      for (const candidate of [raw, raw.slice(raw.indexOf('=') + 1), raw.slice(raw.indexOf(':') + 1)]) {
+      // The word, the part after `=` or a `:` (assignments, URL credentials), and the pieces between
+      // `@` and `&` (URL user info and query parameters).
+      const candidates = new Set<string>();
+      for (const base of [raw, raw.slice(raw.indexOf('=') + 1), raw.slice(raw.indexOf(':') + 1), raw.slice(raw.lastIndexOf(':') + 1)]) {
+        candidates.add(base);
+        for (const piece of base.split(/[@&]/)) {
+          candidates.add(piece);
+          candidates.add(piece.slice(piece.indexOf('=') + 1));
+        }
+      }
+      for (const candidate of candidates) {
         const token = candidate.replace(EDGE_PUNCTUATION, '');
         if (token && known(token)) return redact(raw, token);
       }

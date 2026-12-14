@@ -1626,3 +1626,19 @@ test('quoted globs given to search tools and shell scripts count as reads; other
     assert.equal(commandCapsule(command), 0, command);
   }
 });
+
+test('a value next to brackets or inside a URL is redacted, and metadata of an omitted read is not a value', () => {
+  const value = 'Xk9>mP2(vL8q';
+  const capsule = excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_env', name: 'Read', input: { file_path: '/repo/.env' } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_env', content: `DB_PASSWORD=${value}` }] },
+      toolUseResult: { label: 'metadata-label-v2-long', file: { content: `DB_PASSWORD=${value}` } } } },
+    { kind: 'agent_message', native: { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text',
+      text: `the password (${value}), postgres://user:${value}@db.invalid/app and https://x.invalid/?p=${value}&x=1 metadata-label-v2-long` }] } } },
+  ]);
+  const encoded = JSON.stringify(capsule);
+  assert.equal(encoded.includes(value), false);
+  assert.ok(encoded.includes('metadata-label-v2-long'), 'metadata of the omitted read is not redacted elsewhere');
+});
