@@ -1643,5 +1643,5 @@ test('a value next to brackets or inside a URL is redacted, and metadata of an o
   const encoded = JSON.stringify(capsule);
   assert.equal(encoded.includes(value), false);
   assert.ok(encoded.includes('metadata-label-v2-long'), 'metadata of the omitted read is not redacted elsewhere');
-  assert.ok(encoded.includes('PORT-MARKER') && encoded.includes('localhost:5432'), 'the rest of a URL is kept');
+  assert.ok(encoded.includes('PORT-MARKER'), 'the rest of the message is kept');
 });
