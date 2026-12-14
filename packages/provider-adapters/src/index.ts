@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
-import { access, mkdtemp, open, readFile, readdir, realpath, rm, stat } from 'node:fs/promises';
+import { access, mkdtemp, open, readFile, readdir, realpath, rm, stat, type FileHandle } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -857,19 +857,97 @@ type WorkspaceContext = 'inside' | 'outside' | 'unknown';
 
 /**
  * Follows the working directory a session is in. A record that states one is admitted when it is
- * inside the workspace; a record that states none inherits the context in effect. A Codex record
- * is admitted only under a context known to be inside; Claude writes `cwd` on its conversation
- * records, so its few cwd-less records are admitted unless the last context was outside.
+ * inside the workspace; a record that states none inherits the context in effect. Claude writes
+ * `cwd` on its conversation records, so its few cwd-less records are admitted unless the last
+ * context was outside. A Codex record is admitted only under a context known to be inside, and
+ * Codex writes a turn's opening records (its prompt and environment text) before that turn's
+ * context: from a turn start until the turn's own context arrives, its records wait, then are
+ * admitted or dropped together. Records still waiting when their part ends are dropped.
  */
-function workspaceContextTracker(provider: 'claude' | 'codex', workspace: string, initial: WorkspaceContext) {
+function workspaceContextTracker<T>(provider: 'claude' | 'codex', workspace: string, initial: WorkspaceContext) {
   let context = initial;
+  let awaitingTurnContext = false;
+  let waiting: T[] = [];
+  const take = () => { const taken = waiting; waiting = []; return taken; };
   return {
-    reset(value: WorkspaceContext) { context = value; },
-    admit(cwd: string | null): boolean {
-      if (cwd) context = insideWorkspace(workspace, cwd) ? 'inside' : 'outside';
-      return provider === 'codex' || cwd ? context === 'inside' : context !== 'outside';
+    /** A new Codex turn starts. Returns the records that were still waiting, now dropped. */
+    startTurn(): T[] {
+      if (provider !== 'codex') return [];
+      awaitingTurnContext = true;
+      return take();
     },
+    /** The context is no longer known (a gap in the file). Returns the records dropped. */
+    reset(): T[] {
+      context = 'unknown';
+      awaitingTurnContext = false;
+      return take();
+    },
+    /** Decides one record, and any waiting records its context settles. */
+    observe(item: T, cwd: string | null): { admitted: T[]; dropped: T[] } {
+      if (cwd) {
+        context = insideWorkspace(workspace, cwd) ? 'inside' : 'outside';
+        awaitingTurnContext = false;
+        const settled = [...take(), item];
+        return context === 'inside' ? { admitted: settled, dropped: [] } : { admitted: [], dropped: settled };
+      }
+      if (provider === 'claude') return context === 'outside' ? { admitted: [], dropped: [item] } : { admitted: [item], dropped: [] };
+      if (awaitingTurnContext || context === 'unknown') {
+        waiting.push(item);
+        return { admitted: [], dropped: [] };
+      }
+      return context === 'inside' ? { admitted: [item], dropped: [] } : { admitted: [], dropped: [item] };
+    },
+    /** The part ends: records still waiting for a context are dropped. */
+    flush(): T[] { return take(); },
   };
+}
+
+/**
+ * The Codex context in effect at `offset`: the last context record before it. A read resumed
+ * inside a file starts from it rather than assuming the earlier part was admitted.
+ */
+async function codexContextBefore(handle: FileHandle, workspace: string, offset: number): Promise<WorkspaceContext> {
+  const chunkSize = 1_048_576;
+  let position = offset;
+  let carry = Buffer.alloc(0);
+  let scanned = 0;
+  const decide = (line: Buffer): WorkspaceContext | null => {
+    if (!line.includes('"cwd"')) return null;
+    let native: unknown;
+    try { native = JSON.parse(line.toString('utf8')); } catch { return null; }
+    if (!native || typeof native !== 'object' || Array.isArray(native)) return null;
+    const cwd = contextWorkspace('codex', native as Record<string, unknown>);
+    return cwd ? (insideWorkspace(workspace, cwd) ? 'inside' : 'outside') : null;
+  };
+  while (position > 0 && scanned < 64 * chunkSize) {
+    const start = Math.max(0, position - chunkSize);
+    const buffer = Buffer.alloc(position - start);
+    let read = 0;
+    while (read < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, read, buffer.length - read, start + read);
+      if (bytesRead < 1) throw new Error('provider_session_source_changed');
+      read += bytesRead;
+    }
+    scanned += buffer.length;
+    position = start;
+    let combined = Buffer.concat([buffer, carry]);
+    if (start > 0) {
+      const firstNewline = combined.indexOf(0x0a);
+      if (firstNewline === -1) { carry = combined; continue; }
+      carry = combined.subarray(0, firstNewline);
+      combined = combined.subarray(firstNewline + 1);
+    } else {
+      carry = Buffer.alloc(0);
+    }
+    let end = combined.length;
+    while (end > 0) {
+      const lineStart = combined.lastIndexOf(0x0a, end - 1) + 1;
+      const found = decide(combined.subarray(lineStart, end));
+      if (found) return found;
+      end = lineStart - 1;
+    }
+  }
+  return 'unknown';
 }
 
 async function parseSessionFile(
@@ -890,12 +968,13 @@ async function parseSessionFile(
   const markCurrentTurnPartial = () => {
     for (const record of records.slice(currentTurnStart)) record.coverage = 'partial';
   };
-  const context = workspaceContextTracker(provider, workspace, 'unknown');
+  const context = workspaceContextTracker<SourceRecord>(provider, workspace, 'unknown');
   const admitted = new Set<SourceRecord>();
+  let codexTurnId: string | null = null;
   for (const [index, value] of bounded.lines.entries()) {
     line += 1;
     // The head and tail windows are not contiguous: a context seen in the head does not reach the tail.
-    if (index === bounded.tailOffset) context.reset('unknown');
+    if (index === bounded.tailOffset) context.reset();
     if (!value.trim()) continue;
     if (Buffer.byteLength(value) > maximumRecordBytes) {
       omitted = true;
@@ -921,8 +1000,11 @@ async function parseSessionFile(
       if (!recordTurnId(candidate)) continue;
       tailTurnReady = true;
     }
-    if (recordTurnId({ native, sourcePath: path, line, workspace: null, timestamp: null, kind: 'metadata' })) {
-      currentTurnStart = records.length;
+    const turnId = recordTurnId({ native, sourcePath: path, line, workspace: null, timestamp: null, kind: 'metadata' });
+    if (turnId) currentTurnStart = records.length;
+    if (provider === 'codex' && turnId && turnId !== codexTurnId) {
+      codexTurnId = turnId;
+      context.startTurn();
     }
     const cwd = contextWorkspace(provider, native);
     const timestamp = findString(native, ['timestamp', 'created_at', 'createdAt', 'time']);
@@ -936,7 +1018,7 @@ async function parseSessionFile(
       coverage: bounded.tailOffset === null || (inTail && tailTurnReady) ? 'observed' : 'partial',
     };
     records.push(record);
-    if (context.admit(cwd)) admitted.add(record);
+    for (const settled of context.observe(record, cwd).admitted) admitted.add(settled);
   }
   const bound = records.filter((record) => record.workspace && insideWorkspace(workspace, record.workspace));
   if (bound.length === 0) return null;
@@ -1018,8 +1100,14 @@ export async function* readSessionTurns(input: {
   let codexTurnId: string | null = resume?.turnId ?? null;
   // Codex records the working directory on the turn context, not on each item:
   // the last one seen governs the items after it. A read resumed inside a file
-  // continues a turn the caller already admitted.
-  const context = workspaceContextTracker(input.provider, input.workspace, startOffset > 0 ? 'inside' : 'unknown');
+  // starts from the last context before its offset.
+  const context = workspaceContextTracker<SourceRecord>(input.provider, input.workspace,
+    input.provider === 'codex' && startOffset > 0
+      ? await codexContextBefore(handle, input.workspace, startOffset).catch(async (error: unknown) => {
+        await handle.close();
+        throw error;
+      })
+      : 'unknown');
   // Inside a turn, the next turn start ends it, as in a read from the start of the file.
   let opened = Boolean(resume);
   let position = startOffset;
@@ -1054,12 +1142,14 @@ export async function* readSessionTurns(input: {
       if (turn) turn.continues = full && !(starts && opened);
       completed = turn;
       if (turn) resumedPart = false;
+      if (completed && context.flush().length > 0) completed.coverage = 'partial';
       turn = {
         records: [], coverage: 'observed', startOffset: lineStart, endOffset: lineStart, atEndOfFile: false,
         partStartOffset: !completed && resume ? resume.partStartOffset : lineStart, continues: false, turnId: codexTurnId,
       };
     }
     if (starts) opened = true;
+    if (starts && context.startTurn().length > 0) turn.coverage = 'partial';
     turn.turnId = codexTurnId;
     turn.endOffset = lineEnd;
     if (!oversizedLine && !text.trim()) return completed;
@@ -1068,11 +1158,7 @@ export async function* readSessionTurns(input: {
       return completed;
     }
     const cwd = contextWorkspace(input.provider, native);
-    if (!context.admit(cwd)) {
-      turn.coverage = 'partial';
-      return completed;
-    }
-    turn.records.push({
+    const decision = context.observe({
       native,
       sourcePath: input.path,
       line: lineStart,
@@ -1080,7 +1166,9 @@ export async function* readSessionTurns(input: {
       timestamp: findString(native, ['timestamp', 'created_at', 'createdAt', 'time']),
       kind: input.provider === 'claude' ? claudeSessionRecordKind(native) : inferKind(native),
       coverage: 'observed',
-    });
+    }, cwd);
+    if (decision.dropped.length > 0) turn.coverage = 'partial';
+    turn.records.push(...decision.admitted);
     return completed;
   };
   try {
@@ -1120,6 +1208,7 @@ export async function* readSessionTurns(input: {
     await handle.close();
   }
   const last = turn as SessionTurn | null;
+  if (last && context.flush().length > 0) last.coverage = 'partial';
   if (last) yield { ...last, atEndOfFile: true };
 }
 
