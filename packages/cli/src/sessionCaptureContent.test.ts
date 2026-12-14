@@ -543,3 +543,43 @@ test('a ledger from before excluded values were kept collects them once and keep
   const kept = JSON.parse(await read(ledgerFile, 'utf8')) as { excludedValueDigests?: string[] };
   assert.ok(Array.isArray(kept.excludedValueDigests) && kept.excludedValueDigests.length > 0, 'the collected values are kept');
 });
+
+test('after an upgrade, the first segment an earlier version already sent is accepted rather than stopping the session', async () => {
+  const { readdir, readFile: read, writeFile: write, appendFile } = await import('node:fs/promises');
+  const base = await sessionFixture('codex');
+  const turn = (id: string, second: number, text: string) => [
+    { type: 'event_msg', timestamp: at(second), payload: { type: 'task_started', turn_id: id } },
+    { type: 'turn_context', timestamp: at(second), payload: { turn_id: id, cwd: base.workspace } },
+    { type: 'response_item', timestamp: at(second + 1), payload: { type: 'message', role: 'assistant',
+      content: [{ type: 'output_text', text }] } },
+    { type: 'event_msg', timestamp: at(second + 2), payload: { type: 'task_complete', turn_id: id } },
+  ];
+  await write(base.source, jsonl([
+    { type: 'session_meta', timestamp: at(0), payload: { id: 'session-upgrade', cwd: base.workspace } },
+    ...turn('55555555-5555-4555-8555-555555555555', 1, 'FIRST-TURN'),
+  ]));
+  await capture('codex', contentPolicy(), 'upgrade', base);
+  const ledgerRoot = join(base.root, 'ledger-upgrade');
+  const ledgerFile = join(ledgerRoot, (await readdir(ledgerRoot, { recursive: true })).map(String).find((name) => name.endsWith('.json'))!);
+  const older = JSON.parse(await read(ledgerFile, 'utf8')) as Record<string, unknown>;
+  delete older.excludedValueDigests;
+  await write(ledgerFile, `${JSON.stringify(older)}\n`);
+  await appendFile(base.source, jsonl(turn('66666666-6666-4666-8666-666666666666', 10, 'SECOND-TURN')));
+  const sentEarlier = `sha256:${'e'.repeat(64)}`;
+  const committed: TrajectoryCapsule[] = [];
+  const report = await captureSessionSegments({
+    organizationId: ORGANIZATION, deviceId: DEVICE, workspaceId: WORKSPACE_ID, workspacePath: base.workspace,
+    provider: 'codex', sources: [base.source], policy: contentPolicy(), ledgerRoot, idleMinutes: 30,
+    now: () => new Date(Date.now() + 3_600_000),
+    store: {
+      async commit({ capsule }) { committed.push(capsule); },
+      async head() { return { revision: 1, capsuleHash: sentEarlier }; },
+      async sync() {},
+    },
+  });
+  assert.deepEqual(report.sessions.map((session) => [session.failure, session.stoppedReason]), [[null, null]]);
+  assert.equal(committed.length, 0, 'the copy already sent is kept, nothing is committed again');
+  const ledger = JSON.parse(await read(ledgerFile, 'utf8')) as { segments: Array<{ capsuleHash: string }>; excludedValueDigests?: string[] };
+  assert.equal(ledger.segments.at(-1)!.capsuleHash, sentEarlier);
+  assert.ok(Array.isArray(ledger.excludedValueDigests));
+});
