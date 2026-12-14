@@ -139,6 +139,7 @@ import { namedSessionPaths, namedSessionRequest, readNamedSession, saveNamedSess
 import {NamedSessionTransportFailure, namedSessionReadinessDiagnostic,
   namedSessionReadinessDiagnosticRequested} from './namedSessionTransportDiagnostic.js';
 import { queueNamedSessionEvidence } from './namedSessionEvidence.js';
+import { fileExcludedValueStore } from './excludedValueStore.js';
 import {waitForNamedSessionStartup} from './namedSessionStartup.js';
 import {observeNamedSessionStartupChild} from './namedSessionStartupChild.js';
 import {namedSessionStartupPhaseError, type NamedSessionStartupPhase} from './namedSessionStartupDiagnostic.js';
@@ -4839,7 +4840,8 @@ async function capture(flags: Map<string, string | boolean>, batch = false): Pro
     const capsules = [];
     const syncResults = [];
     if (fabric) await syncPendingRetentionCapsules(vault, fabric, policy, registered.workspaceId);
-    const echoDigests = excludedValueDigestsBySource(sessions, policy, registered.workspaceId);
+    const echoDigests = excludedValueDigestsBySource(sessions, policy, registered.workspaceId,
+      new Set((batch ? sessions : [session]).map((selected) => selected.sourcePath)));
     for (const selected of batch ? sessions : [session]) {
       const rawTurn = Buffer.from(`${selected.records.map((record) => JSON.stringify(record.native)).join('\n')}\n`);
       const rawContentId = sha256(rawTurn);
@@ -4883,6 +4885,7 @@ async function capture(flags: Map<string, string | boolean>, batch = false): Pro
             revision: (fabric ? serverHead!.revision : latestMetadata!.revision) + 1,
             previousRevisionHash: fabric ? serverHead!.capsuleHash : latestMetadata!.capsuleHash,
             captureProvenance: captureProvenance(selected.endedAt),
+            excludedValueDigests: echoDigests.get(selected.sourcePath) ?? [],
           })
           : firstRevision;
       const validation = await validateContract(resolve(import.meta.dirname, 'schemas'), trajectoryCapsuleSchemaId(capsule), capsule);
@@ -6268,7 +6271,8 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
         const binding = await vault.getProviderSessionBinding(registration!.bindingId, registration!.identity);
         if (!binding) throw new Error('named_session_binding_unavailable');
         // The existing relay rechecks current authority, disclosure limits and device binding before upload.
-        return queueNamedSessionEvidence({ vault, capture, binding, policy: current });
+        return queueNamedSessionEvidence({ vault, capture, binding, policy: current,
+          excludedValues: fileExcludedValueStore(resolve(dharmaHome(), 'excluded-values')) });
       },
       openTransport: async () => transport!, channelTransport,
       verifier: { resolvePublicKey: trust.resolvePublicKey, consume: async id => { if (consumed.has(id)) return false; consumed.add(id); return true; } },
@@ -7707,9 +7711,15 @@ export function evidenceExpansionContent(sourceRecords: unknown[], policy: Organ
  * Digests of values read from excluded paths, per session file. Discovery returns a file as one
  * session per turn; each turn's capsule redacts values read in any turn of the same file.
  */
-export function excludedValueDigestsBySource(sessions: ProviderSession[], policy: OrganizationPolicy, workspaceId: string) {
-  const bySource = new Map<string, ProviderSession['records']>();
-  for (const session of sessions) bySource.set(session.sourcePath, [...(bySource.get(session.sourcePath) ?? []), ...session.records]);
+export function excludedValueDigestsBySource(sessions: ProviderSession[], policy: OrganizationPolicy, workspaceId: string,
+  sources?: ReadonlySet<string>) {
+  const bySource = new Map<string, ProviderSession['records'][number][]>();
+  for (const session of sessions) {
+    if (sources && !sources.has(session.sourcePath)) continue;
+    const records = bySource.get(session.sourcePath);
+    if (records) records.push(...session.records);
+    else bySource.set(session.sourcePath, [...session.records]);
+  }
   return new Map([...bySource].map(([source, records]) => [source, excludedValueDigests(records, policy.evidence.excludePaths, workspaceId)]));
 }
 

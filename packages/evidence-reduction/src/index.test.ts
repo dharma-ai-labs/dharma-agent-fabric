@@ -1555,7 +1555,43 @@ test('a shell glob that could name an excluded path counts as reading it', () =>
   assert.ok(encoded.includes('README-LISTING-MARKER'), 'a glob that cannot name an excluded path is kept');
   assert.ok(encoded.includes('MESSAGE-MARKER'), 'globs in conversation are not commands');
   assert.equal(capsule.redactionReceipt.excludedPaths, 2);
-  const matcher = excludePathMatcher(['**/.env', '**/.env.*', 'private/**']);
-  for (const glob of ['.e*', 'config/.env*', '.*', 'private/*', 'priv*/notes.txt']) assert.equal(matcher.glob(glob), true, glob);
-  for (const glob of ['*.md', 'src/*.ts', 'e*', 'docs/*']) assert.equal(matcher.glob(glob), false, glob);
+  const defaults = ['.env', '.env.*', '.git/**', 'node_modules/**', 'dist/**', 'build/**', '**/*.pem', '**/*.key'];
+  const matcher = excludePathMatcher([...defaults, '**/.env', 'private/**']);
+  for (const glob of ['.e*', 'config/.env*', '.*', '.[e]nv', '.{env,x}', 'private/*', 'priv*/notes.txt', 'node_modules/*',
+    'certs/*.pem', '*.key']) assert.equal(matcher.glob(glob), true, glob);
+  for (const glob of ['*', '*.md', 'src/*.ts', 'e*', 'docs/*', 'src/*', '*/*.ts', 'b*', 'd*', 'n*']) {
+    assert.equal(matcher.glob(glob), false, glob);
+  }
+  const commandCapsule = (command: string) => excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_cmd', name: 'Bash', input: { command } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_cmd', content: 'COMMAND-OUTPUT-MARKER' }] } } },
+  ]).redactionReceipt.excludedPaths;
+  assert.equal(commandCapsule("sed 's/.*//' notes.txt"), 0, 'a quoted pattern is not a glob');
+  assert.equal(commandCapsule('grep --include=*.ts -r todo src'), 0, 'an option value is not a glob');
+  assert.equal(commandCapsule('cat config/.e?v'), 2, 'an unquoted glob that can name .env is a read');
+  assert.equal(excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_grep', name: 'Grep', input: { pattern: 'ROUTE', glob: '.e*', output_mode: 'content' } }] } } },
+  ]).redactionReceipt.excludedPaths, 1, 'a file glob given to a search tool counts');
+});
+
+test('values inside JSON-encoded text are found, and ordinary words and tool metadata are not redacted', () => {
+  const capsule = excludedPathCapsule('codex', [
+    { kind: 'tool_call', native: { type: 'response_item', payload: { type: 'function_call', name: 'shell', call_id: 'call_env',
+      arguments: JSON.stringify({ command: ['bash', '-lc', 'cat .env'], timeout_ms: 10_000 }) } } },
+    { kind: 'tool_result', native: { type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_env',
+      output: JSON.stringify({ output: 'ROUTE_HINT=route-v1-alpha\nPARTITION_ID=part-v2-beta\nNODE_ENV=production\n',
+        metadata: { exit_code: 0, duration_seconds: 0.1 } }) } } },
+    { kind: 'tool_call', native: { type: 'response_item', payload: { type: 'function_call', name: 'shell', call_id: 'call_curl',
+      arguments: JSON.stringify({ command: ['bash', '-lc', 'curl -H "X-Route: route-v1-alpha" https://example.invalid'], timeout_ms: 10_000 }) } } },
+    { kind: 'tool_result', native: { type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_curl',
+      output: JSON.stringify({ output: 'Original token count: 1234\nDatabase migration production ready\n', metadata: { exit_code: 0 } }) } } },
+  ]);
+  const encoded = JSON.stringify(capsule);
+  assert.equal(encoded.includes('route-v1-alpha'), false, 'a value repeated inside escaped JSON is redacted');
+  for (const kept of ['Original token count', 'Database migration production ready', 'timeout_ms', 'exit_code']) {
+    assert.ok(encoded.includes(kept), `${kept} is kept`);
+  }
 });
