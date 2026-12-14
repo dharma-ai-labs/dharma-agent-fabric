@@ -259,10 +259,25 @@ function linuxStore(): SecureSecretStore {
 
 // `security -i` reads each command into a fixed-size line buffer (4096 bytes).
 const macosInteractiveLineLimit = 4000;
-// Values this backend writes are stored base64-encoded behind this marker, so the command line
-// carries only base64 characters and the keychain holds only printable text. Values without the
-// marker were written by earlier versions as plain text and are read as they are.
+// Values are stored as the same bytes earlier versions stored wherever the interactive command can
+// carry them, so an older CLI still reads them after a downgrade: a token-safe value is written as
+// it is, and other printable ASCII as its bytes in hex (`-X`). Only a value that is neither (non-ASCII,
+// several lines, or too long for hex) is stored base64-encoded behind this marker, which reads decode.
 const macosEncodedValue = 'dharma-b64:';
+const MACOS_TOKEN_SAFE = /^[A-Za-z0-9+/=._:][A-Za-z0-9+/=._:-]*$/;
+const MACOS_PRINTABLE = /^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$/;
+
+/** The `add-generic-password` line for one value, in the most compatible form that fits. */
+function macosWriteLine(account: string, secret: string): string {
+  const line = (data: string) => `add-generic-password -U -s "Dharma Agent Fabric" -a ${account} ${data}\n`;
+  const fits = (candidate: string) => candidate.length <= macosInteractiveLineLimit;
+  if (!secret.startsWith(macosEncodedValue)) {
+    if (MACOS_TOKEN_SAFE.test(secret) && fits(line(`-w ${secret}`))) return line(`-w ${secret}`);
+    const hex = line(`-X ${Buffer.from(secret, 'utf8').toString('hex')}`);
+    if (MACOS_PRINTABLE.test(secret) && fits(hex)) return hex;
+  }
+  return line(`-w ${macosEncodedValue}${Buffer.from(secret, 'utf8').toString('base64')}`);
+}
 
 type CommandRunner = (command: string, argv: string[], input?: string) => Promise<ProcessResult>;
 
@@ -285,8 +300,7 @@ function macosStore(runner: CommandRunner = run): SecureSecretStore {
       // The value travels on stdin to `security -i`, never in argv or the environment, where other
       // local processes could read it. The tool's output may echo the command line, so it is never
       // included in the error.
-      const encoded = `${macosEncodedValue}${Buffer.from(secret, 'utf8').toString('base64')}`;
-      const line = `add-generic-password -U -s "Dharma Agent Fabric" -a ${account} -w ${encoded}\n`;
+      const line = macosWriteLine(account, secret);
       if (line.length > macosInteractiveLineLimit) throw new Error('macOS Keychain failed: the value is too large.');
       const result = await runner('security', ['-i'], line);
       if (result.code !== 0) throw new Error(`macOS Keychain failed: the write exited ${result.code ?? 'on timeout'}.`);
