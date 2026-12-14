@@ -843,6 +843,35 @@ async function boundedJsonlLines(
   }
 }
 
+// The fields that state a provider session's working directory: a record's own top-level `cwd`
+// (Claude writes it on each record), and for Codex the session header and each turn's context.
+// Paths inside tool inputs and outputs are content, not context, and never bind a record.
+function contextWorkspace(provider: 'claude' | 'codex', native: Record<string, unknown>): string | null {
+  if (typeof native.cwd === 'string' && native.cwd.length > 0) return native.cwd;
+  if (provider !== 'codex' || (native.type !== 'session_meta' && native.type !== 'turn_context')) return null;
+  const payload = object(native.payload);
+  return typeof payload.cwd === 'string' && payload.cwd.length > 0 ? payload.cwd : null;
+}
+
+type WorkspaceContext = 'inside' | 'outside' | 'unknown';
+
+/**
+ * Follows the working directory a session is in. A record that states one is admitted when it is
+ * inside the workspace; a record that states none inherits the context in effect. A Codex record
+ * is admitted only under a context known to be inside; Claude writes `cwd` on its conversation
+ * records, so its few cwd-less records are admitted unless the last context was outside.
+ */
+function workspaceContextTracker(provider: 'claude' | 'codex', workspace: string, initial: WorkspaceContext) {
+  let context = initial;
+  return {
+    reset(value: WorkspaceContext) { context = value; },
+    admit(cwd: string | null): boolean {
+      if (cwd) context = insideWorkspace(workspace, cwd) ? 'inside' : 'outside';
+      return provider === 'codex' || cwd ? context === 'inside' : context !== 'outside';
+    },
+  };
+}
+
 async function parseSessionFile(
   provider: Exclude<ProviderId, 'agy' | 'hermes'>,
   path: string,
@@ -861,8 +890,12 @@ async function parseSessionFile(
   const markCurrentTurnPartial = () => {
     for (const record of records.slice(currentTurnStart)) record.coverage = 'partial';
   };
+  const context = workspaceContextTracker(provider, workspace, 'unknown');
+  const admitted = new Set<SourceRecord>();
   for (const [index, value] of bounded.lines.entries()) {
     line += 1;
+    // The head and tail windows are not contiguous: a context seen in the head does not reach the tail.
+    if (index === bounded.tailOffset) context.reset('unknown');
     if (!value.trim()) continue;
     if (Buffer.byteLength(value) > maximumRecordBytes) {
       omitted = true;
@@ -891,9 +924,9 @@ async function parseSessionFile(
     if (recordTurnId({ native, sourcePath: path, line, workspace: null, timestamp: null, kind: 'metadata' })) {
       currentTurnStart = records.length;
     }
-    const cwd = findString(native, ['cwd', 'workspace', 'workspace_path', 'working_directory']);
+    const cwd = contextWorkspace(provider, native);
     const timestamp = findString(native, ['timestamp', 'created_at', 'createdAt', 'time']);
-    records.push({
+    const record: SourceRecord = {
       native,
       sourcePath: path,
       line,
@@ -901,11 +934,13 @@ async function parseSessionFile(
       timestamp,
       kind: provider === 'claude' ? claudeSessionRecordKind(native) : inferKind(native),
       coverage: bounded.tailOffset === null || (inTail && tailTurnReady) ? 'observed' : 'partial',
-    });
+    };
+    records.push(record);
+    if (context.admit(cwd)) admitted.add(record);
   }
   const bound = records.filter((record) => record.workspace && insideWorkspace(workspace, record.workspace));
   if (bound.length === 0) return null;
-  const effective = records.filter((record) => !record.workspace || insideWorkspace(workspace, record.workspace));
+  const effective = records.filter((record) => admitted.has(record));
   const { startedAt, endedAt } = recordTimeRange(effective, fileStat.birthtime, fileStat.mtime);
   const sourceHash = createHash('sha256').update(path).digest('hex');
   return {
@@ -982,8 +1017,9 @@ export async function* readSessionTurns(input: {
   let resumedPart = Boolean(resume && resume.partStartOffset < startOffset);
   let codexTurnId: string | null = resume?.turnId ?? null;
   // Codex records the working directory on the turn context, not on each item:
-  // the last one seen governs the items after it.
-  let codexContextOutside = false;
+  // the last one seen governs the items after it. A read resumed inside a file
+  // continues a turn the caller already admitted.
+  const context = workspaceContextTracker(input.provider, input.workspace, startOffset > 0 ? 'inside' : 'unknown');
   // Inside a turn, the next turn start ends it, as in a read from the start of the file.
   let opened = Boolean(resume);
   let position = startOffset;
@@ -1031,9 +1067,8 @@ export async function* readSessionTurns(input: {
       turn.coverage = 'partial';
       return completed;
     }
-    const cwd = findString(native, ['cwd', 'workspace', 'workspace_path', 'working_directory']);
-    if (cwd && input.provider === 'codex') codexContextOutside = !insideWorkspace(input.workspace, cwd);
-    if ((cwd && !insideWorkspace(input.workspace, cwd)) || (!cwd && codexContextOutside)) {
+    const cwd = contextWorkspace(input.provider, native);
+    if (!context.admit(cwd)) {
       turn.coverage = 'partial';
       return completed;
     }
@@ -1106,7 +1141,7 @@ export async function listProviderSessionFiles(provider: 'claude' | 'codex', roo
 }
 
 /** A session belongs to a workspace when its first recorded working directory is inside it. */
-export async function sessionWorkspaceQualified(_provider: 'claude' | 'codex', path: string, workspace: string): Promise<boolean> {
+export async function sessionWorkspaceQualified(provider: 'claude' | 'codex', path: string, workspace: string): Promise<boolean> {
   const handle = await open(path, 'r');
   try {
     const buffer = Buffer.alloc(4 * 1_048_576);
@@ -1117,7 +1152,7 @@ export async function sessionWorkspaceQualified(_provider: 'claude' | 'codex', p
       let native: unknown;
       try { native = JSON.parse(line); } catch { continue; }
       if (!native || typeof native !== 'object' || Array.isArray(native)) continue;
-      const cwd = findString(native as Record<string, unknown>, ['cwd', 'workspace', 'workspace_path', 'working_directory']);
+      const cwd = contextWorkspace(provider, native as Record<string, unknown>);
       if (cwd) return insideWorkspace(workspace, cwd);
     }
     return false;
