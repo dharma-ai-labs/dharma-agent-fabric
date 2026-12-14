@@ -383,66 +383,115 @@ function referencesExcludedCandidate(value: unknown, excluded: (candidate: strin
 }
 
 // Provider records link a tool call to its result only through a call id. A result rarely names
-// the file it came from (`cat .env` output carries no path), so exclusion has to follow the link.
+// the file it came from (`cat .env` output carries no path), so exclusion has to follow the link,
+// and through a background job's handle to later reads of that job's output.
 const TOOL_LINK_KEYS = new Set(['callid', 'tooluseid', 'toolcallid', 'parenttooluseid', 'sourcetooluseid']);
-const TOOL_CALL_TYPES = /^(?:tool_use|server_tool_use|mcp_tool_use|function_call|custom_tool_call|local_shell_call|tool_call)$|_begin$/;
+const TOOL_HANDLE_KEYS = new Set(['bashid', 'shellid', 'backgroundtaskid', 'taskid']);
+const TOOL_CALL_TYPES = /^(?:tool_use|server_tool_use|mcp_tool_use|function_call|custom_tool_call|local_shell_call|tool_call|function)$|_begin$/;
 const TOOL_OUTPUT_TYPES = /^(?:tool_result|function_call_output|custom_tool_call_output|local_shell_call_output|exec_command_output_delta|progress|bash_progress)$|_end$/;
+// Fields with which a result states the invocation it came from; such a result is judged on its own.
+const SELF_DESCRIBING_KEYS = new Set(['command', 'cmd', 'arguments', 'input']);
+// Codex reports a running command's session in its output and polls it with write_stdin.
+const CODEX_EXEC_SESSION = /\bsession ID:? (\d+)/gi;
+const CLAUDE_BACKGROUND_ID = /\bbackground with ID:? ([A-Za-z0-9_-]+)/gi;
 
-interface ToolLinks { ids: Set<string>; calls: Set<string>; output: boolean }
+interface ToolLinks { ids: Set<string>; handles: Set<string>; calls: Set<string>; output: boolean; selfDescribing: boolean }
 
 function toolLinks(native: unknown, kind: string | undefined): ToolLinks {
-  const links: ToolLinks = { ids: new Set(), calls: new Set(), output: kind === 'tool_result' };
+  const links: ToolLinks = { ids: new Set(), handles: new Set(), calls: new Set(), output: kind === 'tool_result', selfDescribing: false };
   const pending: Array<{ value: unknown; depth: number }> = [{ value: native, depth: 0 }];
+  const scanText = (text: string) => {
+    for (const match of text.matchAll(CODEX_EXEC_SESSION)) links.handles.add(`exec:${match[1]}`);
+    for (const match of text.matchAll(CLAUDE_BACKGROUND_ID)) links.handles.add(`job:${match[1]}`);
+  };
   while (pending.length > 0) {
     const { value, depth } = pending.pop()!;
-    if (depth > 64 || !value || typeof value !== 'object') continue;
+    if (depth > 64) continue;
+    if (typeof value === 'string') {
+      scanText(value);
+      continue;
+    }
+    if (!value || typeof value !== 'object') continue;
     if (Array.isArray(value)) {
       for (const item of value) pending.push({ value: item, depth: depth + 1 });
       continue;
     }
     const node = value as Record<string, unknown>;
     const type = typeof node.type === 'string' ? node.type.toLowerCase() : '';
-    const output = TOOL_OUTPUT_TYPES.test(type);
+    const output = TOOL_OUTPUT_TYPES.test(type) || node.role === 'tool';
     const call = !output && TOOL_CALL_TYPES.test(type);
-    if (output) links.output = true;
+    if (output) {
+      links.output = true;
+      if (Object.keys(node).some((key) => SELF_DESCRIBING_KEYS.has(key.toLowerCase()))) links.selfDescribing = true;
+    }
+    if (call && node.name === 'write_stdin' && typeof node.arguments === 'string') {
+      try {
+        const parsed = JSON.parse(node.arguments) as { session_id?: unknown };
+        if (typeof parsed.session_id === 'number' || typeof parsed.session_id === 'string') links.handles.add(`exec:${parsed.session_id}`);
+      } catch {}
+    }
     for (const [key, child] of Object.entries(node)) {
       const linkKey = key.toLowerCase().replace(/[_-]/g, '');
-      if (typeof child === 'string' && child && (TOOL_LINK_KEYS.has(linkKey) || (call && linkKey === 'id'))) {
-        links.ids.add(child);
-        if (call) links.calls.add(child);
+      const scalar = typeof child === 'string' || typeof child === 'number' ? String(child) : '';
+      if (scalar && (TOOL_LINK_KEYS.has(linkKey) || ((call || output) && linkKey === 'id'))) {
+        links.ids.add(scalar);
+        if (call) links.calls.add(scalar);
+      } else if (scalar && TOOL_HANDLE_KEYS.has(linkKey)) {
+        links.handles.add(`job:${scalar}`);
       } else if (child && typeof child === 'object') {
         pending.push({ value: child, depth: depth + 1 });
+      } else if (typeof child === 'string') {
+        scanText(child);
       }
     }
   }
   return links;
 }
 
+export type ToolRecordOmission = 'configured_excluded_path' | 'unqualified_tool_result';
+
 /**
  * Which records must be omitted because of configured excluded paths, judged across the records
- * together rather than one at a time: a record that names an excluded path, every record that
- * shares a tool call id with one, and every tool result whose call is not among these records
- * (its source cannot be qualified). Returns one flag per record.
+ * together rather than one at a time. A record that names an excluded path is omitted, and so is
+ * every record linked to an omitted one by a tool call id or a background job handle (repeated
+ * until nothing new is linked). When any path is excluded, a tool result that neither states its
+ * own invocation nor has its call among these records cannot be qualified and is omitted as
+ * `unqualified_tool_result`. Returns one entry per record: the reason, or null to keep it.
  */
 export function excludedToolRecords(
   records: ReadonlyArray<{ native: unknown; kind?: string }>,
   excludePaths: string[],
-): boolean[] {
+): Array<ToolRecordOmission | null> {
   const matcher = excludePathMatcher(excludePaths);
-  const direct = records.map((record) => referencesExcludedCandidate(record.native, matcher, '', 0));
+  const result: Array<ToolRecordOmission | null> = records.map((record) => (
+    referencesExcludedCandidate(record.native, matcher, '', 0) ? 'configured_excluded_path' : null));
   // With nothing excluded there is no source to protect; only the direct check (depth bound) applies.
-  if (excludePaths.length === 0) return direct;
+  if (excludePaths.length === 0) return result;
   const links = records.map((record) => toolLinks(record.native, record.kind));
-  const excludedIds = new Set<string>();
-  const knownCalls = new Set<string>();
+  const byKey = new Map<string, number[]>();
+  const keysOf = (link: ToolLinks) => [...[...link.ids].map((id) => `id:${id}`), ...[...link.handles].map((handle) => `handle:${handle}`)];
   links.forEach((link, index) => {
-    if (direct[index]) link.ids.forEach((id) => excludedIds.add(id));
-    link.calls.forEach((id) => knownCalls.add(id));
+    for (const key of keysOf(link)) byKey.set(key, [...(byKey.get(key) ?? []), index]);
   });
-  return records.map((_, index) => {
+  const queue = result.flatMap((reason, index) => reason ? [index] : []);
+  const spent = new Set<string>();
+  while (queue.length > 0) {
+    for (const key of keysOf(links[queue.pop()!]!)) {
+      if (spent.has(key)) continue;
+      spent.add(key);
+      for (const linked of byKey.get(key) ?? []) {
+        if (result[linked]) continue;
+        result[linked] = 'configured_excluded_path';
+        queue.push(linked);
+      }
+    }
+  }
+  const knownCalls = new Set(links.flatMap((link) => [...link.calls]));
+  return result.map((reason, index) => {
+    if (reason) return reason;
     const link = links[index]!;
-    if (direct[index] || [...link.ids].some((id) => excludedIds.has(id))) return true;
-    return link.output && ![...link.ids].some((id) => knownCalls.has(id));
+    return link.output && !link.selfDescribing && ![...link.ids].some((id) => knownCalls.has(id))
+      ? 'unqualified_tool_result' : null;
   });
 }
 
@@ -989,13 +1038,15 @@ export function buildTrajectoryCapsule(input: {
   const excludedRecords = excludedToolRecords(input.session.records, input.policy.evidence.excludePaths);
   for (const [index, record] of input.session.records.entries()) {
     const recordKind = normalizedReducedEventKind(record.kind);
-    const excludedPath = excludedRecords[index]!;
-    if (excludedPath) {
+    const omission = excludedRecords[index] ?? null;
+    if (omission === 'configured_excluded_path') {
       stats.classes.add('configured_excluded_path');
       stats.excludedPaths += 1;
+    } else if (omission) {
+      stats.classes.add('automatic_content_omission');
     }
-    const redactedNative = excludedPath
-      ? { contentOmitted: true, omissionReason: 'configured_excluded_path' }
+    const redactedNative = omission
+      ? { contentOmitted: true, omissionReason: omission }
       : redactValue(captureContentRecord(record.native, captureContent), stats, '', {
         pseudonymizeIdentity: input.policy.evidence.pseudonymizeIdentity,
         replaceSecretFieldNames: true,

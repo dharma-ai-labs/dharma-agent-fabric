@@ -7700,12 +7700,15 @@ export function evidenceExpansionContent(sourceRecords: unknown[], policy: Organ
 }
 
 /**
- * Whether a requested evidence range must be withheld for a configured excluded path. The records
- * are judged together: a tool result is withheld with its excluded call, and a result whose call
- * lies outside the range cannot be qualified and is withheld too.
+ * Why a requested evidence range must be withheld, or null to send it. The records are judged
+ * together: a tool result is withheld with its excluded call, and a result whose call lies outside
+ * the range cannot be qualified and is withheld too.
  */
-export function evidenceRangeExcluded(sourceRecords: unknown[], policy: OrganizationPolicy): boolean {
-  return excludedToolRecords(sourceRecords.map((native) => ({ native })), policy.evidence.excludePaths).some(Boolean);
+export function evidenceRangeExclusion(sourceRecords: unknown[], policy: OrganizationPolicy):
+  'configured_excluded_path' | 'unqualified_tool_result' | null {
+  const reasons = excludedToolRecords(sourceRecords.map((native) => ({ native })), policy.evidence.excludePaths);
+  return reasons.includes('configured_excluded_path') ? 'configured_excluded_path'
+    : reasons.includes('unqualified_tool_result') ? 'unqualified_tool_result' : null;
 }
 
 async function processEvidenceRequest(
@@ -7814,8 +7817,9 @@ async function processEvidenceRequest(
           excluded.push({ contentId: selector.contentId, reasonCode: 'malformed_structured_content' });
           continue;
         }
-        if (evidenceRangeExcluded(sourceRecords, policy)) {
-          excluded.push({ contentId: selector.contentId, reasonCode: 'configured_excluded_path' });
+        const rangeExclusion = evidenceRangeExclusion(sourceRecords, policy);
+        if (rangeExclusion) {
+          excluded.push({ contentId: selector.contentId, reasonCode: rangeExclusion });
           continue;
         }
         const redactedValue = evidenceExpansionContent(sourceRecords, policy, stats);
