@@ -32,7 +32,8 @@ function object(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-function sourceRecords(capture: CodexLocalWorkCapture, workspace: string, checkTurnState = true): SourceRecord[] {
+// With `strict` false (only to collect values read from excluded paths), records are taken as they are.
+function sourceRecords(capture: CodexLocalWorkCapture, workspace: string, strict = true): SourceRecord[] {
   const records: SourceRecord[] = [], completed = new Set<string>();
   if (capture.schema === 'dharma.codex-local-work-capture/v2') {
     records.push({ native: { type: 'user_message', content: capture.request.params.input,
@@ -54,13 +55,13 @@ function sourceRecords(capture: CodexLocalWorkCapture, workspace: string, checkT
   for (const event of capture.events) {
     const { method } = event.notification, params = object(event.notification.params);
     const turn = object(params.turn);
-    if (params.threadId !== capture.providerThreadId
+    if (strict && (params.threadId !== capture.providerThreadId
       || (params.turnId !== undefined && params.turnId !== capture.providerTurnId)
-      || (turn.id !== undefined && turn.id !== capture.providerTurnId)) throw new Error('named_session_evidence_scope_mismatch');
+      || (turn.id !== undefined && turn.id !== capture.providerTurnId))) throw new Error('named_session_evidence_scope_mismatch');
     if (method === 'item/started' || method === 'item/completed') {
       addItem(object(params.item), event.receivedAt, method === 'item/started');
     } else if (method === 'turn/completed') {
-      if (checkTurnState && turn.status !== capture.providerTurnState) throw new Error('named_session_evidence_integrity_failed');
+      if (strict && turn.status !== capture.providerTurnState) throw new Error('named_session_evidence_integrity_failed');
       if (Array.isArray(turn.items)) for (const item of turn.items) addItem(object(item), event.receivedAt, false);
       records.push({ native: { type: 'session_state', status: turn.status, error: turn.error ?? null },
         sourcePath: 'dharma-codex-turn', line: records.length + 1, workspace, timestamp: event.receivedAt,

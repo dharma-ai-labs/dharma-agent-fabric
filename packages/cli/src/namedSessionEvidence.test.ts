@@ -367,3 +367,28 @@ test('the excluded value store fails closed when a session has read more than it
     /excluded_value_digest_limit/);
   assert.equal((await store.before('session', '2026-12-13T00:00:02.000Z')).length, 19_999);
 });
+
+test('a named turn without a turn id still keeps the values it read', async () => {
+  const { fileExcludedValueStore } = await import('./excludedValueStore.js');
+  const store = fileExcludedValueStore(await mkdtemp(join(tmpdir(), 'named-evidence-no-turn-id-')));
+  const base = fixture();
+  const turn = (startedAt: string, items: Array<Record<string, unknown>>, withoutTurnId = false) => {
+    const turnId = randomUUID();
+    const events = [
+      ...items.map((item) => ({ method: 'item/completed', params: { threadId: base.binding.sessionId, turnId, item } })),
+      { method: 'turn/completed', params: { threadId: base.binding.sessionId, turn: { id: turnId, status: 'completed', items: [] } } },
+    ].map((notification, sequence) => ({ sequence, receivedAt: startedAt, notification }));
+    return { ...base, capture: { ...base.capture, captureId: randomUUID(), workId: randomUUID(),
+      providerTurnId: withoutTurnId ? null : turnId, ...(withoutTurnId ? { coverage: 'unavailable' as const } : {}),
+      startedAt, closedAt: startedAt, events, eventsHash: `sha256:${createHash('sha256').update(JSON.stringify(events)).digest('hex')}` } };
+  };
+  await withVault(async (vault) => {
+    const first = await queueNamedSessionEvidence({ vault, excludedValues: store, ...turn(new Date(Date.now() - 5_000).toISOString(), [
+      { id: 'command-env', type: 'commandExecution', command: 'cat .env', exitCode: 0, aggregatedOutput: 'ROUTE=no-turn-id-value-3' }], true) });
+    assert.equal(first.state, 'unavailable');
+    await queueNamedSessionEvidence({ vault, excludedValues: store, ...turn(new Date(Date.now() - 1_000).toISOString(), [
+      { id: 'answer-2', type: 'agentMessage', phase: 'final_answer', text: 'It was no-turn-id-value-3.' }]) });
+    const capsule = (await vault.listPendingCapsuleSyncs())[0]!.capsule as { redactionReceipt: { classes: string[] } };
+    assert.ok(capsule.redactionReceipt.classes.includes('configured_excluded_path'));
+  });
+});
