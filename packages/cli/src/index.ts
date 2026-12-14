@@ -13,7 +13,7 @@ import {
   validateTrustedServerSigningKeysetContract, verifyCanonicalObject, verifyInitialServerSigningKeyset,
   type ProviderCapability, type ProviderId, type TrustedServerSigningKeyset,
 } from '@dharma-ai-labs/agent-fabric-contracts';
-import { buildTrajectoryCapsule, captureContentRecord, containsDisallowedLocalPath, isCaptureContent, policyCaptureContent, redactValue, referencesExcludedPath, trajectoryCapsuleHash, trajectorySegmentSessionLink, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
+import { buildTrajectoryCapsule, captureContentRecord, containsDisallowedLocalPath, isCaptureContent, policyCaptureContent, redactValue, excludedToolRecords, trajectoryCapsuleHash, trajectorySegmentSessionLink, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import { assertPolicy, loadOrganizationPolicy, verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import { agyAdapter, claudeAdapter, codexAdapter, hermesAdapter, listProviderSessionFiles, providerAdapters, providerExecutionRecords, providerLaunch, providerProcessEnvironment, providerSessionId, sessionWorkspaceQualified, type ProviderSession } from '@dharma-ai-labs/agent-fabric-provider-adapters';
 import { assertSessionSegmentUploadAvailable, captureSessionSegments, relaySessionCaptureBlocked, relaySessionCaptureSettings, runRelaySessionCaptureTick, isDefinitiveSecretDisclosureRejection, sessionFailureDetail, type SessionSegmentCaptureReport, type SessionSegmentStore } from './sessionSegmentCapture.js';
@@ -7699,6 +7699,18 @@ export function evidenceExpansionContent(sourceRecords: unknown[], policy: Organ
   })).map((record) => JSON.stringify(record)).join('\n');
 }
 
+/**
+ * Why a requested evidence range must be withheld, or null to send it. The records are judged
+ * together: a tool result is withheld with its excluded call, and a result whose call lies outside
+ * the range cannot be qualified and is withheld too.
+ */
+export function evidenceRangeExclusion(sourceRecords: unknown[], policy: OrganizationPolicy):
+  'configured_excluded_path' | 'unqualified_tool_result' | null {
+  const reasons = excludedToolRecords(sourceRecords.map((native) => ({ native })), policy.evidence.excludePaths);
+  return reasons.includes('configured_excluded_path') ? 'configured_excluded_path'
+    : reasons.includes('unqualified_tool_result') ? 'unqualified_tool_result' : null;
+}
+
 async function processEvidenceRequest(
   fabric: AgentFabricClient,
   policy: Awaited<ReturnType<typeof loadOrganizationPolicy>>,
@@ -7805,8 +7817,9 @@ async function processEvidenceRequest(
           excluded.push({ contentId: selector.contentId, reasonCode: 'malformed_structured_content' });
           continue;
         }
-        if (referencesExcludedPath(sourceRecords, policy.evidence.excludePaths)) {
-          excluded.push({ contentId: selector.contentId, reasonCode: 'configured_excluded_path' });
+        const rangeExclusion = evidenceRangeExclusion(sourceRecords, policy);
+        if (rangeExclusion) {
+          excluded.push({ contentId: selector.contentId, reasonCode: rangeExclusion });
           continue;
         }
         const redactedValue = evidenceExpansionContent(sourceRecords, policy, stats);

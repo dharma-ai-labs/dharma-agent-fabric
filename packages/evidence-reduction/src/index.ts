@@ -357,7 +357,7 @@ function referencesExcludedCandidate(value: unknown, excluded: (candidate: strin
     }
     const normalizedKey = normalizedFieldName(key);
     const pathBearingKey = /(?:^|_)(?:path|file|filename|source|cwd)(?:$|_)/i.test(normalizedKey);
-    const serializedPayloadKey = /(?:^|_)(?:arguments?|args|command|cmd|input|payload|body|data|message|content)(?:$|_)/i.test(normalizedKey);
+    const serializedPayloadKey = /(?:^|_)(?:arguments?|args|command|cmd|chars|input|payload|body|data|message|content)(?:$|_)/i.test(normalizedKey);
     if (pathBearingKey || serializedPayloadKey) {
       const normalized = value.replaceAll('\\', '/');
       const candidates = [
@@ -380,6 +380,160 @@ function referencesExcludedCandidate(value: unknown, excluded: (candidate: strin
       });
   }
   return false;
+}
+
+// Provider records link a tool call to its result only through a call id. A result rarely names
+// the file it came from (`cat .env` output carries no path), so exclusion has to follow the link,
+// and through a background job's handle to later reads of that job's output.
+const TOOL_LINK_KEYS = new Set(['callid', 'tooluseid', 'toolcallid', 'parenttooluseid', 'sourcetooluseid']);
+// Keys that report a background job a record started, and the job tools that read one by handle.
+const JOB_START_KEYS = new Set(['backgroundtaskid', 'bashid', 'shellid', 'agentid']);
+const JOB_READ_KEYS = new Set(['bashid', 'shellid', 'taskid']);
+const JOB_READ_TOOLS = new Set(['BashOutput', 'KillShell', 'KillBash', 'TaskOutput', 'TaskStop', 'write_stdin']);
+const TOOL_CALL_TYPES = /^(?:tool_use|server_tool_use|mcp_tool_use|function_call|custom_tool_call|local_shell_call|tool_call|function)$|_begin$/;
+const TOOL_OUTPUT_TYPES = /^(?:tool_result|function_call_output|custom_tool_call_output|local_shell_call_output|exec_command_output_delta|progress|bash_progress)$|_end$/;
+// Fields with which a result states the invocation it came from; such a result is judged on its own.
+const SELF_DESCRIBING_KEYS = new Set(['command', 'cmd', 'arguments', 'input']);
+// Codex reports a running command's session in its output and polls it with write_stdin.
+const CODEX_EXEC_SESSION = /\bsession ID:? (\d+)/gi;
+const CLAUDE_BACKGROUND_ID = /\bbackground with ID:? ([A-Za-z0-9_-]+)/gi;
+
+interface ToolLinks {
+  ids: Set<string>;
+  /** Background job handles this record starts or reports (a result naming the job it launched). */
+  handles: Set<string>;
+  /** Background job handles a call reads by (BashOutput, KillShell, TaskOutput, write_stdin). */
+  reads: Set<string>;
+  calls: Set<string>;
+  /** Ids of this record's calls that read a job; their results echo the handle without starting it. */
+  readCalls: Set<string>;
+  output: boolean;
+  selfDescribing: boolean;
+}
+
+function toolLinks(native: unknown, kind: string | undefined): ToolLinks {
+  const links: ToolLinks = {
+    ids: new Set(), handles: new Set(), reads: new Set(), calls: new Set(), readCalls: new Set(),
+    output: kind === 'tool_result', selfDescribing: false,
+  };
+  type Scope = 'call' | 'read' | 'output' | null;
+  const pending: Array<{ value: unknown; depth: number; scope: Scope }> = [{ value: native, depth: 0, scope: null }];
+  // Only tool output reports the job a command started; the same words elsewhere are conversation.
+  const scanOutput = (text: string) => {
+    for (const match of text.matchAll(CODEX_EXEC_SESSION)) links.handles.add(`exec:${match[1]}`);
+    for (const match of text.matchAll(CLAUDE_BACKGROUND_ID)) links.handles.add(`job:${match[1]}`);
+  };
+  while (pending.length > 0) {
+    const { value, depth, scope: parentScope } = pending.pop()!;
+    if (depth > 64) continue;
+    if (typeof value === 'string') {
+      if (parentScope === 'output') scanOutput(value);
+      continue;
+    }
+    if (!value || typeof value !== 'object') continue;
+    if (Array.isArray(value)) {
+      for (const item of value) pending.push({ value: item, depth: depth + 1, scope: parentScope });
+      continue;
+    }
+    const node = value as Record<string, unknown>;
+    const type = typeof node.type === 'string' ? node.type.toLowerCase() : '';
+    const output = TOOL_OUTPUT_TYPES.test(type) || node.role === 'tool';
+    const call = !output && TOOL_CALL_TYPES.test(type);
+    const readsJob = call && typeof node.name === 'string' && JOB_READ_TOOLS.has(node.name);
+    const scope: Scope = output ? 'output' : readsJob ? 'read' : call ? 'call' : parentScope;
+    if (output) {
+      links.output = true;
+      if (Object.keys(node).some((key) => SELF_DESCRIBING_KEYS.has(key.toLowerCase()))) links.selfDescribing = true;
+    }
+    if (call && node.name === 'write_stdin' && typeof node.arguments === 'string') {
+      try {
+        const parsed = JSON.parse(node.arguments) as { session_id?: unknown };
+        if (typeof parsed.session_id === 'number' || typeof parsed.session_id === 'string') links.reads.add(`exec:${parsed.session_id}`);
+      } catch {}
+    }
+    for (const [key, child] of Object.entries(node)) {
+      const linkKey = key.toLowerCase().replace(/[_-]/g, '');
+      const scalar = typeof child === 'string' || typeof child === 'number' ? String(child) : '';
+      if (scalar && (TOOL_LINK_KEYS.has(linkKey) || ((call || output) && linkKey === 'id'))) {
+        links.ids.add(scalar);
+        if (call) links.calls.add(scalar);
+        if (readsJob) links.readCalls.add(scalar);
+      } else if (scalar && scope === 'read' && JOB_READ_KEYS.has(linkKey)) {
+        links.reads.add(`job:${scalar}`);
+      } else if (scalar && scope !== 'call' && scope !== 'read' && JOB_START_KEYS.has(linkKey)) {
+        links.handles.add(`job:${scalar}`);
+      } else if (child && typeof child === 'object') {
+        pending.push({ value: child, depth: depth + 1, scope });
+      } else if (typeof child === 'string' && scope === 'output') {
+        scanOutput(child);
+      }
+    }
+  }
+  return links;
+}
+
+export type ToolRecordOmission = 'configured_excluded_path' | 'unqualified_tool_result';
+
+/**
+ * Which records must be omitted because of configured excluded paths, judged across the records
+ * together rather than one at a time. A record that names an excluded path is omitted, and so is
+ * every record linked to an omitted one by a tool call id or a background job handle (repeated
+ * until nothing new is linked). When any path is excluded, a tool result that neither states its
+ * own invocation nor has its call among these records cannot be qualified and is omitted as
+ * `unqualified_tool_result`. Returns one entry per record: the reason, or null to keep it.
+ */
+export function excludedToolRecords(
+  records: ReadonlyArray<{ native: unknown; kind?: string }>,
+  excludePaths: string[],
+): Array<ToolRecordOmission | null> {
+  const matcher = excludePathMatcher(excludePaths);
+  const result: Array<ToolRecordOmission | null> = records.map((record) => (
+    referencesExcludedCandidate(record.native, matcher, '', 0) ? 'configured_excluded_path' : null));
+  // With nothing excluded there is no source to protect; only the direct check (depth bound) applies.
+  if (excludePaths.length === 0) return result;
+  const links = records.map((record) => toolLinks(record.native, record.kind));
+  const keysOf = (link: ToolLinks) => [
+    ...[...link.ids].map((id) => `id:${id}`),
+    ...[...link.handles, ...link.reads].map((handle) => `handle:${handle}`),
+  ];
+  const byKey = new Map<string, number[]>();
+  links.forEach((link, index) => {
+    for (const key of keysOf(link)) {
+      const indexes = byKey.get(key);
+      if (indexes) indexes.push(index);
+      else byKey.set(key, [index]);
+    }
+  });
+  // Marks every record linked to the seeds, by tool call id (and by job handle when `handles`).
+  const spread = (reason: ToolRecordOmission, seeds: number[], handles: boolean) => {
+    const queue = [...seeds];
+    const spent = new Set<string>();
+    while (queue.length > 0) {
+      for (const key of keysOf(links[queue.pop()!]!)) {
+        if (spent.has(key) || (!handles && !key.startsWith('id:'))) continue;
+        spent.add(key);
+        for (const linked of byKey.get(key) ?? []) {
+          if (result[linked]) continue;
+          result[linked] = reason;
+          queue.push(linked);
+        }
+      }
+    }
+  };
+  spread('configured_excluded_path', result.flatMap((reason, index) => reason ? [index] : []), true);
+  const knownCalls = new Set(links.flatMap((link) => [...link.calls]));
+  // A job read's own result repeats the handle it read; only other records can show the job started.
+  const readCalls = new Set(links.flatMap((link) => [...link.readCalls]));
+  const startedHandles = new Set(links.flatMap((link) => (
+    [...link.ids].some((id) => readCalls.has(id)) ? [] : [...link.handles])));
+  // A result without its call, or a read of a background job that was not started among these
+  // records, cannot be qualified; the read call's own results go with it.
+  const unqualified = links.flatMap((link, index) => !result[index]
+    && ((link.output && !link.selfDescribing && ![...link.ids].some((id) => knownCalls.has(id)))
+      || [...link.reads].some((handle) => !startedHandles.has(handle))) ? [index] : []);
+  for (const index of unqualified) result[index] = 'unqualified_tool_result';
+  spread('unqualified_tool_result', unqualified, false);
+  return result;
 }
 
 const LOCAL_PATH_PATTERNS = [
@@ -922,15 +1076,18 @@ export function buildTrajectoryCapsule(input: {
   let automaticInputBytes = 0;
   let automaticOutputBytes = 0;
   let eventPayloadBytes = 0;
+  const excludedRecords = excludedToolRecords(input.session.records, input.policy.evidence.excludePaths);
   for (const [index, record] of input.session.records.entries()) {
     const recordKind = normalizedReducedEventKind(record.kind);
-    const excludedPath = referencesExcludedPath(record.native, input.policy.evidence.excludePaths);
-    if (excludedPath) {
+    const omission = excludedRecords[index] ?? null;
+    if (omission === 'configured_excluded_path') {
       stats.classes.add('configured_excluded_path');
       stats.excludedPaths += 1;
+    } else if (omission) {
+      stats.classes.add('automatic_content_omission');
     }
-    const redactedNative = excludedPath
-      ? { contentOmitted: true, omissionReason: 'configured_excluded_path' }
+    const redactedNative = omission
+      ? { contentOmitted: true, omissionReason: omission }
       : redactValue(captureContentRecord(record.native, captureContent), stats, '', {
         pseudonymizeIdentity: input.policy.evidence.pseudonymizeIdentity,
         replaceSecretFieldNames: true,

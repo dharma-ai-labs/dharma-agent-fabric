@@ -914,8 +914,12 @@ test('customer-authorized content handles root globs, camelCase paths, and commo
           sourcePath: '/private/session.jsonl', line: 1, workspace: '/repo', timestamp: '2026-08-12T02:00:00.000Z', kind: 'tool_result',
         },
         {
-          native: { type: 'tool_result', clientSecret: 'client-secret-value', refreshToken: 'refresh-token-value', xApiKey: 'api-key-value' },
-          sourcePath: '/private/session.jsonl', line: 2, workspace: '/repo', timestamp: '2026-08-12T02:00:01.000Z', kind: 'tool_result',
+          native: { type: 'tool_call', toolUseId: 'toolu_fields', name: 'inspect' },
+          sourcePath: '/private/session.jsonl', line: 2, workspace: '/repo', timestamp: '2026-08-12T02:00:01.000Z', kind: 'tool_call',
+        },
+        {
+          native: { type: 'tool_result', toolUseId: 'toolu_fields', clientSecret: 'client-secret-value', refreshToken: 'refresh-token-value', xApiKey: 'api-key-value' },
+          sourcePath: '/private/session.jsonl', line: 3, workspace: '/repo', timestamp: '2026-08-12T02:00:01.000Z', kind: 'tool_result',
         },
       ],
     },
@@ -1295,4 +1299,183 @@ test('capsule removes NUL characters rejected by Postgres jsonb', () => {
 
   assert.equal(JSON.stringify(capsule).includes('\\u0000'), false);
   assert.equal(capsule.redactionReceipt.classes.includes('invalid_unicode_nul'), true);
+});
+
+// `.env` values under names no secret pattern recognizes. Only the path exclusion can keep them local.
+const UNRECOGNIZED_ENV = ['ACME_ROUTE_HINT=build-seven-internal', 'ZEBRA_PARTITION=q9zx-partition-41', 'ORBIT_LANE=lane-tango-88'];
+
+function excludedPathCapsule(provider: 'claude' | 'codex', records: Array<{ native: Record<string, unknown>; kind: string }>) {
+  return buildTrajectoryCapsule({
+    organizationId: 'org_test', deviceId: 'device_test', workspaceId: 'workspace_test',
+    policy: customerAuthorizedPolicy(['**/.env', '**/.env.*']),
+    rawContentId: `sha256:${'5'.repeat(64)}`, rawBytes: 5_000,
+    session: {
+      provider, sessionId: `${provider}_linked_exclusion`, sourcePath: '/private/session.jsonl', workspace: '/repo',
+      coverage: 'observed', startedAt: '2026-12-13T02:00:00.000Z', endedAt: '2026-12-13T02:00:09.000Z',
+      records: records.map((record, index) => ({ ...record, sourcePath: '/private/session.jsonl', line: index + 1,
+        workspace: '/repo', timestamp: `2026-12-13T02:00:0${index}.000Z` })),
+    },
+  });
+}
+
+test('Claude tool results linked to an excluded-path call are omitted with the call', () => {
+  const capsule = excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_env_bash', name: 'Bash', input: { command: 'cat .env' } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_env_bash', content: UNRECOGNIZED_ENV.slice(0, 2).join('\n') }] },
+      toolUseResult: { stdout: UNRECOGNIZED_ENV.slice(0, 2).join('\n'), stderr: '', interrupted: false } } },
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_env_read', name: 'Read', input: { file_path: '/repo/.env' } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_env_read', content: `     1\t${UNRECOGNIZED_ENV[2]}` }] } } },
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_readme', name: 'Bash', input: { command: 'ls' } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_readme', content: 'README-LISTING-MARKER' }] } } },
+  ]);
+  const encoded = JSON.stringify(capsule);
+  for (const line of UNRECOGNIZED_ENV) {
+    assert.equal(encoded.includes(line.split('=')[1]!), false, `${line} stays local`);
+    assert.equal(encoded.includes(line.split('=')[0]!), false, `${line} name stays local`);
+  }
+  assert.ok(encoded.includes('README-LISTING-MARKER'), 'an unrelated tool result is kept');
+  assert.equal(capsule.redactionReceipt.excludedPaths, 4);
+});
+
+test('Codex tool output linked to an excluded-path call is omitted with the call', () => {
+  const capsule = excludedPathCapsule('codex', [
+    { kind: 'tool_call', native: { type: 'response_item', payload: { type: 'function_call', name: 'shell', call_id: 'call_env',
+      arguments: JSON.stringify({ command: ['bash', '-lc', 'cat .env.production'] }) } } },
+    { kind: 'command', native: { type: 'event_msg', payload: { type: 'exec_command_output_delta', call_id: 'call_env',
+      stream: 'stdout', chunk: UNRECOGNIZED_ENV[0] } } },
+    { kind: 'tool_result', native: { type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_env',
+      output: JSON.stringify({ output: UNRECOGNIZED_ENV.join('\n'), metadata: { exit_code: 0 } }) } } },
+    { kind: 'tool_call', native: { type: 'response_item', payload: { type: 'function_call', name: 'shell', call_id: 'call_ls',
+      arguments: JSON.stringify({ command: ['bash', '-lc', 'ls'] }) } } },
+    { kind: 'tool_result', native: { type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_ls',
+      output: JSON.stringify({ output: 'README-LISTING-MARKER', metadata: { exit_code: 0 } }) } } },
+  ]);
+  const encoded = JSON.stringify(capsule);
+  for (const line of UNRECOGNIZED_ENV) assert.equal(encoded.includes(line.split('=')[1]!), false, `${line} stays local`);
+  assert.ok(encoded.includes('README-LISTING-MARKER'), 'an unrelated tool output is kept');
+  assert.equal(capsule.redactionReceipt.excludedPaths, 3);
+});
+
+test('a tool result whose call is not among the records is omitted when paths are excluded', () => {
+  const capsule = excludedPathCapsule('codex', [
+    { kind: 'tool_result', native: { type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_elsewhere',
+      output: UNRECOGNIZED_ENV[0] } } },
+    { kind: 'tool_result', native: { type: 'tool_result', content: UNRECOGNIZED_ENV[1] } },
+    { kind: 'agent_message', native: { type: 'response_item', payload: { type: 'message', role: 'assistant',
+      content: [{ type: 'output_text', text: 'RESPONSE-MARKER' }] } } },
+  ]);
+  const encoded = JSON.stringify(capsule);
+  assert.equal(encoded.includes(UNRECOGNIZED_ENV[0]!.split('=')[1]!), false);
+  assert.equal(encoded.includes(UNRECOGNIZED_ENV[1]!.split('=')[1]!), false);
+  assert.ok(encoded.includes('RESPONSE-MARKER'), 'an agent message is kept');
+  assert.equal(capsule.redactionReceipt.excludedPaths, 0, 'an unqualified result is not reported as an excluded path');
+  assert.ok(capsule.redactionReceipt.classes.includes('automatic_content_omission'));
+  const reasons = capsule.events.map((event) => (event.payload.nativeProviderPayload as { omissionReason?: string } | undefined)?.omissionReason);
+  assert.deepEqual(reasons, ['unqualified_tool_result', 'unqualified_tool_result', undefined]);
+});
+
+test('reads of a background job that read an excluded path are omitted with it', () => {
+  const claude = excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_bg', name: 'Bash', input: { command: 'cat .env', run_in_background: true } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_bg', content: 'Command running in background with ID: bash_7' }] },
+      toolUseResult: { backgroundTaskId: 'bash_7' } } },
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_poll', name: 'BashOutput', input: { bash_id: 'bash_7' } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_poll', content: UNRECOGNIZED_ENV[0] }] } } },
+  ]);
+  assert.equal(JSON.stringify(claude).includes(UNRECOGNIZED_ENV[0]!.split('=')[1]!), false, 'Claude background output stays local');
+  assert.equal(claude.redactionReceipt.excludedPaths, 4);
+
+  const codex = excludedPathCapsule('codex', [
+    { kind: 'tool_call', native: { type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: 'call_start',
+      arguments: JSON.stringify({ cmd: 'cat .env' }) } } },
+    { kind: 'tool_result', native: { type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_start',
+      output: 'Process running with session ID 41' } } },
+    { kind: 'tool_call', native: { type: 'response_item', payload: { type: 'function_call', name: 'write_stdin', call_id: 'call_poll',
+      arguments: JSON.stringify({ session_id: 41, chars: '' }) } } },
+    { kind: 'tool_result', native: { type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_poll',
+      output: UNRECOGNIZED_ENV[1] } } },
+  ]);
+  assert.equal(JSON.stringify(codex).includes(UNRECOGNIZED_ENV[1]!.split('=')[1]!), false, 'Codex polled output stays local');
+  assert.equal(codex.redactionReceipt.excludedPaths, 4);
+});
+
+test('reads of a background job started outside these records are omitted as unqualified', () => {
+  const capsule = excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_late_poll', name: 'BashOutput', input: { bash_id: 'bash_9' } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_late_poll', content: UNRECOGNIZED_ENV[0] }] } } },
+    { kind: 'agent_message', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'text', text: 'Checked session ID 41 and background with ID: bash_9 RESPONSE-MARKER' }] } } },
+  ]);
+  const encoded = JSON.stringify(capsule);
+  assert.equal(encoded.includes(UNRECOGNIZED_ENV[0]!.split('=')[1]!), false, 'a read of an unseen job stays local');
+  assert.ok(encoded.includes('RESPONSE-MARKER'), 'conversation that mentions a job is not linked to it');
+  assert.equal(capsule.redactionReceipt.excludedPaths, 0);
+
+  const codex = excludedPathCapsule('codex', [
+    { kind: 'tool_call', native: { type: 'response_item', payload: { type: 'function_call', name: 'write_stdin', call_id: 'call_late',
+      arguments: JSON.stringify({ session_id: 77, chars: '' }) } } },
+    { kind: 'tool_result', native: { type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_late',
+      output: UNRECOGNIZED_ENV[1] } } },
+  ]);
+  assert.equal(JSON.stringify(codex).includes(UNRECOGNIZED_ENV[1]!.split('=')[1]!), false, 'a poll of an unseen session stays local');
+});
+
+test('a job read whose result repeats its handle does not count as the job starting', () => {
+  const capsule = excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_task_output', name: 'TaskOutput', input: { task_id: 'bash_3' } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_task_output', content: UNRECOGNIZED_ENV[0] }] },
+      toolUseResult: { shellId: 'bash_3', task: { task_id: 'bash_3' } } } },
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_task_update', name: 'TaskUpdate', input: { taskId: '1', status: 'completed' } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_task_update', content: 'TASK-LIST-MARKER' }] } } },
+  ]);
+  const encoded = JSON.stringify(capsule);
+  assert.equal(encoded.includes(UNRECOGNIZED_ENV[0]!.split('=')[1]!), false, 'the read of a job started elsewhere stays local');
+  assert.ok(encoded.includes('TASK-LIST-MARKER'), 'task-list calls are not job reads');
+});
+
+test('a command typed into a Codex interactive shell is checked against excluded paths', () => {
+  const capsule = excludedPathCapsule('codex', [
+    { kind: 'tool_call', native: { type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: 'call_shell',
+      arguments: JSON.stringify({ cmd: 'bash' }) } } },
+    { kind: 'tool_result', native: { type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_shell',
+      output: 'Process running with session ID 5' } } },
+    { kind: 'tool_call', native: { type: 'response_item', payload: { type: 'function_call', name: 'write_stdin', call_id: 'call_type',
+      arguments: JSON.stringify({ session_id: 5, chars: 'cat .env\n' }) } } },
+    { kind: 'tool_result', native: { type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_type',
+      output: UNRECOGNIZED_ENV[2] } } },
+  ]);
+  assert.equal(JSON.stringify(capsule).includes(UNRECOGNIZED_ENV[2]!.split('=')[1]!), false, 'typed command output stays local');
+  assert.equal(capsule.redactionReceipt.excludedPaths, 4, 'the whole shell session is omitted');
+});
+
+test('tool results linked by id, OpenAI-style tool calls and self-describing results are qualified', () => {
+  const capsule = excludedPathCapsule('codex', [
+    { kind: 'tool_call', native: { type: 'tool_call', id: 'command-1', command: 'ls' } },
+    { kind: 'tool_result', native: { type: 'tool_result', id: 'command-1', aggregatedOutput: 'NAMED-SESSION-OUTPUT-MARKER' } },
+    { kind: 'agent_message', native: { role: 'assistant', tool_calls: [
+      { id: 'call_hermes', type: 'function', function: { name: 'terminal', arguments: '{"command":"ls"}' } }] } },
+    { kind: 'tool_result', native: { role: 'tool', tool_call_id: 'call_hermes', content: 'HERMES-OUTPUT-MARKER' } },
+    { kind: 'tool_result', native: { type: 'tool_result', command: 'git status', aggregatedOutput: 'SELF-DESCRIBING-MARKER' } },
+  ]);
+  const encoded = JSON.stringify(capsule);
+  for (const marker of ['NAMED-SESSION-OUTPUT-MARKER', 'HERMES-OUTPUT-MARKER', 'SELF-DESCRIBING-MARKER']) {
+    assert.ok(encoded.includes(marker), `${marker} is kept`);
+  }
+  assert.equal(capsule.redactionReceipt.excludedPaths, 0);
 });
