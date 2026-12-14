@@ -1409,6 +1409,44 @@ test('reads of a background job that read an excluded path are omitted with it',
   assert.equal(codex.redactionReceipt.excludedPaths, 4);
 });
 
+test('reads of a background job started outside these records are omitted as unqualified', () => {
+  const capsule = excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_late_poll', name: 'BashOutput', input: { bash_id: 'bash_9' } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_late_poll', content: UNRECOGNIZED_ENV[0] }] } } },
+    { kind: 'agent_message', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'text', text: 'Checked session ID 41 and background with ID: bash_9 RESPONSE-MARKER' }] } } },
+  ]);
+  const encoded = JSON.stringify(capsule);
+  assert.equal(encoded.includes(UNRECOGNIZED_ENV[0]!.split('=')[1]!), false, 'a read of an unseen job stays local');
+  assert.ok(encoded.includes('RESPONSE-MARKER'), 'conversation that mentions a job is not linked to it');
+  assert.equal(capsule.redactionReceipt.excludedPaths, 0);
+
+  const codex = excludedPathCapsule('codex', [
+    { kind: 'tool_call', native: { type: 'response_item', payload: { type: 'function_call', name: 'write_stdin', call_id: 'call_late',
+      arguments: JSON.stringify({ session_id: 77, chars: '' }) } } },
+    { kind: 'tool_result', native: { type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_late',
+      output: UNRECOGNIZED_ENV[1] } } },
+  ]);
+  assert.equal(JSON.stringify(codex).includes(UNRECOGNIZED_ENV[1]!.split('=')[1]!), false, 'a poll of an unseen session stays local');
+});
+
+test('a command typed into a Codex interactive shell is checked against excluded paths', () => {
+  const capsule = excludedPathCapsule('codex', [
+    { kind: 'tool_call', native: { type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: 'call_shell',
+      arguments: JSON.stringify({ cmd: 'bash' }) } } },
+    { kind: 'tool_result', native: { type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_shell',
+      output: 'Process running with session ID 5' } } },
+    { kind: 'tool_call', native: { type: 'response_item', payload: { type: 'function_call', name: 'write_stdin', call_id: 'call_type',
+      arguments: JSON.stringify({ session_id: 5, chars: 'cat .env\n' }) } } },
+    { kind: 'tool_result', native: { type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_type',
+      output: UNRECOGNIZED_ENV[2] } } },
+  ]);
+  assert.equal(JSON.stringify(capsule).includes(UNRECOGNIZED_ENV[2]!.split('=')[1]!), false, 'typed command output stays local');
+  assert.equal(capsule.redactionReceipt.excludedPaths, 4, 'the whole shell session is omitted');
+});
+
 test('tool results linked by id, OpenAI-style tool calls and self-describing results are qualified', () => {
   const capsule = excludedPathCapsule('codex', [
     { kind: 'tool_call', native: { type: 'tool_call', id: 'command-1', command: 'ls' } },
