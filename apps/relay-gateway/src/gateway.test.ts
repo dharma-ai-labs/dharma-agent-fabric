@@ -178,3 +178,11 @@ test('duplicate and non-monotonic requests are refused before any upstream work'
   assert.equal(harness.fetches, 1);
   socket.close();
 });
+
+test('relay limits take positive integer overrides from the environment', async () => {
+  const { relayLimits, DEFAULT_RELAY_LIMITS } = await import('./gateway.js');
+  assert.deepEqual(relayLimits({}), { ...DEFAULT_RELAY_LIMITS });
+  assert.equal(relayLimits({ RELAY_MAX_CONNECTIONS_PER_SOURCE: '8' }).maxConnectionsPerSource, 8);
+  assert.throws(() => relayLimits({ RELAY_MAX_IN_FLIGHT_UPSTREAM: '0' }), /RELAY_MAX_IN_FLIGHT_UPSTREAM/);
+  assert.throws(() => relayLimits({ RELAY_IDLE_MS: 'soon' }), /RELAY_IDLE_MS/);
+});
