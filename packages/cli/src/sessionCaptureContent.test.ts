@@ -505,3 +505,41 @@ test('a value read from an excluded path in one capture run is redacted where a 
   assert.ok(encoded.includes('ECHO-TURN-MARKER'), 'the later turn is captured');
   assert.equal(encoded.includes(secretValue), false, 'the repeated value is redacted in the later run');
 });
+
+test('a ledger from before excluded values were kept collects them once and keeps them', async () => {
+  const { readdir, readFile: read, writeFile: write, appendFile } = await import('node:fs/promises');
+  const base = await sessionFixture('codex');
+  const secretValue = 'backfilled-route-value-9';
+  const turn = (id: string, second: number, items: unknown[]) => [
+    { type: 'event_msg', timestamp: at(second), payload: { type: 'task_started', turn_id: id } },
+    { type: 'turn_context', timestamp: at(second), payload: { turn_id: id, cwd: base.workspace } },
+    ...items,
+    { type: 'event_msg', timestamp: at(second + 2), payload: { type: 'task_complete', turn_id: id } },
+  ];
+  await write(base.source, jsonl([
+    { type: 'session_meta', timestamp: at(0), payload: { id: 'session-backfill', cwd: base.workspace } },
+    ...turn('33333333-3333-4333-8333-333333333333', 1, [
+      { type: 'response_item', timestamp: at(1), payload: { type: 'function_call', name: 'shell', call_id: 'call_env',
+        arguments: JSON.stringify({ command: ['bash', '-lc', 'cat .env'] }) } },
+      { type: 'response_item', timestamp: at(2), payload: { type: 'function_call_output', call_id: 'call_env',
+        output: `ROUTE=${secretValue}` } },
+    ]),
+  ]));
+  await capture('codex', contentPolicy(), 'backfill', base);
+  const ledgerRoot = join(base.root, 'ledger-backfill');
+  const files = (await readdir(ledgerRoot, { recursive: true })).map(String).filter((name) => name.endsWith('.json'));
+  assert.equal(files.length, 1);
+  const ledgerFile = join(ledgerRoot, files[0]!);
+  const older = JSON.parse(await read(ledgerFile, 'utf8')) as Record<string, unknown>;
+  delete older.excludedValueDigests;
+  await write(ledgerFile, `${JSON.stringify(older)}\n`);
+  await appendFile(base.source, jsonl(turn('44444444-4444-4444-8444-444444444444', 10, [
+    { type: 'response_item', timestamp: at(11), payload: { type: 'message', role: 'assistant',
+      content: [{ type: 'output_text', text: `Still using ${secretValue}. BACKFILL-MARKER` }] } },
+  ])));
+  const later = canonicalize(await capture('codex', contentPolicy(), 'backfill', base));
+  assert.ok(later.includes('BACKFILL-MARKER'));
+  assert.equal(later.includes(secretValue), false, 'a value read before the ledger kept values is still redacted');
+  const kept = JSON.parse(await read(ledgerFile, 'utf8')) as { excludedValueDigests?: string[] };
+  assert.ok(Array.isArray(kept.excludedValueDigests) && kept.excludedValueDigests.length > 0, 'the collected values are kept');
+});

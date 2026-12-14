@@ -329,3 +329,41 @@ test('a value read from an excluded path in one named turn is redacted where a l
   assert.ok((await classesOf(fileExcludedValueStore(root))).includes('configured_excluded_path'),
     'with them the later turn redacts it, and its raw content is never expanded');
 });
+
+test('a named turn that is not sent still keeps the values it read for later turns', async () => {
+  const { fileExcludedValueStore } = await import('./excludedValueStore.js');
+  const root = await mkdtemp(join(tmpdir(), 'named-evidence-unconfirmed-'));
+  const base = fixture();
+  const at = (offset: number) => new Date(Date.now() - offset).toISOString();
+  const turn = (startedAt: string, state: 'completed' | 'unconfirmed', items: Array<Record<string, unknown>>) => {
+    const turnId = randomUUID();
+    const events = [
+      ...items.map((item) => ({ method: 'item/completed', params: { threadId: base.binding.sessionId, turnId, item } })),
+      { method: 'turn/completed', params: { threadId: base.binding.sessionId, turn: { id: turnId, status: state, items: [] } } },
+    ].map((notification, sequence) => ({ sequence, receivedAt: startedAt, notification }));
+    return { ...base, capture: { ...base.capture, captureId: randomUUID(), workId: randomUUID(), providerTurnId: turnId,
+      providerTurnState: state, startedAt, closedAt: startedAt, events,
+      eventsHash: `sha256:${createHash('sha256').update(JSON.stringify(events)).digest('hex')}` } };
+  };
+  const store = fileExcludedValueStore(root);
+  await withVault(async (vault) => {
+    const unsent = await queueNamedSessionEvidence({ vault, excludedValues: store, ...turn(at(5_000), 'unconfirmed', [
+      { id: 'command-env', type: 'commandExecution', command: 'cat .env', exitCode: 0, aggregatedOutput: 'ROUTE=unsent-route-value-7' }]) });
+    assert.equal(unsent.state, 'unavailable');
+    await queueNamedSessionEvidence({ vault, excludedValues: store, ...turn(at(1_000), 'completed', [
+      { id: 'answer-2', type: 'agentMessage', phase: 'final_answer', text: 'It was unsent-route-value-7.' }]) });
+    const capsule = (await vault.listPendingCapsuleSyncs())[0]!.capsule as { redactionReceipt: { classes: string[] } };
+    assert.ok(capsule.redactionReceipt.classes.includes('configured_excluded_path'));
+  });
+});
+
+test('the excluded value store fails closed when a session has read more than it holds', async () => {
+  const { fileExcludedValueStore } = await import('./excludedValueStore.js');
+  const store = fileExcludedValueStore(await mkdtemp(join(tmpdir(), 'excluded-value-limit-')));
+  const digests = (count: number, seed: string) => Array.from({ length: count }, (_, index) =>
+    createHash('sha256').update(`${seed}:${index}`).digest('hex'));
+  await store.record('session', { turnId: 'one', startedAt: '2026-12-13T00:00:00.000Z', digests: digests(19_999, 'one') });
+  await assert.rejects(store.record('session', { turnId: 'two', startedAt: '2026-12-13T00:00:01.000Z', digests: digests(2, 'two') }),
+    /excluded_value_digest_limit/);
+  assert.equal((await store.before('session', '2026-12-13T00:00:02.000Z')).length, 19_999);
+});

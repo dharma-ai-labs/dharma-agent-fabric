@@ -345,11 +345,12 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
         for await (const turn of readSessionTurns({ provider: input.provider, path: sourcePath, workspace: input.workspacePath,
           maximumRecordBytes: input.maximumRecordBytes })) {
           if (turn.startOffset >= ledger.nextOffset) break;
-          for (const digest of excludedValueDigests(turn.records, input.policy.evidence.excludePaths, input.workspaceId)) {
-            if (digests.size < MAXIMUM_EXCLUDED_VALUE_DIGESTS) digests.add(digest);
-          }
+          for (const digest of excludedValueDigests(turn.records, input.policy.evidence.excludePaths, input.workspaceId)) digests.add(digest);
         }
+        if (digests.size > MAXIMUM_EXCLUDED_VALUE_DIGESTS) throw new Error('excluded_value_digest_limit');
         ledger.excludedValueDigests = [...digests];
+        // Kept at once, so a session that does not grow is not read again on every run.
+        if (input.store) await writeLedger(path, ledger);
       } catch (error) {
         fail(error);
         continue;
@@ -433,15 +434,18 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
         report.uploadedBytes += bytes;
       }
       const endOffset = units.at(-1)!.endOffset;
+      // Values read in this segment join those later segments redact. A session that has read more
+      // than the ledger holds stops here, before anything is sent, rather than forget some of them.
+      const excludedValues = [...new Set([...(ledger.excludedValueDigests ?? []),
+        ...excludedValueDigests(units.flatMap((unit) => unit.records), input.policy.evidence.excludePaths, input.workspaceId)])];
+      if (excludedValues.length > MAXIMUM_EXCLUDED_VALUE_DIGESTS) throw new Error('excluded_value_digest_limit');
       if (input.store) {
         await input.store.commit({ capsule, raw, rawContentId, localSessionId: `${localSessionId}:segment:${ledger.nextIndex}`,
           sourcePath, observedAt: capsule.timeRange.end });
       }
       ledger.segments.push({ index: ledger.nextIndex, trajectoryId: capsule.trajectoryId, capsuleHash: capsule.capsuleHash,
         startOffset: units[0]!.startOffset, endOffset });
-      const read = excludedValueDigests(units.flatMap((unit) => unit.records), input.policy.evidence.excludePaths, input.workspaceId);
-      // A session that reads more than the ledger holds keeps the first values it read.
-      ledger.excludedValueDigests = [...new Set([...(ledger.excludedValueDigests ?? []), ...read])].slice(0, MAXIMUM_EXCLUDED_VALUE_DIGESTS);
+      ledger.excludedValueDigests = excludedValues;
       const after = units.at(-1)!.after;
       ledger.nextIndex += 1;
       ledger.nextOffset = endOffset;

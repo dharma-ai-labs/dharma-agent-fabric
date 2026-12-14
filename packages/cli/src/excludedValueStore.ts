@@ -19,6 +19,9 @@ interface StoredTurns {
 
 const MAXIMUM_DIGESTS = 20_000;
 
+// One read-modify-write at a time per session file in this process.
+const pending = new Map<string, Promise<void>>();
+
 export function fileExcludedValueStore(root: string): ExcludedValueStore {
   const pathFor = (sessionKey: string) => join(root, `${createHash('sha256').update(sessionKey).digest('hex')}.json`);
   const read = async (path: string): Promise<StoredTurns> => {
@@ -38,14 +41,21 @@ export function fileExcludedValueStore(root: string): ExcludedValueStore {
     },
     async record(sessionKey, turn) {
       const path = pathFor(sessionKey);
-      const stored = await read(path);
-      if (turn.digests.length === 0 || stored.turns.some((item) => item.turnId === turn.turnId)) return;
-      if (stored.turns.reduce((total, item) => total + item.digests.length, 0) + turn.digests.length > MAXIMUM_DIGESTS) return;
-      stored.turns.push(turn);
-      await mkdir(root, { recursive: true, mode: 0o700 });
-      const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
-      await writeFile(temporary, `${JSON.stringify(stored)}\n`, { mode: 0o600 });
-      await rename(temporary, path);
+      const run = (pending.get(path) ?? Promise.resolve()).catch(() => undefined).then(async () => {
+        const stored = await read(path);
+        if (turn.digests.length === 0 || stored.turns.some((item) => item.turnId === turn.turnId)) return;
+        // A session that has read more than the store holds fails closed rather than forget values.
+        if (stored.turns.reduce((total, item) => total + item.digests.length, 0) + turn.digests.length > MAXIMUM_DIGESTS) {
+          throw new Error('excluded_value_digest_limit');
+        }
+        stored.turns.push(turn);
+        await mkdir(root, { recursive: true, mode: 0o700 });
+        const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
+        await writeFile(temporary, `${JSON.stringify(stored)}\n`, { mode: 0o600 });
+        await rename(temporary, path);
+      });
+      pending.set(path, run);
+      try { await run; } finally { if (pending.get(path) === run) pending.delete(path); }
     },
   };
 }

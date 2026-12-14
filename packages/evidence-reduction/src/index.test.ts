@@ -1595,3 +1595,34 @@ test('values inside JSON-encoded text are found, and ordinary words and tool met
     assert.ok(encoded.includes(kept), `${kept} is kept`);
   }
 });
+
+test('values with separators, padding, JSON keys or only letters are redacted where repeated', () => {
+  const values = ['Xk9>mP2(vL8q', 'c2VjcmV0VmFsdWU9PQ==', 'hunter2hunt', 'correcthorsebatterystaple'];
+  const capsule = excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_env', name: 'Read', input: { file_path: '/repo/.env' } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_env',
+        content: `DB_PASSWORD=${values[0]}\nTOKEN=${values[1]}\nPASSPHRASE=${values[3]}\n` }] },
+      toolUseResult: { file: { content: JSON.stringify({ password: values[2] }) } } } },
+    { kind: 'agent_message', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'text', text: `Login with ${values[0]}, token ${values[1]}; config {"password": "${values[2]}"}; phrase ${values[3]}. KEPT-MARKER` }] } } },
+  ]);
+  const encoded = JSON.stringify(capsule);
+  for (const value of values) assert.equal(encoded.includes(value), false, `${value} is redacted`);
+  assert.ok(encoded.includes('KEPT-MARKER'));
+});
+
+test('quoted globs given to search tools and shell scripts count as reads; other quoted globs do not', () => {
+  const commandCapsule = (command: string) => excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_cmd', name: 'Bash', input: { command } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_cmd', content: 'COMMAND-OUTPUT-MARKER' }] } } },
+  ]).redactionReceipt.excludedPaths;
+  for (const command of ["find . -name '.env*' -exec cat {} +", "rg KEY -g '.env*'", 'rg KEY --glob=".e*"', "bash -c 'cat .e*'",
+    'sh -lc "head -n 5 config/.env*"']) assert.equal(commandCapsule(command), 2, command);
+  for (const command of ["grep --include='*.md' -r todo docs", "echo '.e*'", "find . -name '*.ts'"]) {
+    assert.equal(commandCapsule(command), 0, command);
+  }
+});
