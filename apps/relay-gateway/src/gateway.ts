@@ -26,6 +26,8 @@ export interface RelayLimits {
   maxInFlightUpstream: number;
   /** Time to the first byte, and between bytes until the first complete message. */
   firstMessageMs: number;
+  /** Ceiling on the time to the first complete message, however steadily bytes arrive. */
+  maxMessageMs: number;
   idleMs: number;
   /** A connection that sends neither a pong nor any byte in one interval is closed. */
   pingIntervalMs: number;
@@ -41,6 +43,7 @@ export const DEFAULT_RELAY_LIMITS: Readonly<RelayLimits> = Object.freeze({
   maxGlobalPendingBytes: 256 * 1_048_576,
   maxInFlightUpstream: 128,
   firstMessageMs: 15_000,
+  maxMessageMs: 300_000,
   idleMs: 120_000,
   pingIntervalMs: 25_000,
   trustedProxyHops: 1,
@@ -54,6 +57,7 @@ const LIMIT_ENVIRONMENT: Record<string, keyof RelayLimits> = {
   RELAY_MAX_GLOBAL_PENDING_BYTES: 'maxGlobalPendingBytes',
   RELAY_MAX_IN_FLIGHT_UPSTREAM: 'maxInFlightUpstream',
   RELAY_FIRST_MESSAGE_MS: 'firstMessageMs',
+  RELAY_MAX_MESSAGE_MS: 'maxMessageMs',
   RELAY_IDLE_MS: 'idleMs',
   RELAY_PING_INTERVAL_MS: 'pingIntervalMs',
   RELAY_TRUSTED_PROXY_HOPS: 'trustedProxyHops',
@@ -187,7 +191,8 @@ export function createRelayGateway(options: RelayGatewayOptions): RelayGateway {
       socket.close(code, reason);
     };
 
-    raw.on('data', (chunk: Buffer) => {
+    // Runs before the WebSocket parser, which emits a completed message from its own data listener.
+    raw.prependListener('data', (chunk: Buffer) => {
       lastByteAt = Date.now();
       arrivingBytes += chunk.length;
       globalPendingBytes += chunk.length;
@@ -208,17 +213,29 @@ export function createRelayGateway(options: RelayGatewayOptions): RelayGateway {
     }, limits.pingIntervalMs);
 
     let deadline: NodeJS.Timeout | undefined;
-    const armDeadline = (ms: number, reason: string) => {
+    /**
+     * Closes the connection unless a complete message arrives within `window`. With `whileArriving`,
+     * a message still arriving keeps it while its bytes keep coming, up to `maxMessageMs` in all.
+     */
+    const armDeadline = (window: number, reason: string, whileArriving: boolean) => {
       clearTimeout(deadline);
-      deadline = setTimeout(() => {
-        if (pendingMessages > 0 || closed) return;
-        // A message still arriving keeps the connection while its bytes keep coming.
-        const quietFor = Date.now() - lastByteAt;
-        if (arrivingBytes > 0 && quietFor < ms) { armDeadline(ms - quietFor, reason); return; }
-        shut(1008, reason);
-      }, ms);
+      const armedAt = Date.now();
+      const wait = (delay: number) => {
+        deadline = setTimeout(() => {
+          if (pendingMessages > 0 || closed) return;
+          const now = Date.now();
+          const quietFor = now - lastByteAt;
+          const remaining = limits.maxMessageMs - (now - armedAt);
+          if (whileArriving && arrivingBytes > 0 && quietFor < window && remaining > 0) {
+            wait(Math.max(1, Math.min(window - quietFor, remaining)));
+            return;
+          }
+          shut(1008, reason);
+        }, delay);
+      };
+      wait(window);
     };
-    armDeadline(limits.firstMessageMs, 'first_message_deadline');
+    armDeadline(limits.firstMessageMs, 'first_message_deadline', true);
 
     const handle = async (data: RawData, binary: boolean) => {
       let requestId: string | null = null;
@@ -311,7 +328,7 @@ export function createRelayGateway(options: RelayGatewayOptions): RelayGateway {
           pendingMessages -= 1;
           pendingBytes -= bytes;
           globalPendingBytes -= bytes;
-          if (pendingMessages === 0 && !closed) armDeadline(limits.idleMs, 'idle_deadline');
+          if (pendingMessages === 0 && !closed) armDeadline(limits.idleMs, 'idle_deadline', false);
         }
       }).catch(() => undefined);
     });

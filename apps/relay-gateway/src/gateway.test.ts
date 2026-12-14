@@ -254,3 +254,23 @@ test('sources are the trusted forwarded entry, with IPv6 grouped by /64', async 
   assert.equal(normalizedSource('2001:db8::1'), '2001:db8:0:0::/64');
   assert.equal(normalizedSource('::ffff:203.0.113.7'), '203.0.113.7');
 });
+
+test('a connection that sends only control frames is closed at the message ceiling', async (t) => {
+  const harness = await start(t, { limits: { firstMessageMs: 150, maxMessageMs: 400 } });
+  const socket = connect(harness.port);
+  assert.ok(await opened(socket));
+  const closing = closedWithin(socket, 3_000);
+  const pinger = setInterval(() => { if (socket.readyState === socket.OPEN) socket.ping(); }, 50);
+  t.after(() => clearInterval(pinger));
+  assert.equal(await closing, 1008);
+});
+
+test('the global byte limit closes a connection that would pass it', async (t) => {
+  const harness = await start(t, { block: true, limits: { maxGlobalPendingBytes: 4_096, maxPendingBytes: 65_536 } });
+  const socket = connect(harness.port);
+  assert.ok(await opened(socket));
+  const closing = closedWithin(socket, 3_000);
+  socket.send(JSON.stringify({ ...signedRequest(1), body: JSON.stringify({ padding: 'p'.repeat(8_000) }) }));
+  assert.equal(await closing, 1013);
+  assert.equal(harness.fetches, 0);
+});
