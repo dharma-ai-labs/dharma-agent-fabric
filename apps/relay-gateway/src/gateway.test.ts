@@ -184,5 +184,73 @@ test('relay limits take positive integer overrides from the environment', async 
   assert.deepEqual(relayLimits({}), { ...DEFAULT_RELAY_LIMITS });
   assert.equal(relayLimits({ RELAY_MAX_CONNECTIONS_PER_SOURCE: '8' }).maxConnectionsPerSource, 8);
   assert.throws(() => relayLimits({ RELAY_MAX_IN_FLIGHT_UPSTREAM: '0' }), /RELAY_MAX_IN_FLIGHT_UPSTREAM/);
+  assert.equal(relayLimits({ RELAY_TRUSTED_PROXY_HOPS: '0' }).trustedProxyHops, 0);
   assert.throws(() => relayLimits({ RELAY_IDLE_MS: 'soon' }), /RELAY_IDLE_MS/);
+});
+
+test('a closed connection frees its place under the per-source cap', async (t) => {
+  const harness = await start(t, { limits: { maxConnectionsPerSource: 1 } });
+  const first = connect(harness.port, { forwardedFor: '203.0.113.9' });
+  assert.ok(await opened(first));
+  const closing = closedWithin(first, 3_000);
+  first.close();
+  await closing;
+  let admitted = false;
+  for (let attempt = 0; attempt < 20 && !admitted; attempt += 1) {
+    const next = connect(harness.port, { forwardedFor: '203.0.113.9' });
+    admitted = await opened(next);
+    if (admitted) next.close();
+    else await delay(50);
+  }
+  assert.ok(admitted, 'the source is admitted again after its connection closes');
+});
+
+test('one connection cannot queue more bytes than its byte cap', async (t) => {
+  const harness = await start(t, { block: true, limits: { maxPendingBytes: 4_096 } });
+  const socket = connect(harness.port);
+  assert.ok(await opened(socket));
+  const closing = closedWithin(socket, 3_000);
+  socket.send(JSON.stringify(signedRequest(1)));
+  socket.send(JSON.stringify({ ...signedRequest(2), body: JSON.stringify({ padding: 'p'.repeat(8_000) }) }));
+  assert.equal(await closing, 1008);
+  assert.ok(harness.fetches <= 1);
+});
+
+test('a connection left idle after its answer is closed', async (t) => {
+  const harness = await start(t, { limits: { idleMs: 150 } });
+  const socket = connect(harness.port);
+  assert.ok(await opened(socket));
+  const closing = closedWithin(socket, 3_000);
+  socket.send(JSON.stringify(signedRequest(1)));
+  assert.equal((await reply(socket))?.status, 200);
+  assert.equal(await closing, 1008);
+});
+
+test('a message still arriving in pieces is not cut off by the first-message deadline', async (t) => {
+  const harness = await start(t, { limits: { firstMessageMs: 200 } });
+  const socket = connect(harness.port);
+  assert.ok(await opened(socket));
+  const text = JSON.stringify(signedRequest(1));
+  const pieces = 6;
+  const size = Math.ceil(text.length / pieces);
+  for (let index = 0; index < pieces; index += 1) {
+    socket.send(text.slice(index * size, (index + 1) * size), { fin: index === pieces - 1 });
+    if (index < pieces - 1) await delay(100);
+  }
+  assert.equal((await reply(socket))?.status, 200, 'the slow message is answered');
+  socket.close();
+});
+
+test('sources are the trusted forwarded entry, with IPv6 grouped by /64', async () => {
+  const { normalizedSource, relaySource } = await import('./gateway.js');
+  const request = (forwarded: string | undefined, remote = '10.0.0.1') => ({
+    headers: forwarded === undefined ? {} : { 'x-forwarded-for': forwarded }, socket: { remoteAddress: remote },
+  }) as unknown as Parameters<typeof relaySource>[0];
+  assert.equal(relaySource(request('198.51.100.1, 203.0.113.7')), '203.0.113.7');
+  assert.equal(relaySource(request('198.51.100.1, 203.0.113.7, 35.191.0.1'), 2), '203.0.113.7');
+  assert.equal(relaySource(request('203.0.113.7'), 0), '10.0.0.1');
+  assert.equal(relaySource(request(undefined)), '10.0.0.1');
+  assert.equal(normalizedSource('2001:db8:aa:bb:1:2:3:4'), normalizedSource('2001:db8:aa:bb:ffff::9'));
+  assert.equal(normalizedSource('2001:db8::1'), '2001:db8:0:0::/64');
+  assert.equal(normalizedSource('::ffff:203.0.113.7'), '203.0.113.7');
 });

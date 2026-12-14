@@ -1,4 +1,6 @@
 import { createServer, type IncomingMessage, type Server } from 'node:http';
+import { isIPv4, isIPv6 } from 'node:net';
+import type { Duplex } from 'node:stream';
 import { WebSocketServer, type RawData, type WebSocket } from 'ws';
 import { MAX_RELAY_MESSAGE_BYTES, parseRelayRequest, relayTarget, type RelayRequest } from './protocol.js';
 
@@ -19,13 +21,16 @@ export interface RelayLimits {
   maxConnectionsPerSource: number;
   maxPendingMessages: number;
   maxPendingBytes: number;
+  /** Bytes received and not yet answered, across connections, including messages still arriving. */
   maxGlobalPendingBytes: number;
   maxInFlightUpstream: number;
+  /** Time to the first byte, and between bytes until the first complete message. */
   firstMessageMs: number;
   idleMs: number;
+  /** A connection that sends neither a pong nor any byte in one interval is closed. */
   pingIntervalMs: number;
-  maxVerifiedSessions: number;
-  verifiedSessionMs: number;
+  /** `X-Forwarded-For` entries, counted from the right, that trusted front ends append. 0 uses the socket address. */
+  trustedProxyHops: number;
 }
 
 export const DEFAULT_RELAY_LIMITS: Readonly<RelayLimits> = Object.freeze({
@@ -38,8 +43,7 @@ export const DEFAULT_RELAY_LIMITS: Readonly<RelayLimits> = Object.freeze({
   firstMessageMs: 15_000,
   idleMs: 120_000,
   pingIntervalMs: 25_000,
-  maxVerifiedSessions: 10_000,
-  verifiedSessionMs: 15 * 60_000,
+  trustedProxyHops: 1,
 });
 
 const LIMIT_ENVIRONMENT: Record<string, keyof RelayLimits> = {
@@ -52,6 +56,7 @@ const LIMIT_ENVIRONMENT: Record<string, keyof RelayLimits> = {
   RELAY_FIRST_MESSAGE_MS: 'firstMessageMs',
   RELAY_IDLE_MS: 'idleMs',
   RELAY_PING_INTERVAL_MS: 'pingIntervalMs',
+  RELAY_TRUSTED_PROXY_HOPS: 'trustedProxyHops',
 };
 
 export function relayLimits(env: NodeJS.ProcessEnv = process.env): RelayLimits {
@@ -60,21 +65,38 @@ export function relayLimits(env: NodeJS.ProcessEnv = process.env): RelayLimits {
     const raw = env[name]?.trim();
     if (!raw) continue;
     const value = Number(raw);
-    if (!Number.isSafeInteger(value) || value < 1) throw new Error(`${name} must be a positive integer.`);
+    const minimum = key === 'trustedProxyHops' ? 0 : 1;
+    if (!Number.isSafeInteger(value) || value < minimum) throw new Error(`${name} must be an integer of at least ${minimum}.`);
     limits[key] = value;
   }
   return limits;
 }
 
+/** One source per IPv4 address and per IPv6 /64, the block one subscriber usually holds. */
+export function normalizedSource(address: string): string {
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address)?.[1];
+  if (mapped && isIPv4(mapped)) return mapped;
+  if (!isIPv6(address)) return address;
+  const [head = '', tail = ''] = address.split('::');
+  const left = head ? head.split(':') : [];
+  const right = tail ? tail.split(':') : [];
+  const groups = address.includes('::')
+    ? [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right]
+    : left;
+  return `${groups.slice(0, 4).map((group) => group.toLowerCase().replace(/^0+(?=.)/, '')).join(':')}::/64`;
+}
+
 /**
- * The client address for per-source limits. On Cloud Run the front end appends the address it saw
- * to `X-Forwarded-For`, after anything the client sent, so only the rightmost entry is trusted.
+ * The client address for per-source limits. Each trusted front end appends the address it saw to
+ * `X-Forwarded-For`, after anything the client sent, so the entry `trustedProxyHops` from the right
+ * is the client (Cloud Run direct ingress: 1). With 0, or without the header, the socket address.
  */
-export function relaySource(request: IncomingMessage): string {
+export function relaySource(request: IncomingMessage, trustedProxyHops = DEFAULT_RELAY_LIMITS.trustedProxyHops): string {
   const forwarded = request.headers['x-forwarded-for'];
-  const header = Array.isArray(forwarded) ? forwarded.at(-1) : forwarded;
-  const rightmost = header?.split(',').at(-1)?.trim();
-  return rightmost || request.socket.remoteAddress || 'unknown';
+  const entries = (Array.isArray(forwarded) ? forwarded.join(',') : forwarded ?? '')
+    .split(',').map((entry) => entry.trim()).filter(Boolean);
+  const chosen = trustedProxyHops > 0 ? entries.at(-trustedProxyHops) : undefined;
+  return normalizedSource(chosen || request.socket.remoteAddress || 'unknown');
 }
 
 export interface RelayGatewayOptions {
@@ -119,27 +141,12 @@ export function createRelayGateway(options: RelayGatewayOptions): RelayGateway {
   const connectionsBySource = new Map<string, number>();
   let globalPendingBytes = 0;
   let inFlightUpstream = 0;
-  // Device sessions HQ has accepted a request in, by `${deviceId}:${sessionId}`, oldest first. Only
-  // these refresh presence before upstream; any other request writes presence only once HQ accepts it.
-  const verifiedSessions = new Map<string, number>();
-  const sessionVerified = (key: string) => {
-    const expiresAt = verifiedSessions.get(key);
-    if (expiresAt === undefined) return false;
-    if (expiresAt > Date.now()) return true;
-    verifiedSessions.delete(key);
-    return false;
-  };
-  const rememberVerified = (key: string) => {
-    verifiedSessions.delete(key);
-    verifiedSessions.set(key, Date.now() + limits.verifiedSessionMs);
-    while (verifiedSessions.size > limits.maxVerifiedSessions) verifiedSessions.delete(verifiedSessions.keys().next().value!);
-  };
 
   const websocket = new WebSocketServer({ noServer: true, maxPayload: MAX_RELAY_MESSAGE_BYTES, perMessageDeflate: false });
 
   server.on('upgrade', (request, socket, head) => {
     if (request.url !== '/v1/connect') { socket.destroy(); return; }
-    const source = relaySource(request);
+    const source = relaySource(request, limits.trustedProxyHops);
     const fromSource = connectionsBySource.get(source) ?? 0;
     if (sockets.size >= limits.maxConnections || fromSource >= limits.maxConnectionsPerSource) {
       socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
@@ -157,25 +164,45 @@ export function createRelayGateway(options: RelayGatewayOptions): RelayGateway {
     socket.once('close', release);
     websocket.handleUpgrade(request, socket, head, (client) => {
       client.once('close', release);
-      websocket.emit('connection', client, request);
+      connection(client, socket);
     });
   });
 
-  websocket.on('connection', (socket: WebSocket) => {
+  const connection = (socket: WebSocket, raw: Duplex) => {
     sockets.add(socket);
     let lastPresence: { deviceId: string; value: string | null } | null = null;
     let chain = Promise.resolve();
     let pendingMessages = 0;
     let pendingBytes = 0;
+    // Bytes of a message still arriving, counted against the global byte limit until it completes.
+    let arrivingBytes = 0;
+    let lastByteAt = Date.now();
     let closed = false;
     const seenMessageIds = new Set<string>();
     const lastSequence = new Map<string, number>();
+
+    const shut = (code: number, reason: string) => {
+      if (closed) return;
+      closed = true;
+      socket.close(code, reason);
+    };
+
+    raw.on('data', (chunk: Buffer) => {
+      lastByteAt = Date.now();
+      arrivingBytes += chunk.length;
+      globalPendingBytes += chunk.length;
+      if (globalPendingBytes > limits.maxGlobalPendingBytes) shut(1013, 'relay_busy');
+    });
+    const releaseArriving = () => {
+      globalPendingBytes -= arrivingBytes;
+      arrivingBytes = 0;
+    };
 
     let alive = true;
     socket.on('pong', () => { alive = true; });
     const ping = setInterval(() => {
       if (socket.readyState !== socket.OPEN) return;
-      if (!alive) { socket.terminate(); return; }
+      if (!alive && Date.now() - lastByteAt >= limits.pingIntervalMs) { socket.terminate(); return; }
       alive = false;
       socket.ping();
     }, limits.pingIntervalMs);
@@ -184,16 +211,14 @@ export function createRelayGateway(options: RelayGatewayOptions): RelayGateway {
     const armDeadline = (ms: number, reason: string) => {
       clearTimeout(deadline);
       deadline = setTimeout(() => {
-        if (pendingMessages === 0) socket.close(1008, reason);
+        if (pendingMessages > 0 || closed) return;
+        // A message still arriving keeps the connection while its bytes keep coming.
+        const quietFor = Date.now() - lastByteAt;
+        if (arrivingBytes > 0 && quietFor < ms) { armDeadline(ms - quietFor, reason); return; }
+        shut(1008, reason);
       }, ms);
     };
     armDeadline(limits.firstMessageMs, 'first_message_deadline');
-
-    const shut = (code: number, reason: string) => {
-      if (closed) return;
-      closed = true;
-      socket.close(code, reason);
-    };
 
     const handle = async (data: RawData, binary: boolean) => {
       let requestId: string | null = null;
@@ -217,13 +242,6 @@ export function createRelayGateway(options: RelayGatewayOptions): RelayGateway {
         lastSequence.set(sessionId, sequence);
         if (lastSequence.size > 64) lastSequence.delete(lastSequence.keys().next().value!);
         log('stdout', JSON.stringify({ level: 'info', event: 'relay.request_started', requestId, deviceId }));
-        const verifiedKey = `${deviceId}:${sessionId}`;
-        const verified = sessionVerified(verifiedKey);
-        if (verified) {
-          stage = 'presence';
-          const value = await presence.touch(deviceId, sessionId);
-          lastPresence = { deviceId, value };
-        }
         stage = 'upstream';
         if (inFlightUpstream >= limits.maxInFlightUpstream) throw new RequestRefused('relay_busy', 503);
         inFlightUpstream += 1;
@@ -244,22 +262,20 @@ export function createRelayGateway(options: RelayGatewayOptions): RelayGateway {
           level: 'info', event: 'relay.request_completed', requestId, deviceId,
           status: upstream.status, durationMs: Date.now() - startedAt,
         }));
-        socket.send(JSON.stringify({ requestId, status: upstream.status, headers: { 'content-type': upstream.headers.get('content-type') }, body }));
         if (upstream.status >= 200 && upstream.status < 300) {
-          rememberVerified(verifiedKey);
-          if (!verified) {
-            // HQ has now verified the device signature: presence is written for that device only.
-            try {
-              const value = await presence.touch(deviceId, sessionId);
-              lastPresence = { deviceId, value };
-            } catch (error) {
-              log('stderr', JSON.stringify({
-                level: 'error', event: 'relay.presence_failed', requestId,
-                code: error instanceof Error ? error.message : 'presence_error',
-              }));
-            }
+          // HQ has verified the device signature: only now is presence written, for that device.
+          try {
+            const value = await presence.touch(deviceId, sessionId);
+            if (closed) void presence.remove(deviceId, value).catch(() => undefined);
+            else lastPresence = { deviceId, value };
+          } catch (error) {
+            log('stderr', JSON.stringify({
+              level: 'error', event: 'relay.presence_failed', requestId,
+              code: error instanceof Error ? error.message : 'presence_error',
+            }));
           }
         }
+        socket.send(JSON.stringify({ requestId, status: upstream.status, headers: { 'content-type': upstream.headers.get('content-type') }, body }));
       } catch (error) {
         const code = error instanceof Error ? error.message : 'relay_error';
         const status = error instanceof RequestRefused ? error.status : stage === 'parse' ? 400 : 503;
@@ -272,6 +288,8 @@ export function createRelayGateway(options: RelayGatewayOptions): RelayGateway {
     };
 
     socket.on('message', (data, binary) => {
+      // The message's bytes move from "arriving" to "pending" (framing overhead is dropped).
+      releaseArriving();
       if (closed) return;
       const bytes = rawBytes(data);
       if (pendingMessages + 1 > limits.maxPendingMessages || pendingBytes + bytes > limits.maxPendingBytes) {
@@ -299,13 +317,14 @@ export function createRelayGateway(options: RelayGatewayOptions): RelayGateway {
     });
     socket.on('close', () => {
       closed = true;
+      releaseArriving();
       clearInterval(ping);
       clearTimeout(deadline);
       sockets.delete(socket);
       if (lastPresence) void presence.remove(lastPresence.deviceId, lastPresence.value).catch(() => undefined);
     });
     socket.on('error', () => undefined);
-  });
+  };
 
   return {
     server,
