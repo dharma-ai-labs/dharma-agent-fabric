@@ -4551,6 +4551,23 @@ export async function runAssistantCommand(
 }
 
 async function login(flags: Map<string, string | boolean>): Promise<Output> {
+  // The portal's login command carries a short-lived enrollment claim that lets this device start
+  // enrolling; a malformed one is refused before anything is created.
+  const enrollmentClaim = flags.get('enrollment-claim');
+  if (enrollmentClaim !== undefined && (typeof enrollmentClaim !== 'string'
+    || !/^dfe1\.[A-Za-z0-9_-]{16,256}\.[A-Za-z0-9_-]{43}$/.test(enrollmentClaim))) {
+    throw new Error('connection_enrollment_claim_invalid: copy the login command from the portal again.');
+  }
+  if (typeof enrollmentClaim === 'string') {
+    // An expired claim is refused here, before a key or file is created; the portal would refuse it too.
+    let claimExpiresAt = Number.NaN;
+    try {
+      const payload = JSON.parse(Buffer.from(enrollmentClaim.split('.')[1]!, 'base64url').toString('utf8')) as {e?: unknown};
+      claimExpiresAt = typeof payload.e === 'number' ? payload.e * 1_000 : Number.NaN;
+    } catch {}
+    if (!Number.isFinite(claimExpiresAt)) throw new Error('connection_enrollment_claim_invalid: copy the login command from the portal again.');
+    if (claimExpiresAt <= Date.now()) throw new Error('connection_enrollment_claim_expired: copy a new login command from the portal.');
+  }
   const preference = connectionPreference(flags);
   if (flags.has('reauthenticate') && (flags.get('reauthenticate') !== true || flags.has('resume') || flags.has('no-wait'))) {
     throw new Error('connection_reauthentication_options_invalid');
@@ -4673,7 +4690,15 @@ async function login(flags: Map<string, string | boolean>): Promise<Output> {
       const installationId = await loadOrCreateInstallationId();
       const identity = await loadOrCreateDeviceIdentity({ hqUrl, organizationId, installationId });
       const enrollment = await beginEnrollment({ hqUrl, organizationId, name, platform: devicePlatform,
-        publicKeyEd25519: identity.publicKeyEd25519, idempotencyKey: installationId, fetcher: enrollmentFetcher() });
+        publicKeyEd25519: identity.publicKeyEd25519, idempotencyKey: installationId, fetcher: enrollmentFetcher(),
+        ...(typeof enrollmentClaim === 'string' ? { enrollmentClaim } : {}) }).catch(async (error: unknown) => {
+        // When the portal refuses the start for its claim, this run's installation identity is removed
+        // again, so the next login with a new command starts over instead of needing recovery.
+        if (/^enrollment_claim_(?:required|invalid): /.test(String((error as {message?: unknown} | null)?.message ?? ''))) {
+          await rm(installationIdentityPath(), {force: true});
+        }
+        throw error;
+      });
       let approvalUrl: URL;
       try {approvalUrl = new URL(enrollment.verificationUri);}
       catch {throw new Error('connection_enrollment_approval_invalid');}
@@ -4748,9 +4773,16 @@ async function reauthenticateExistingDevice(config: DeviceConfig, flags: Map<str
     const identity = await enrolledDeviceIdentity(config).catch(() => {throw new Error('connection_identity_requires_recovery');});
     if (identity.publicKeyEd25519 !== config.publicKeyEd25519) throw new Error('connection_identity_requires_recovery');
     const fetcher: typeof fetch = (url, init) => fetch(url, {...init, redirect: 'error', signal: AbortSignal.timeout(30_000)});
+    const enrollmentClaim = flags.get('enrollment-claim');
     const approval = await beginEnrollment({hqUrl: config.hqUrl, organizationId: config.organizationId,
       name: config.deviceName, platform: config.platform, publicKeyEd25519: identity.publicKeyEd25519,
-      idempotencyKey: randomUUID(), fetcher}).catch(() => {throw new Error('connection_reauthentication_transport_unavailable');});
+      idempotencyKey: randomUUID(), fetcher, ...(typeof enrollmentClaim === 'string' ? {enrollmentClaim} : {})})
+      .catch((error: unknown) => {
+        // The portal's answer about the claim tells the user what to do; anything else stays generic.
+        const message = String((error as {message?: unknown} | null)?.message ?? '');
+        if (/^enrollment_claim_(?:required|invalid): /.test(message)) throw error;
+        throw new Error('connection_reauthentication_transport_unavailable');
+      });
     const approvalUrl = new URL(approval.verificationUri);
     if (approvalUrl.origin !== config.hqUrl || approvalUrl.username || approvalUrl.password
       || !Number.isFinite(approval.expiresInSeconds) || approval.expiresInSeconds <= 0) {
