@@ -1374,5 +1374,53 @@ test('a tool result whose call is not among the records is omitted when paths ar
   assert.equal(encoded.includes(UNRECOGNIZED_ENV[0]!.split('=')[1]!), false);
   assert.equal(encoded.includes(UNRECOGNIZED_ENV[1]!.split('=')[1]!), false);
   assert.ok(encoded.includes('RESPONSE-MARKER'), 'an agent message is kept');
-  assert.equal(capsule.redactionReceipt.excludedPaths, 2);
+  assert.equal(capsule.redactionReceipt.excludedPaths, 0, 'an unqualified result is not reported as an excluded path');
+  assert.ok(capsule.redactionReceipt.classes.includes('automatic_content_omission'));
+  const reasons = capsule.events.map((event) => (event.payload.nativeProviderPayload as { omissionReason?: string } | undefined)?.omissionReason);
+  assert.deepEqual(reasons, ['unqualified_tool_result', 'unqualified_tool_result', undefined]);
+});
+
+test('reads of a background job that read an excluded path are omitted with it', () => {
+  const claude = excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_bg', name: 'Bash', input: { command: 'cat .env', run_in_background: true } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_bg', content: 'Command running in background with ID: bash_7' }] },
+      toolUseResult: { backgroundTaskId: 'bash_7' } } },
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_poll', name: 'BashOutput', input: { bash_id: 'bash_7' } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_poll', content: UNRECOGNIZED_ENV[0] }] } } },
+  ]);
+  assert.equal(JSON.stringify(claude).includes(UNRECOGNIZED_ENV[0]!.split('=')[1]!), false, 'Claude background output stays local');
+  assert.equal(claude.redactionReceipt.excludedPaths, 4);
+
+  const codex = excludedPathCapsule('codex', [
+    { kind: 'tool_call', native: { type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: 'call_start',
+      arguments: JSON.stringify({ cmd: 'cat .env' }) } } },
+    { kind: 'tool_result', native: { type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_start',
+      output: 'Process running with session ID 41' } } },
+    { kind: 'tool_call', native: { type: 'response_item', payload: { type: 'function_call', name: 'write_stdin', call_id: 'call_poll',
+      arguments: JSON.stringify({ session_id: 41, chars: '' }) } } },
+    { kind: 'tool_result', native: { type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_poll',
+      output: UNRECOGNIZED_ENV[1] } } },
+  ]);
+  assert.equal(JSON.stringify(codex).includes(UNRECOGNIZED_ENV[1]!.split('=')[1]!), false, 'Codex polled output stays local');
+  assert.equal(codex.redactionReceipt.excludedPaths, 4);
+});
+
+test('tool results linked by id, OpenAI-style tool calls and self-describing results are qualified', () => {
+  const capsule = excludedPathCapsule('codex', [
+    { kind: 'tool_call', native: { type: 'tool_call', id: 'command-1', command: 'ls' } },
+    { kind: 'tool_result', native: { type: 'tool_result', id: 'command-1', aggregatedOutput: 'NAMED-SESSION-OUTPUT-MARKER' } },
+    { kind: 'agent_message', native: { role: 'assistant', tool_calls: [
+      { id: 'call_hermes', type: 'function', function: { name: 'terminal', arguments: '{"command":"ls"}' } }] } },
+    { kind: 'tool_result', native: { role: 'tool', tool_call_id: 'call_hermes', content: 'HERMES-OUTPUT-MARKER' } },
+    { kind: 'tool_result', native: { type: 'tool_result', command: 'git status', aggregatedOutput: 'SELF-DESCRIBING-MARKER' } },
+  ]);
+  const encoded = JSON.stringify(capsule);
+  for (const marker of ['NAMED-SESSION-OUTPUT-MARKER', 'HERMES-OUTPUT-MARKER', 'SELF-DESCRIBING-MARKER']) {
+    assert.ok(encoded.includes(marker), `${marker} is kept`);
+  }
+  assert.equal(capsule.redactionReceipt.excludedPaths, 0);
 });
