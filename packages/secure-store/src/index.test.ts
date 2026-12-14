@@ -256,3 +256,59 @@ test('fresh reads reconcile an authorization changed by another process', async 
   assert.equal(await store.get('active-skill'), 'bundle-b');
   assert.equal(reads, 2);
 });
+
+test('macOS Keychain writes never place the secret in argv, env, stderr or errors', async () => {
+  const secret = 'canary-value "quoted" $HOME `tick` \\ end';
+  const encoded = Buffer.from(secret, 'utf8').toString('hex');
+  const calls: Array<{ command: string; argv: string[]; input?: string }> = [];
+  let stored: string | null = null;
+  const store = secureStoreInternals.macosStore(async (command, argv, input) => {
+    calls.push({ command, argv: [...argv], input });
+    if (argv[0] === 'find-generic-password') return { code: stored === null ? 44 : 0, stdout: `${stored ?? ''}\n`, stderr: '' };
+    const line = input ?? '';
+    const hex = /-X ([0-9a-f]+)/.exec(line)?.[1];
+    if (hex !== undefined) stored = Buffer.from(hex, 'hex').toString('utf8');
+    return { code: 0, stdout: '', stderr: '' };
+  });
+  await store.put('device-key-test', secret);
+  assert.equal(await store.get('device-key-test'), secret);
+  for (const call of calls) {
+    for (const value of [call.command, ...call.argv]) {
+      assert.ok(!value.includes(secret) && !value.includes(encoded), 'secret reached child-process argv');
+    }
+  }
+  assert.ok(calls.some(call => call.input?.includes(encoded)), 'secret travels on stdin');
+  assert.ok(!Object.values(process.env).some(value => value?.includes(secret) || value?.includes(encoded)));
+
+  const failing = secureStoreInternals.macosStore(async (_command, _argv, input) => (
+    { code: 1, stdout: input ?? '', stderr: `security: rejected ${input ?? ''} ${secret}` }));
+  await assert.rejects(() => failing.put('device-key-test', secret), (error: Error) => {
+    assert.ok(!error.message.includes(secret) && !error.message.includes(encoded));
+    assert.ok(!String(error.stack).includes(secret) && !String(error.stack).includes(encoded));
+    return true;
+  });
+});
+
+test('macOS Keychain write is confirmed by a read-back before it is reported stored', async () => {
+  const store = secureStoreInternals.macosStore(async (_command, argv) => (
+    argv[0] === 'find-generic-password' ? { code: 0, stdout: 'other\n', stderr: '' } : { code: 0, stdout: '', stderr: '' }));
+  await assert.rejects(() => store.put('device-key-test', 'expected-value'), { message: 'macOS Keychain did not confirm the write.' });
+});
+
+test('macOS Keychain round trip on a real login keychain', {
+  skip: process.platform !== 'darwin' || process.env.CI !== 'true',
+}, async () => {
+  const store = secureStoreInternals.macosStore();
+  const account = `ci-roundtrip-${process.pid}-${Date.now()}`;
+  const first = `first "value" with spaces, $dollar, 'quote', backslash \\ and unicode ✓ ${'x'.repeat(1500)}`;
+  const second = JSON.stringify({ schema: 'test/v1', value: 'second' });
+  try {
+    await store.put(account, first);
+    assert.equal(await store.get(account), first);
+    await store.put(account, second);
+    assert.equal(await store.get(account), second);
+  } finally {
+    await store.delete(account);
+  }
+  assert.equal(await store.get(account), null);
+});

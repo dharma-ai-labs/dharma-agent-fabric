@@ -257,24 +257,26 @@ function linuxStore(): SecureSecretStore {
   };
 }
 
-function macosStore(): SecureSecretStore {
+type CommandRunner = (command: string, argv: string[], input?: string) => Promise<ProcessResult>;
+
+function macosStore(runner: CommandRunner = run): SecureSecretStore {
   return {
     backend: 'macos-keychain',
     async get(account) {
       assertAccount(account);
-      const result = await run('security', ['find-generic-password', '-s', 'Dharma Agent Fabric', '-a', account, '-w']);
+      const result = await runner('security', ['find-generic-password', '-s', 'Dharma Agent Fabric', '-a', account, '-w']);
       if (result.code === 44) return null;
       if (result.code !== 0) throw new Error(`macOS Keychain failed: ${result.stderr.trim()}`);
       return result.stdout.trimEnd();
     },
     async put(account, secret) {
       assertAccount(account);
-      const result = await run('security', ['add-generic-password', '-U', '-s', 'Dharma Agent Fabric', '-a', account, '-w', secret]);
+      const result = await runner('security', ['add-generic-password', '-U', '-s', 'Dharma Agent Fabric', '-a', account, '-w', secret]);
       if (result.code !== 0) throw new Error(`macOS Keychain failed: ${result.stderr.trim()}`);
     },
     async delete(account) {
       assertAccount(account);
-      const result = await run('security', ['delete-generic-password', '-s', 'Dharma Agent Fabric', '-a', account]);
+      const result = await runner('security', ['delete-generic-password', '-s', 'Dharma Agent Fabric', '-a', account]);
       if (result.code !== 0 && result.code !== 44) throw new Error(`macOS Keychain failed: ${result.stderr.trim()}`);
     },
   };
