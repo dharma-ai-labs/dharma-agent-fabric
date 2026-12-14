@@ -257,32 +257,41 @@ function linuxStore(): SecureSecretStore {
   };
 }
 
-// `security -i` reads each command into a fixed-size line buffer.
+// `security -i` reads each command into a fixed-size line buffer (4096 bytes).
 const macosInteractiveLineLimit = 4000;
+// Values this backend writes are stored base64-encoded behind this marker, so the command line
+// carries only base64 characters and the keychain holds only printable text. Values without the
+// marker were written by earlier versions as plain text and are read as they are.
+const macosEncodedValue = 'dharma-b64:';
 
 type CommandRunner = (command: string, argv: string[], input?: string) => Promise<ProcessResult>;
 
 function macosStore(runner: CommandRunner = run): SecureSecretStore {
+  const get = async (account: string) => {
+    assertAccount(account);
+    const result = await runner('security', ['find-generic-password', '-s', 'Dharma Agent Fabric', '-a', account, '-w']);
+    if (result.code === 44) return null;
+    if (result.code !== 0) throw new Error(`macOS Keychain failed: ${result.stderr.trim()}`);
+    const stored = result.stdout.trimEnd();
+    return stored.startsWith(macosEncodedValue)
+      ? Buffer.from(stored.slice(macosEncodedValue.length), 'base64').toString('utf8')
+      : stored;
+  };
   return {
     backend: 'macos-keychain',
-    async get(account) {
-      assertAccount(account);
-      const result = await runner('security', ['find-generic-password', '-s', 'Dharma Agent Fabric', '-a', account, '-w']);
-      if (result.code === 44) return null;
-      if (result.code !== 0) throw new Error(`macOS Keychain failed: ${result.stderr.trim()}`);
-      return result.stdout.trimEnd();
-    },
+    get,
     async put(account, secret) {
       assertAccount(account);
-      // The value travels hex-encoded on stdin to `security -i`, never in argv or the environment,
-      // where other local processes could read it. The tool's output may echo the command line,
-      // so it is never included in the error.
-      const line = `add-generic-password -U -s "Dharma Agent Fabric" -a ${account} -X ${Buffer.from(secret, 'utf8').toString('hex')}\n`;
-      if (line.length > macosInteractiveLineLimit) throw new Error('macOS Keychain value is too large.');
+      // The value travels on stdin to `security -i`, never in argv or the environment, where other
+      // local processes could read it. The tool's output may echo the command line, so it is never
+      // included in the error.
+      const encoded = `${macosEncodedValue}${Buffer.from(secret, 'utf8').toString('base64')}`;
+      const line = `add-generic-password -U -s "Dharma Agent Fabric" -a ${account} -w ${encoded}\n`;
+      if (line.length > macosInteractiveLineLimit) throw new Error('macOS Keychain failed: the value is too large.');
       const result = await runner('security', ['-i'], line);
-      if (result.code !== 0) throw new Error(`macOS Keychain write failed (exit ${result.code ?? 'timeout'}).`);
+      if (result.code !== 0) throw new Error(`macOS Keychain failed: the write exited ${result.code ?? 'on timeout'}.`);
       // Interactive mode can exit 0 after a failed command, so confirm the write by reading it back.
-      if (await this.get(account) !== secret.trimEnd()) throw new Error('macOS Keychain did not confirm the write.');
+      if (await get(account) !== secret) throw new Error('macOS Keychain failed: the write was not confirmed.');
     },
     async delete(account) {
       assertAccount(account);
