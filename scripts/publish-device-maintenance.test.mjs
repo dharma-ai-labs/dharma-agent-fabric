@@ -182,7 +182,9 @@ test('Linux canonical packs keep historical artifacts immutable and reject repla
           assert.notEqual(packed.integrity,item.existingArtifact.integrity);
           const changed=execFileSync('git',['diff','--name-only',item.existingArtifact.source,'HEAD','--',item.workspace],
             {cwd:root,encoding:'utf8',maxBuffer:8*1024*1024, windowsHide: true}).trim().split('\n').filter(Boolean);
-          assert.deepEqual(changed,['packages/secure-store/src/index.test.ts',
+          // index.ts changed after 0.1.10 (macOS writes moved off argv): the published artifact stays
+          // immutable, so publishing these bytes needs a new version, which the refusal below enforces.
+          assert.deepEqual(changed,['packages/secure-store/src/index.test.ts','packages/secure-store/src/index.ts',
             'packages/secure-store/src/windowsEnrollmentAnchor.test.ts']);
           const {io,events,packed:originalPack}=await fixture();
           io.pack=async candidate=>candidate.name===item.name?packed:originalPack(candidate);

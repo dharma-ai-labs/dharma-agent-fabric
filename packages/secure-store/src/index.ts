@@ -257,24 +257,59 @@ function linuxStore(): SecureSecretStore {
   };
 }
 
-function macosStore(): SecureSecretStore {
+// `security -i` reads each command into a fixed-size line buffer (4096 bytes).
+const macosInteractiveLineLimit = 4000;
+// Values are stored as the same bytes earlier versions stored wherever the interactive command can
+// carry them, so an older CLI still reads them after a downgrade: a token-safe value is written as
+// it is, and other printable ASCII as its bytes in hex (`-X`). Only a value that is neither (non-ASCII,
+// several lines, or too long for hex) is stored base64-encoded behind this marker, which reads decode.
+const macosEncodedValue = 'dharma-b64:';
+const MACOS_TOKEN_SAFE = /^[A-Za-z0-9+/=._:][A-Za-z0-9+/=._:-]*$/;
+const MACOS_PRINTABLE = /^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$/;
+
+/** The `add-generic-password` line for one value, in the most compatible form that fits. */
+function macosWriteLine(account: string, secret: string): string {
+  const line = (data: string) => `add-generic-password -U -s "Dharma Agent Fabric" -a ${account} ${data}\n`;
+  const fits = (candidate: string) => candidate.length <= macosInteractiveLineLimit;
+  if (!secret.startsWith(macosEncodedValue)) {
+    if (MACOS_TOKEN_SAFE.test(secret) && fits(line(`-w ${secret}`))) return line(`-w ${secret}`);
+    const hex = line(`-X ${Buffer.from(secret, 'utf8').toString('hex')}`);
+    if (MACOS_PRINTABLE.test(secret) && fits(hex)) return hex;
+  }
+  return line(`-w ${macosEncodedValue}${Buffer.from(secret, 'utf8').toString('base64')}`);
+}
+
+type CommandRunner = (command: string, argv: string[], input?: string) => Promise<ProcessResult>;
+
+function macosStore(runner: CommandRunner = run): SecureSecretStore {
+  const get = async (account: string) => {
+    assertAccount(account);
+    const result = await runner('security', ['find-generic-password', '-s', 'Dharma Agent Fabric', '-a', account, '-w']);
+    if (result.code === 44) return null;
+    if (result.code !== 0) throw new Error(`macOS Keychain failed: ${result.stderr.trim()}`);
+    const stored = result.stdout.trimEnd();
+    return stored.startsWith(macosEncodedValue)
+      ? Buffer.from(stored.slice(macosEncodedValue.length), 'base64').toString('utf8')
+      : stored;
+  };
   return {
     backend: 'macos-keychain',
-    async get(account) {
-      assertAccount(account);
-      const result = await run('security', ['find-generic-password', '-s', 'Dharma Agent Fabric', '-a', account, '-w']);
-      if (result.code === 44) return null;
-      if (result.code !== 0) throw new Error(`macOS Keychain failed: ${result.stderr.trim()}`);
-      return result.stdout.trimEnd();
-    },
+    get,
     async put(account, secret) {
       assertAccount(account);
-      const result = await run('security', ['add-generic-password', '-U', '-s', 'Dharma Agent Fabric', '-a', account, '-w', secret]);
-      if (result.code !== 0) throw new Error(`macOS Keychain failed: ${result.stderr.trim()}`);
+      // The value travels on stdin to `security -i`, never in argv or the environment, where other
+      // local processes could read it. The tool's output may echo the command line, so it is never
+      // included in the error.
+      const line = macosWriteLine(account, secret);
+      if (line.length > macosInteractiveLineLimit) throw new Error('macOS Keychain failed: the value is too large.');
+      const result = await runner('security', ['-i'], line);
+      if (result.code !== 0) throw new Error(`macOS Keychain failed: the write exited ${result.code ?? 'on timeout'}.`);
+      // Interactive mode can exit 0 after a failed command, so confirm the write by reading it back.
+      if (await get(account) !== secret) throw new Error('macOS Keychain failed: the write was not confirmed.');
     },
     async delete(account) {
       assertAccount(account);
-      const result = await run('security', ['delete-generic-password', '-s', 'Dharma Agent Fabric', '-a', account]);
+      const result = await runner('security', ['delete-generic-password', '-s', 'Dharma Agent Fabric', '-a', account]);
       if (result.code !== 0 && result.code !== 44) throw new Error(`macOS Keychain failed: ${result.stderr.trim()}`);
     },
   };
