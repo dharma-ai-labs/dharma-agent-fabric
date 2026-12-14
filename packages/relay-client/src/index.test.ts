@@ -985,6 +985,20 @@ test('enrollment sends only the public device key and an idempotency key', async
   assert.deepEqual(Object.keys(parsed).sort(), ['name', 'organizationId', 'platform', 'publicKeyEd25519']);
 });
 
+test('enrollment sends the portal enrollment claim when one is given', async () => {
+  const pair = generateKeyPairSync('ed25519');
+  const jwk = pair.publicKey.export({ format: 'jwk' });
+  const claim = `dfe1.${'a'.repeat(40)}.${'b'.repeat(43)}`;
+  let requestBody = '';
+  const fetcher = async (_url: string | URL | Request, init?: RequestInit) => {
+    requestBody = String(init?.body || '');
+    return new Response(JSON.stringify({ deviceCode: 'd', browserCode: 'b', verificationUri: 'https://hq/verify', expiresInSeconds: 600 }), { status: 201 });
+  };
+  await beginEnrollment({ hqUrl: 'https://hq.example', organizationId: 'org_a', name: 'Laptop', platform: 'linux',
+    publicKeyEd25519: jwk.x!, enrollmentClaim: claim, fetcher });
+  assert.equal(JSON.parse(requestBody).enrollmentClaim, claim);
+});
+
 test('repository-agent connection uses the signed organization relay route', async () => {
   const store = memoryStore();
   const root = await mkdtemp(resolve(tmpdir(), 'fabric-repository-agent-client-'));

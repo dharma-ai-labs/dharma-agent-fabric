@@ -982,3 +982,51 @@ for (const variant of ['expired candidate', 'future-issued candidate', 'valid su
     assert.deepEqual(f.effects, ['enrollment', 'browser'], 'No anchor or config write');
   });
 }
+
+const PORTAL_CLAIM = `dfe1.${'c'.repeat(40)}.${'d'.repeat(43)}`;
+
+test('first enrollment passes the portal enrollment claim to the enrollment start', async t => {
+  const f = await firstEnrollmentFixture(t);
+  f.flags.set('enrollment-claim', PORTAL_CLAIM);
+  const starts: Array<Record<string, unknown>> = [];
+  f.deps.beginEnrollment = async (input: Record<string, unknown>) => {
+    starts.push(input);
+    return {deviceCode: 'synthetic', browserCode: 'synthetic', verificationUri: 'https://hq.example/approve', expiresInSeconds: 60};
+  };
+  const login = await caller('login', f.deps);
+  assert.equal((await login(f.flags))?.status, 'pending');
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0]!.enrollmentClaim, PORTAL_CLAIM);
+  assert.equal(JSON.stringify(JSON.parse(await readFile(f.pendingPath, 'utf8'))).includes(PORTAL_CLAIM), false,
+    'the claim is not kept with the pending enrollment');
+});
+
+test('a malformed enrollment claim is refused before any key, request or file', async t => {
+  for (const claim of ['not-a-claim', true, `dfe1.${'c'.repeat(40)}.short`]) {
+    const f = await firstEnrollmentFixture(t);
+    f.flags.set('enrollment-claim', claim);
+    f.deps.beginEnrollment = async () => {throw Error('unexpected_enrollment');};
+    const login = await caller('login', f.deps);
+    await assert.rejects(login(f.flags), /connection_enrollment_claim_invalid/);
+    assert.deepEqual(f.effects, []);
+    await assert.rejects(readFile(f.pendingPath), {code: 'ENOENT'});
+  }
+});
+
+test('reauthentication passes the enrollment claim and reports when the portal requires one', async t => {
+  const f = await fixture(t);
+  await writeFile(f.configPath, JSON.stringify({...f.config, connectionMode: 'manual'}));
+  f.deps.enrolledDeviceIdentity = async () => ({publicKeyEd25519: f.config.publicKeyEd25519});
+  const starts: Array<Record<string, unknown>> = [];
+  f.deps.beginEnrollment = async (input: Record<string, unknown>) => {
+    starts.push(input);
+    throw Error('enrollment_claim_required: Copy the login command from the portal to enroll this device.');
+  };
+  const login = await caller('login', f.deps);
+  await assert.rejects(login(new Map<string, string | boolean>([['reauthenticate', true], ['enrollment-claim', PORTAL_CLAIM]])),
+    /^Error: enrollment_claim_required: /);
+  assert.equal(starts[0]!.enrollmentClaim, PORTAL_CLAIM);
+  f.deps.beginEnrollment = async () => {throw Error('socket hang up');};
+  await assert.rejects((await caller('login', f.deps))(new Map([['reauthenticate', true]])), /connection_reauthentication_transport_unavailable/);
+});
+
