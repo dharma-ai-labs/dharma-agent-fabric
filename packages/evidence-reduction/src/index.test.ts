@@ -1639,9 +1639,12 @@ test('a value next to brackets or inside a URL is redacted, and metadata of an o
       text: `the password (${value}), postgres://user:${value}@db.invalid/app and https://x.invalid/?p=${value}&x=1 metadata-label-v2-long` }] } } },
     { kind: 'agent_message', native: { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text',
       text: `postgres://app:${value}@localhost:5432/app?a=${value}&b=${value} PORT-MARKER` }] } } },
+    { kind: 'agent_message', native: { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text',
+      text: `dsn app:${value}@db-host:5432/app DSN-MARKER` }] } } },
   ]);
   const encoded = JSON.stringify(capsule);
   assert.equal(encoded.includes(value), false);
   assert.ok(encoded.includes('metadata-label-v2-long'), 'metadata of the omitted read is not redacted elsewhere');
   assert.ok(encoded.includes('PORT-MARKER'), 'the rest of the message is kept');
+  assert.ok(encoded.includes('@db-host:5432/app DSN-MARKER'), 'around a value between URL separators, the rest is kept');
 });
