@@ -661,13 +661,13 @@ const OUTPUT_CONTENT_KEYS = new Set(['content', 'output', 'stdout', 'stderr', 't
 
 // Visits the content strings of a record. `keyed` marks a single value of a key inside returned
 // content (as in `{"password": "..."}` read from a file), which is itself a value.
-function contentStrings(value: unknown, visit: (text: string, keyed: boolean) => void, depth = 0, keyed = false, inContent = false) {
+function contentStrings(value: unknown, visit: (text: string, keyed: boolean, inContent: boolean) => void, depth = 0, keyed = false, inContent = false) {
   if (depth > 64) return;
   if (typeof value === 'string') {
     if (/^[\[{]/.test(value.trim())) {
       try { contentStrings(JSON.parse(value), visit, depth + 1, false, inContent); return; } catch {}
     }
-    visit(value, keyed);
+    visit(value, keyed, inContent);
     return;
   }
   if (Array.isArray(value)) { for (const item of value) contentStrings(item, visit, depth + 1, false, inContent); return; }
@@ -688,7 +688,9 @@ function digestsOfOmittedOutput(
   records.forEach((record, index) => {
     // Only what an excluded read returned: tool output omitted for an excluded path.
     if (correlated.result[index] !== 'configured_excluded_path' || !correlated.links?.[index]?.output) return;
-    contentStrings(record.native, (text, keyed) => {
+    contentStrings(record.native, (text, keyed, inContent) => {
+      // Only what the tool returned holds values, not metadata about the call.
+      if (!inContent) return;
       const whole = text.trim().replace(EDGE_PUNCTUATION, '');
       if (keyed && !/\s/.test(whole) && excludedValue(whole, true)) digests.add(excludedValueDigest(workspaceId, whole));
       for (const match of text.matchAll(ASSIGNED_VALUE)) {
