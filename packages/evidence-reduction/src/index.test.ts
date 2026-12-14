@@ -3,7 +3,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import test from 'node:test';
 import { canonicalize, signCanonicalObject } from '@dharma-ai-labs/agent-fabric-contracts';
 import { verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
-import { buildTrajectoryCapsule, containsDisallowedLocalPath, redactValue, referencesExcludedPath, trajectoryCapsuleHash } from './index.js';
+import { buildTrajectoryCapsule, containsDisallowedLocalPath, excludePathMatcher, excludedValueDigests, redactValue, referencesExcludedPath, trajectoryCapsuleHash } from './index.js';
 
 const policy: OrganizationPolicy = {
   schema: 'dharma.organization-policy/v1', organizationId: 'org_test', revision: 'rev_1',
@@ -1478,4 +1478,173 @@ test('tool results linked by id, OpenAI-style tool calls and self-describing res
     assert.ok(encoded.includes(marker), `${marker} is kept`);
   }
   assert.equal(capsule.redactionReceipt.excludedPaths, 0);
+});
+
+test('values read from an excluded path are redacted where an agent or a summary repeats them', () => {
+  const [route, partition, lane] = UNRECOGNIZED_ENV.map((line) => line.split('=')[1]!) as [string, string, string];
+  const claude = excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_env', name: 'Bash', input: { command: 'cat .env' } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_env', content: UNRECOGNIZED_ENV.join('\n') }] } } },
+    { kind: 'agent_message', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'text', text: `The route is ${route}, the partition is "${partition}". RESPONSE-MARKER deployment notes.` }] } } },
+  ]);
+  const claudeText = JSON.stringify(claude);
+  for (const value of [route, partition]) assert.equal(claudeText.includes(value), false, `${value} is not repeated in the capsule`);
+  assert.ok(claudeText.includes('RESPONSE-MARKER deployment notes'), 'the rest of the message is kept');
+  assert.ok(claude.redactionReceipt.classes.includes('configured_excluded_path'));
+
+  const codex = excludedPathCapsule('codex', [
+    { kind: 'tool_call', native: { type: 'response_item', payload: { type: 'function_call', name: 'shell', call_id: 'call_env',
+      arguments: JSON.stringify({ command: ['bash', '-lc', 'cat .env'] }) } } },
+    { kind: 'tool_result', native: { type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_env',
+      output: UNRECOGNIZED_ENV.join('\n') } } },
+    { kind: 'agent_message', native: { type: 'response_item', payload: { type: 'message', role: 'assistant',
+      content: [{ type: 'output_text', text: `Using ORBIT_LANE=${lane} for the next step. RESPONSE-MARKER` }] } } },
+    { kind: 'metadata', native: { type: 'compacted', payload: { message: `Summary so far: route ${route}; SUMMARY-MARKER` } } },
+  ]);
+  const codexText = JSON.stringify(codex);
+  for (const value of [route, lane]) assert.equal(codexText.includes(value), false, `${value} is not repeated in the capsule`);
+  assert.ok(codexText.includes('RESPONSE-MARKER') && codexText.includes('SUMMARY-MARKER'));
+});
+
+test('values read in an earlier capsule of a session are redacted in a later one', () => {
+  const [route] = UNRECOGNIZED_ENV.map((line) => line.split('=')[1]!) as [string, string, string];
+  const reading = [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_env', name: 'Read', input: { file_path: '/repo/.env' } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_env', content: UNRECOGNIZED_ENV.join('\n') }] } } },
+  ];
+  const echo = [{ kind: 'agent_message', native: { type: 'assistant', message: { role: 'assistant', content: [
+    { type: 'text', text: `Earlier I saw ${route}.` }] } } }];
+  const policy = customerAuthorizedPolicy(['**/.env', '**/.env.*']);
+  const later = (digests?: string[]) => JSON.stringify(buildTrajectoryCapsule({
+    organizationId: 'org_test', deviceId: 'device_test', workspaceId: 'workspace_test', policy,
+    rawContentId: `sha256:${'6'.repeat(64)}`, rawBytes: 1_000, excludedValueDigests: digests,
+    session: {
+      provider: 'claude', sessionId: 'later_segment', sourcePath: '/private/session.jsonl', workspace: '/repo',
+      coverage: 'observed', startedAt: '2026-12-13T02:00:00.000Z', endedAt: '2026-12-13T02:00:09.000Z',
+      records: echo.map((record, index) => ({ ...record, sourcePath: '/private/session.jsonl', line: index + 10,
+        workspace: '/repo', timestamp: '2026-12-13T02:00:05.000Z' })),
+    },
+  }));
+  const digests = excludedValueDigests(reading, ['**/.env', '**/.env.*'], 'workspace_test');
+  assert.ok(digests.length > 0 && digests.every((digest) => /^[a-f0-9]{64}$/.test(digest)), 'digests, never values');
+  assert.equal(JSON.stringify(digests).includes(route), false);
+  assert.ok(later().includes(route), 'without the earlier digests the later capsule cannot know');
+  assert.equal(later(digests).includes(route), false, 'with them the repeated value is redacted');
+});
+
+test('a shell glob that could name an excluded path counts as reading it', () => {
+  const capsule = excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_glob', name: 'Bash', input: { command: 'cat .e*' } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_glob', content: UNRECOGNIZED_ENV[0] }] } } },
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_md', name: 'Bash', input: { command: 'ls *.md docs/*' } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_md', content: 'README-LISTING-MARKER' }] } } },
+    { kind: 'agent_message', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'text', text: '* a bullet about *.env.* handling MESSAGE-MARKER' }] } } },
+  ]);
+  const encoded = JSON.stringify(capsule);
+  assert.equal(encoded.includes(UNRECOGNIZED_ENV[0]!.split('=')[1]!), false, 'the globbed read stays local');
+  assert.ok(encoded.includes('README-LISTING-MARKER'), 'a glob that cannot name an excluded path is kept');
+  assert.ok(encoded.includes('MESSAGE-MARKER'), 'globs in conversation are not commands');
+  assert.equal(capsule.redactionReceipt.excludedPaths, 2);
+  const defaults = ['.env', '.env.*', '.git/**', 'node_modules/**', 'dist/**', 'build/**', '**/*.pem', '**/*.key'];
+  const matcher = excludePathMatcher([...defaults, '**/.env', 'private/**']);
+  for (const glob of ['.e*', 'config/.env*', '.*', '.[e]nv', '.{env,x}', 'private/*', 'priv*/notes.txt', 'node_modules/*',
+    'certs/*.pem', '*.key']) assert.equal(matcher.glob(glob), true, glob);
+  for (const glob of ['*', '*.md', 'src/*.ts', 'e*', 'docs/*', 'src/*', '*/*.ts', 'b*', 'd*', 'n*']) {
+    assert.equal(matcher.glob(glob), false, glob);
+  }
+  const commandCapsule = (command: string) => excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_cmd', name: 'Bash', input: { command } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_cmd', content: 'COMMAND-OUTPUT-MARKER' }] } } },
+  ]).redactionReceipt.excludedPaths;
+  assert.equal(commandCapsule("sed 's/.*//' notes.txt"), 0, 'a quoted pattern is not a glob');
+  assert.equal(commandCapsule('grep --include=*.ts -r todo src'), 0, 'an option value is not a glob');
+  assert.equal(commandCapsule('cat config/.e?v'), 2, 'an unquoted glob that can name .env is a read');
+  assert.equal(excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_grep', name: 'Grep', input: { pattern: 'ROUTE', glob: '.e*', output_mode: 'content' } }] } } },
+  ]).redactionReceipt.excludedPaths, 1, 'a file glob given to a search tool counts');
+});
+
+test('values inside JSON-encoded text are found, and ordinary words and tool metadata are not redacted', () => {
+  const capsule = excludedPathCapsule('codex', [
+    { kind: 'tool_call', native: { type: 'response_item', payload: { type: 'function_call', name: 'shell', call_id: 'call_env',
+      arguments: JSON.stringify({ command: ['bash', '-lc', 'cat .env'], timeout_ms: 10_000 }) } } },
+    { kind: 'tool_result', native: { type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_env',
+      output: JSON.stringify({ output: 'ROUTE_HINT=route-v1-alpha\nPARTITION_ID=part-v2-beta\nNODE_ENV=production\n',
+        metadata: { exit_code: 0, duration_seconds: 0.1 } }) } } },
+    { kind: 'tool_call', native: { type: 'response_item', payload: { type: 'function_call', name: 'shell', call_id: 'call_curl',
+      arguments: JSON.stringify({ command: ['bash', '-lc', 'curl -H "X-Route: route-v1-alpha" https://example.invalid'], timeout_ms: 10_000 }) } } },
+    { kind: 'tool_result', native: { type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_curl',
+      output: JSON.stringify({ output: 'Original token count: 1234\nDatabase migration production ready\n', metadata: { exit_code: 0 } }) } } },
+  ]);
+  const encoded = JSON.stringify(capsule);
+  assert.equal(encoded.includes('route-v1-alpha'), false, 'a value repeated inside escaped JSON is redacted');
+  for (const kept of ['Original token count', 'Database migration production ready', 'timeout_ms', 'exit_code']) {
+    assert.ok(encoded.includes(kept), `${kept} is kept`);
+  }
+});
+
+test('values with separators, padding, JSON keys or only letters are redacted where repeated', () => {
+  const values = ['Xk9>mP2(vL8q', 'c2VjcmV0VmFsdWU9PQ==', 'hunter2hunt', 'correcthorsebatterystaple'];
+  const capsule = excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_env', name: 'Read', input: { file_path: '/repo/.env' } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_env',
+        content: `DB_PASSWORD=${values[0]}\nTOKEN=${values[1]}\nPASSPHRASE=${values[3]}\n` }] },
+      toolUseResult: { file: { content: JSON.stringify({ password: values[2] }) } } } },
+    { kind: 'agent_message', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'text', text: `Login with ${values[0]}, token ${values[1]}; config {"password": "${values[2]}"}; phrase ${values[3]}. KEPT-MARKER` }] } } },
+  ]);
+  const encoded = JSON.stringify(capsule);
+  for (const value of values) assert.equal(encoded.includes(value), false, `${value} is redacted`);
+  assert.ok(encoded.includes('KEPT-MARKER'));
+});
+
+test('quoted globs given to search tools and shell scripts count as reads; other quoted globs do not', () => {
+  const commandCapsule = (command: string) => excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_cmd', name: 'Bash', input: { command } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_cmd', content: 'COMMAND-OUTPUT-MARKER' }] } } },
+  ]).redactionReceipt.excludedPaths;
+  for (const command of ["find . -name '.env*' -exec cat {} +", "rg KEY -g '.env*'", 'rg KEY --glob=".e*"', "bash -c 'cat .e*'",
+    'sh -lc "head -n 5 config/.env*"']) assert.equal(commandCapsule(command), 2, command);
+  for (const command of ["grep --include='*.md' -r todo docs", "echo '.e*'", "find . -name '*.ts'"]) {
+    assert.equal(commandCapsule(command), 0, command);
+  }
+});
+
+test('a value next to brackets or inside a URL is redacted, and metadata of an omitted read is not a value', () => {
+  const value = 'Xk9>mP2(vL8q';
+  const capsule = excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_env', name: 'Read', input: { file_path: '/repo/.env' } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_env', content: `DB_PASSWORD=${value}` }] },
+      toolUseResult: { label: 'metadata-label-v2-long', file: { content: `DB_PASSWORD=${value}` } } } },
+    { kind: 'agent_message', native: { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text',
+      text: `the password (${value}), postgres://user:${value}@db.invalid/app and https://x.invalid/?p=${value}&x=1 metadata-label-v2-long` }] } } },
+    { kind: 'agent_message', native: { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text',
+      text: `postgres://app:${value}@localhost:5432/app?a=${value}&b=${value} PORT-MARKER` }] } } },
+    { kind: 'agent_message', native: { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text',
+      text: `dsn app:${value}@db-host:5432/app DSN-MARKER` }] } } },
+  ]);
+  const encoded = JSON.stringify(capsule);
+  assert.equal(encoded.includes(value), false);
+  assert.ok(encoded.includes('metadata-label-v2-long'), 'metadata of the omitted read is not redacted elsewhere');
+  assert.ok(encoded.includes('PORT-MARKER'), 'the rest of the message is kept');
+  assert.ok(encoded.includes('@db-host:5432/app DSN-MARKER'), 'around a value between URL separators, the rest is kept');
 });

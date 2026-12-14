@@ -5,6 +5,7 @@ import { canonicalize, sha256 } from '@dharma-ai-labs/agent-fabric-contracts';
 import {
   TRAJECTORY_SEGMENT_TOO_LARGE,
   buildTrajectoryCapsule,
+  excludedValueDigests,
   type TrajectoryCapsule,
 } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import type { OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
@@ -91,7 +92,16 @@ interface SegmentLedger {
   previousEnd: string | null;
   anchor: string | null;
   segments: Array<{ index: number; trajectoryId: string; capsuleHash: string; startOffset: number; endOffset: number }>;
+  /**
+   * Digests of values read from excluded paths in committed segments, so later segments redact
+   * them where they are repeated. Local only; the session file itself holds the values.
+   */
+  excludedValueDigests?: string[];
+  /** Set when values were collected for an older ledger, until the first segment after it is checked. */
+  acceptEarlierHead?: boolean;
 }
+
+const MAXIMUM_EXCLUDED_VALUE_DIGESTS = 20_000;
 
 /**
  * The state after a unit that ends inside a turn: the part it is in, its Codex
@@ -145,13 +155,17 @@ async function readLedger(path: string, expected: Pick<SegmentLedger, 'workspace
     if (error instanceof SyntaxError) throw new Error('session_segment_ledger_invalid');
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return { schema: 'dharma.session-segment-ledger/v1', ...expected, nextIndex: 0, nextOffset: 0, insideTurn: false,
-      previousEnd: null, anchor: null, segments: [] };
+      previousEnd: null, anchor: null, segments: [], excludedValueDigests: [] };
   }
   if (value?.schema !== 'dharma.session-segment-ledger/v1' || value.workspaceId !== expected.workspaceId
     || value.provider !== expected.provider || value.sessionId !== expected.sessionId
     || !Number.isSafeInteger(value.nextIndex) || value.nextIndex < 0
     || !Number.isSafeInteger(value.nextOffset) || value.nextOffset < 0 || !Array.isArray(value.segments)
-    || !validResume(value.resume, value.nextOffset)) {
+    || !validResume(value.resume, value.nextOffset)
+    || (value.excludedValueDigests !== undefined && (!Array.isArray(value.excludedValueDigests)
+      || value.excludedValueDigests.length > MAXIMUM_EXCLUDED_VALUE_DIGESTS
+      || value.excludedValueDigests.some((digest) => typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest))))
+    || (value.acceptEarlierHead !== undefined && value.acceptEarlierHead !== true)) {
     throw new Error('session_segment_ledger_invalid');
   }
   return value;
@@ -327,6 +341,30 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
       continue;
     }
     const idle = now().getTime() - source.mtimeMs >= idleMs;
+    // A ledger from before excluded values were kept. Its next segment may already be on the server as
+    // that version built it (a run that stopped after sending it, before writing the ledger): the
+    // first segment of this run accepts that copy instead of stopping on a conflict.
+    let acceptEarlierSegment = (ledger.excludedValueDigests === undefined && ledger.nextOffset > 0) || ledger.acceptEarlierHead === true;
+    // Collect the values once from what the ledger already covers.
+    if (ledger.nextOffset > 0 && ledger.excludedValueDigests === undefined) {
+      try {
+        const digests = new Set<string>();
+        for await (const turn of readSessionTurns({ provider: input.provider, path: sourcePath, workspace: input.workspacePath,
+          maximumRecordBytes: input.maximumRecordBytes })) {
+          if (turn.startOffset >= ledger.nextOffset) break;
+          for (const digest of excludedValueDigests(turn.records, input.policy.evidence.excludePaths, input.workspaceId)) digests.add(digest);
+        }
+        if (digests.size > MAXIMUM_EXCLUDED_VALUE_DIGESTS) throw new Error('excluded_value_digest_limit');
+        ledger.excludedValueDigests = [...digests];
+        // The acceptance is kept with them, in case this run stops before its first segment.
+        ledger.acceptEarlierHead = true;
+        // Kept at once, so a session that does not grow is not read again on every run.
+        if (input.store) await writeLedger(path, ledger);
+      } catch (error) {
+        fail(error);
+        continue;
+      }
+    }
 
     const build = (units: Unit[], index: number) => {
       const records = units.flatMap((unit) => unit.records);
@@ -342,6 +380,7 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
             records, coverage, startedAt: range.startedAt, endedAt: range.endedAt,
           },
           policy: input.policy, rawContentId, rawBytes: raw.byteLength, rawKind: 'raw-provider-turn',
+          excludedValueDigests: ledger.excludedValueDigests ?? [],
           captureProvenance: { sourceClass: input.sourceClass ?? 'provider_discovery', collectedAt: range.endedAt, taskReceiptHash: null },
           segment: { index },
         });
@@ -395,7 +434,10 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
       };
       await input.validate?.(capsule);
       const head = input.store ? await input.store.head(capsule) : null;
-      if (head && head.capsuleHash !== capsule.capsuleHash) throw new StopSession('segment_conflict');
+      const earlier = acceptEarlierSegment && head !== null && head.capsuleHash !== capsule.capsuleHash;
+      acceptEarlierSegment = false;
+      delete ledger.acceptEarlierHead;
+      if (head && head.capsuleHash !== capsule.capsuleHash && !earlier) throw new StopSession('segment_conflict');
       if (!head) {
         if (report.uploadedBytes + bytes > budget) {
           report.budgetExhausted = true;
@@ -404,12 +446,18 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
         report.uploadedBytes += bytes;
       }
       const endOffset = units.at(-1)!.endOffset;
-      if (input.store) {
+      // Values read in this segment join those later segments redact. A session that has read more
+      // than the ledger holds stops here, before anything is sent, rather than forget some of them.
+      const excludedValues = [...new Set([...(ledger.excludedValueDigests ?? []),
+        ...excludedValueDigests(units.flatMap((unit) => unit.records), input.policy.evidence.excludePaths, input.workspaceId)])];
+      if (excludedValues.length > MAXIMUM_EXCLUDED_VALUE_DIGESTS) throw new Error('excluded_value_digest_limit');
+      if (input.store && !earlier) {
         await input.store.commit({ capsule, raw, rawContentId, localSessionId: `${localSessionId}:segment:${ledger.nextIndex}`,
           sourcePath, observedAt: capsule.timeRange.end });
       }
-      ledger.segments.push({ index: ledger.nextIndex, trajectoryId: capsule.trajectoryId, capsuleHash: capsule.capsuleHash,
-        startOffset: units[0]!.startOffset, endOffset });
+      ledger.segments.push({ index: ledger.nextIndex, trajectoryId: capsule.trajectoryId,
+        capsuleHash: earlier ? head!.capsuleHash : capsule.capsuleHash, startOffset: units[0]!.startOffset, endOffset });
+      ledger.excludedValueDigests = excludedValues;
       const after = units.at(-1)!.after;
       ledger.nextIndex += 1;
       ledger.nextOffset = endOffset;

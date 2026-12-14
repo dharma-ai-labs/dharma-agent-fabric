@@ -18,6 +18,7 @@ async function fixture(payload: unknown) {
     configPath: () => '/fixtures/device.json', readFile: async () => JSON.stringify({ organizationId: 'org_fixture', deviceId: 'device' }),
     registry: async () => [], selectDeviceWorkspace: () => ({ workspaceId: 'workspace' }),
     loadVerifiedWorkspacePolicy: async () => ({ evidence: {} }),
+    excludedValueDigestsBySource: () => new Map<string, string[]>(),
     buildTrajectoryCapsule: () => ({ events: [{ payload: { nativeProviderPayload: payload } }],
       redactionReceipt: { disclosedClasses: [], excludedClasses: [] }, contentIndex: [{ bytes: 1 }],
       automaticDisclosureMode: 'customer_authorized_content' }),
