@@ -406,11 +406,28 @@ export function referencesExcludedPath(value: unknown, excludePaths: string[], k
 
 // The unquoted words of a shell command that the shell expands as globs. Quoted words, and words
 // with `=` (an option value or an assignment), are not expanded.
-function shellGlobWords(command: string): string[] {
-  return [...command.matchAll(/"(?:[^"\\]|\\.)*"|'[^']*'|[^\s;|&<>()]+/g)]
-    .map((match) => match[0])
-    .filter((word) => !/^["']/.test(word) && !word.includes('=') && /[*?[{]/.test(word))
-    .map((word) => word.replace(/^\.\//, ''));
+// Options whose value is a file glob for the tool itself (find, grep, rg, fd), quoted or not.
+const GLOB_OPTIONS = /^(?:-i?name|-i?path|-i?wholename|-g|--i?glob|--include)$/;
+
+function shellGlobWords(command: string, depth = 0): string[] {
+  const words = [...command.matchAll(/"(?:[^"\\]|\\.)*"|'[^']*'|[^\s;|&<>()]+/g)].map((match) => match[0]);
+  const unquote = (word: string) => /^["']/.test(word) ? word.slice(1, -1) : word;
+  const globs: string[] = [];
+  words.forEach((word, index) => {
+    const previous = words[index - 1] ?? '';
+    const option = /^(--[\w-]+)=(.*)$/.exec(word);
+    if (/^["']/.test(word) && /^-\w*c$/.test(previous) && depth < 4) {
+      // A script given to a shell with -c is itself a command line.
+      globs.push(...shellGlobWords(unquote(word), depth + 1));
+    } else if (GLOB_OPTIONS.test(previous)) {
+      globs.push(unquote(word));
+    } else if (option && GLOB_OPTIONS.test(option[1]!)) {
+      globs.push(unquote(option[2]!));
+    } else if (!/^["']/.test(word) && !word.includes('=')) {
+      globs.push(word);
+    }
+  });
+  return globs.filter((word) => /[*?[{]/.test(word)).map((word) => word.replace(/^\.\//, ''));
 }
 
 function referencesExcludedCandidate(value: unknown, excluded: ExcludeMatcher, key: string, depth: number): boolean {
@@ -623,32 +640,38 @@ const STRUCTURAL_VALUE_KEYS = new Set(['type', 'role', 'id', 'name', 'kind', 'st
 // A token stops at whitespace, quotes, separators and at an escape sequence (`\n`, `\"`) of text
 // that is itself JSON-encoded, as Codex arguments and outputs often are.
 const VALUE_TOKEN = /(?:[^\s"'`,;(){}[\]<>=|\\]|\\(?![nrt"\\/u]))+/g;
-const ASSIGNED_VALUE = /[A-Za-z_][\w.-]*[ \t]*(?:=|:[ \t])[ \t]*["']?((?:[^\s"'`,;\\]|\\(?![nrt"\\/u]))+)/g;
+const ASSIGNED_VALUE = /[A-Za-z_][\w.-]*["']?[ \t]*(?:=|:[ \t]?)[ \t]*["']?((?:[^\s"'`,;\\]|\\(?![nrt"\\/u]))+)/g;
+// A whole value as it is repeated: split only at whitespace, quotes and escape sequences, so a value
+// with separators in it (`a>b(c`, base64 padding) is matched whole.
+const WIDE_TOKEN = /(?:[^\s"'`\\]|\\(?![nrt"\\/u]))+/g;
 const EDGE_PUNCTUATION = /^[.,:;!?*]+|[.,:;!?*]+$/g;
 const ECHO_MARKER = '[REDACTED:configured_excluded_path]';
 
 function excludedValue(token: string, assigned: boolean): boolean {
-  return token.length >= (assigned ? 8 : 16) && /[^A-Za-z]/.test(token);
+  if (token.length >= 16) return assigned || /[^A-Za-z]/.test(token);
+  return assigned && token.length >= 8 && /[^A-Za-z]/.test(token);
 }
 
 function excludedValueDigest(workspaceId: string, token: string): string {
   return createHash('sha256').update(`dharma.excluded-value/v1\0${workspaceId}\0${token}`).digest('hex');
 }
 
-function contentStrings(value: unknown, visit: (text: string) => void, depth = 0) {
+// Visits the content strings of a record; `keyed` marks the value of an object key, which is itself
+// a value (as in `{"password": "..."}`) when it is a single word.
+function contentStrings(value: unknown, visit: (text: string, keyed: boolean) => void, depth = 0, keyed = false) {
   if (depth > 64) return;
   if (typeof value === 'string') {
     if (/^[\[{]/.test(value.trim())) {
       try { contentStrings(JSON.parse(value), visit, depth + 1); return; } catch {}
     }
-    visit(value);
+    visit(value, keyed);
     return;
   }
   if (Array.isArray(value)) { for (const item of value) contentStrings(item, visit, depth + 1); return; }
   if (!value || typeof value !== 'object') return;
   for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
     if (typeof child === 'string' && STRUCTURAL_VALUE_KEYS.has(key.toLowerCase().replace(/[_-]/g, ''))) continue;
-    contentStrings(child, visit, depth + 1);
+    contentStrings(child, visit, depth + 1, true);
   }
 }
 
@@ -660,7 +683,9 @@ function digestsOfOmittedOutput(
   records.forEach((record, index) => {
     // Only what an excluded read returned: tool output omitted for an excluded path.
     if (correlated.result[index] !== 'configured_excluded_path' || !correlated.links?.[index]?.output) return;
-    contentStrings(record.native, (text) => {
+    contentStrings(record.native, (text, keyed) => {
+      const whole = text.trim().replace(EDGE_PUNCTUATION, '');
+      if (keyed && !/\s/.test(whole) && excludedValue(whole, true)) digests.add(excludedValueDigest(workspaceId, whole));
       for (const match of text.matchAll(ASSIGNED_VALUE)) {
         const token = match[1]!.replace(EDGE_PUNCTUATION, '');
         if (excludedValue(token, true)) digests.add(excludedValueDigest(workspaceId, token));
@@ -688,12 +713,23 @@ export function excludedValueDigests(
 function redactExcludedValues(value: unknown, digests: ReadonlySet<string>, workspaceId: string, stats: RedactionStats, depth = 0): unknown {
   if (depth > 64) return value;
   if (typeof value === 'string') {
-    return value.replace(VALUE_TOKEN, (raw) => {
-      const token = raw.replace(EDGE_PUNCTUATION, '');
-      if (!excludedValue(token, true) || !digests.has(excludedValueDigest(workspaceId, token))) return raw;
+    const known = (token: string) => excludedValue(token, true) && digests.has(excludedValueDigest(workspaceId, token));
+    const redact = (raw: string, token: string) => {
       stats.redactedValues += 1;
       stats.classes.add('configured_excluded_path');
       return raw.replace(token, ECHO_MARKER);
+    };
+    // First whole values (and the value of a `NAME=value` word), then the narrower tokens inside them.
+    const wide = value.replace(WIDE_TOKEN, (raw) => {
+      for (const candidate of [raw, raw.slice(raw.indexOf('=') + 1), raw.slice(raw.indexOf(':') + 1)]) {
+        const token = candidate.replace(EDGE_PUNCTUATION, '');
+        if (token && known(token)) return redact(raw, token);
+      }
+      return raw;
+    });
+    return wide.replace(VALUE_TOKEN, (raw) => {
+      const token = raw.replace(EDGE_PUNCTUATION, '');
+      return known(token) ? redact(raw, token) : raw;
     });
   }
   if (Array.isArray(value)) return value.map((item) => redactExcludedValues(item, digests, workspaceId, stats, depth + 1));

@@ -32,7 +32,7 @@ function object(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-function sourceRecords(capture: CodexLocalWorkCapture, workspace: string): SourceRecord[] {
+function sourceRecords(capture: CodexLocalWorkCapture, workspace: string, checkTurnState = true): SourceRecord[] {
   const records: SourceRecord[] = [], completed = new Set<string>();
   if (capture.schema === 'dharma.codex-local-work-capture/v2') {
     records.push({ native: { type: 'user_message', content: capture.request.params.input,
@@ -60,7 +60,7 @@ function sourceRecords(capture: CodexLocalWorkCapture, workspace: string): Sourc
     if (method === 'item/started' || method === 'item/completed') {
       addItem(object(params.item), event.receivedAt, method === 'item/started');
     } else if (method === 'turn/completed') {
-      if (turn.status !== capture.providerTurnState) throw new Error('named_session_evidence_integrity_failed');
+      if (checkTurnState && turn.status !== capture.providerTurnState) throw new Error('named_session_evidence_integrity_failed');
       if (Array.isArray(turn.items)) for (const item of turn.items) addItem(object(item), event.receivedAt, false);
       records.push({ native: { type: 'session_state', status: turn.status, error: turn.error ?? null },
         sourcePath: 'dharma-codex-turn', line: records.length + 1, workspace, timestamp: event.receivedAt,
@@ -114,6 +114,12 @@ export async function queueNamedSessionEvidence(input: {
   const base = { schema: 'dharma.named-session-evidence/v1' as const, organizationId: binding.organizationId,
     deviceId: binding.deviceId, workspaceId: binding.workspaceId, bindingId: binding.bindingId, workId: capture.workId,
     captureId: capture.captureId, captureHash, createdAt: capture.closedAt, acceptedLearningObservation: false as const };
+  // Every turn, sent or not, keeps the values it read, so later turns redact them where they repeat.
+  const sessionKey = `${binding.bindingId}:${binding.sessionId}`;
+  if (input.excludedValues && capture.events.length) {
+    await input.excludedValues.record(sessionKey, { turnId: capture.providerTurnId ?? capture.captureId, startedAt: capture.startedAt,
+      digests: excludedValueDigests(sourceRecords(capture, binding.workspaceRoot, false), policy.evidence.excludePaths, binding.workspaceId) });
+  }
   if (!capture.providerTurnId || !capture.events.length || capture.providerTurnState === 'unconfirmed') {
     return { ...base, state: 'unavailable', trajectoryId: null, capsuleHash: null, code: 'native_turn_unavailable' };
   }
@@ -123,12 +129,9 @@ export async function queueNamedSessionEvidence(input: {
     coverage: 'partial', startedAt: capture.startedAt, endedAt: capture.closedAt };
   if (!session.records.length) return { ...base, state: 'unavailable', trajectoryId: null, capsuleHash: null,
     code: 'native_turn_unavailable' };
-  const sessionKey = `${binding.bindingId}:${binding.sessionId}`;
   const capsule = buildTrajectoryCapsule({ organizationId: binding.organizationId, deviceId: binding.deviceId,
     workspaceId: binding.workspaceId, session, policy, rawContentId: captureHash, rawBytes: raw.length,
     rawKind: 'raw-provider-turn', excludedValueDigests: await input.excludedValues?.before(sessionKey, capture.startedAt) ?? [] });
-  await input.excludedValues?.record(sessionKey, { turnId: capture.providerTurnId, startedAt: capture.startedAt,
-    digests: excludedValueDigests(session.records, policy.evidence.excludePaths, binding.workspaceId) });
   capsule.coverage.missingFields = [...new Set([...capsule.coverage.missingFields.filter(field => field !== 'workspace_on_some_events'),
     capture.schema === 'dharma.codex-local-work-capture/v2' ? 'retained_context_unavailable' : 'turn_notifications_only',
     'executed_model_unreported', 'applied_skill_unverified', ...capture.limitations])];
