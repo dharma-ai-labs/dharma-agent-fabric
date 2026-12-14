@@ -738,11 +738,13 @@ function redactExcludedValues(value: unknown, digests: ReadonlySet<string>, work
       }
       // Every piece between URL separators, for a value that sits among them (user info before a port).
       for (const piece of raw.split(/[:/?#@&=]/)) candidates.add(piece);
-      for (const candidate of candidates) {
+      let result = raw;
+      // Longest first, so a whole value is replaced before any shorter value inside it.
+      for (const candidate of [...candidates].sort((left, right) => right.length - left.length)) {
         const token = candidate.replace(EDGE_PUNCTUATION, '');
-        if (token && known(token)) return redact(raw, token);
+        if (token && result.includes(token) && known(token)) result = redact(result, token);
       }
-      return raw;
+      return result;
     });
     return wide.replace(VALUE_TOKEN, (raw) => {
       const token = raw.replace(EDGE_PUNCTUATION, '');
