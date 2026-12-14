@@ -330,3 +330,14 @@ test('CLI and its runtime packages pin the releases with the evidence and keycha
   assert.equal(cli.dependencies[relay.name], relay.version);
   assert.equal(cli.dependencies[runner.name], runner.version);
 });
+
+test('CLI pins evidence-reduction published with the excluded-value echo redaction', async () => {
+  const manifest = async workspace => JSON.parse(await readFile(resolve(sourceRoot, 'packages', workspace, 'package.json'), 'utf8'));
+  const [cli, evidence, vault] = await Promise.all(['cli', 'evidence-reduction', 'local-vault'].map(manifest));
+  // evidence-reduction 0.2.50 is on npm without excludedValueDigests, which this CLI imports to redact values
+  // read from an excluded path where a session repeats them. 0.2.51 adds it; local-vault and the CLI pin it.
+  assert.ok(evidence.version.localeCompare('0.2.51', undefined, {numeric: true}) >= 0, `evidence-reduction ${evidence.version} has no echo redaction`);
+  assert.equal(vault.dependencies[evidence.name], evidence.version);
+  assert.equal(cli.dependencies[evidence.name], evidence.version);
+  assert.equal(cli.dependencies[vault.name], vault.version);
+});
