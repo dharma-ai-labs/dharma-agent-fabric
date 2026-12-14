@@ -474,3 +474,34 @@ test('an evidence range is withheld when its tool result belongs to an excluded-
   }
   assert.equal(exclusion!(kept, policy), null, 'an unrelated call and result are sent');
 });
+
+test('a value read from an excluded path in one capture run is redacted where a later run sees it repeated', async () => {
+  const base = await sessionFixture('codex');
+  const secretValue = 'build-seven-internal-route';
+  const turn = (id: string, second: number, items: unknown[]) => [
+    { type: 'event_msg', timestamp: at(second), payload: { type: 'task_started', turn_id: id } },
+    { type: 'turn_context', timestamp: at(second), payload: { turn_id: id, cwd: base.workspace } },
+    ...items,
+    { type: 'event_msg', timestamp: at(second + 2), payload: { type: 'task_complete', turn_id: id } },
+  ];
+  await writeFile(base.source, jsonl([
+    { type: 'session_meta', timestamp: at(0), payload: { id: 'session-echo', cwd: base.workspace } },
+    ...turn('11111111-1111-4111-8111-111111111111', 1, [
+      { type: 'response_item', timestamp: at(1), payload: { type: 'function_call', name: 'shell', call_id: 'call_env',
+        arguments: JSON.stringify({ command: ['bash', '-lc', 'cat .env'] }) } },
+      { type: 'response_item', timestamp: at(2), payload: { type: 'function_call_output', call_id: 'call_env',
+        output: `ACME_ROUTE_HINT=${secretValue}` } },
+    ]),
+  ]));
+  const first = await capture('codex', contentPolicy(), 'echo-runs', base);
+  assert.equal(canonicalize(first).includes(secretValue), false, 'the read itself is omitted');
+  const { appendFile } = await import('node:fs/promises');
+  await appendFile(base.source, jsonl(turn('22222222-2222-4222-8222-222222222222', 10, [
+    { type: 'response_item', timestamp: at(11), payload: { type: 'message', role: 'assistant',
+      content: [{ type: 'output_text', text: `The route was ${secretValue}. ECHO-TURN-MARKER` }] } },
+  ])));
+  const second = await capture('codex', contentPolicy(), 'echo-runs', base);
+  const encoded = canonicalize(second);
+  assert.ok(encoded.includes('ECHO-TURN-MARKER'), 'the later turn is captured');
+  assert.equal(encoded.includes(secretValue), false, 'the repeated value is redacted in the later run');
+});
