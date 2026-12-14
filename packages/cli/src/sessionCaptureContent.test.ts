@@ -446,3 +446,31 @@ test('an evidence response drops token values under acronym names, arrays, objec
   assert.ok(String(input.command).endsWith(' && npm publish'));
   assert.deepEqual(lines[0]!.message.usage, { input_tokens: 12, output_tokens: 7 });
 });
+
+test('an evidence range is withheld when its tool result belongs to an excluded-path call, or its call is outside the range', async () => {
+  const cli = await import('./index.js') as unknown as Record<string, unknown>;
+  const excluded = cli.evidenceRangeExcluded as undefined | ((records: unknown[], policy: OrganizationPolicy) => boolean);
+  assert.equal(typeof excluded, 'function', 'evidence ranges are judged by evidenceRangeExcluded');
+  const policy = contentPolicy();
+  const claudeCall = { type: 'assistant', timestamp: at(0), message: { role: 'assistant', content: [
+    { type: 'tool_use', id: 'toolu_env', name: 'Bash', input: { command: 'cat .env' } }] } };
+  const claudeResult = { type: 'user', timestamp: at(1), message: { role: 'user', content: [
+    { type: 'tool_result', tool_use_id: 'toolu_env', content: 'ACME_ROUTE_HINT=build-seven-internal' }] } };
+  const codexCall = { type: 'response_item', timestamp: at(0), payload: { type: 'function_call', name: 'shell',
+    call_id: 'call_env', arguments: JSON.stringify({ command: ['bash', '-lc', 'cat .env'] }) } };
+  const codexResult = { type: 'response_item', timestamp: at(1), payload: { type: 'function_call_output',
+    call_id: 'call_env', output: 'ZEBRA_PARTITION=q9zx-partition-41' } };
+  const kept = [{ type: 'assistant', timestamp: at(0), message: { role: 'assistant', content: [
+    { type: 'tool_use', id: 'toolu_ls', name: 'Bash', input: { command: 'ls' } }] } },
+  { type: 'user', timestamp: at(1), message: { role: 'user', content: [
+    { type: 'tool_result', tool_use_id: 'toolu_ls', content: 'README.md' }] } }];
+  for (const [label, records] of [
+    ['claude call and result', [claudeCall, claudeResult]],
+    ['claude result alone', [claudeResult]],
+    ['codex call and result', [codexCall, codexResult]],
+    ['codex result alone', [codexResult]],
+  ] as const) {
+    assert.equal(excluded!([...records], policy), true, label);
+  }
+  assert.equal(excluded!(kept, policy), false, 'an unrelated call and result are sent');
+});
