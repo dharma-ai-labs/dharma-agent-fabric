@@ -120,6 +120,13 @@ const relay = spawn(process.execPath, ['apps/relay-gateway/dist/server.js'], {
     PORT: String(relayPort),
     DHARMA_HQ_INTERNAL_URL: `http://127.0.0.1:${upstreamPort}`,
     AGENT_FABRIC_PRESENCE_REQUIRED: 'false',
+    // Every simulated device connects from 127.0.0.1 and pipelines its messages on one connection,
+    // so the gateway's per-source, total and per-connection limits are raised to fit the load.
+    RELAY_MAX_CONNECTIONS: String(devices + reconnectDevices),
+    RELAY_MAX_CONNECTIONS_PER_SOURCE: String(devices + reconnectDevices),
+    RELAY_MAX_PENDING_MESSAGES: String(messagesPerDevice),
+    RELAY_MAX_PENDING_BYTES: String(messagesPerDevice * 65_536),
+    RELAY_MAX_IN_FLIGHT_UPSTREAM: String(devices + reconnectDevices),
   },
   stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
 });
