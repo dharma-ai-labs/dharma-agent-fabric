@@ -564,6 +564,14 @@ test('after an upgrade, the first segment an earlier version already sent is acc
   const older = JSON.parse(await read(ledgerFile, 'utf8')) as Record<string, unknown>;
   delete older.excludedValueDigests;
   await write(ledgerFile, `${JSON.stringify(older)}\n`);
+  // A run that collects the older ledger's values and stops before its first segment.
+  const stopped = await captureSessionSegments({
+    organizationId: ORGANIZATION, deviceId: DEVICE, workspaceId: WORKSPACE_ID, workspacePath: base.workspace,
+    provider: 'codex', sources: [base.source], policy: contentPolicy(), ledgerRoot, idleMinutes: 30, now: () => new Date(Date.now() + 3_600_000),
+    store: { async commit() {}, async head() { return null; }, async sync() {} },
+  });
+  assert.equal(stopped.segments.length, 0, 'nothing new to send yet');
+  assert.equal((JSON.parse(await read(ledgerFile, 'utf8')) as { acceptEarlierHead?: boolean }).acceptEarlierHead, true);
   await appendFile(base.source, jsonl(turn('66666666-6666-4666-8666-666666666666', 10, 'SECOND-TURN')));
   const sentEarlier = `sha256:${'e'.repeat(64)}`;
   const committed: TrajectoryCapsule[] = [];
@@ -582,4 +590,5 @@ test('after an upgrade, the first segment an earlier version already sent is acc
   const ledger = JSON.parse(await read(ledgerFile, 'utf8')) as { segments: Array<{ capsuleHash: string }>; excludedValueDigests?: string[] };
   assert.equal(ledger.segments.at(-1)!.capsuleHash, sentEarlier);
   assert.ok(Array.isArray(ledger.excludedValueDigests));
+  assert.equal((ledger as { acceptEarlierHead?: boolean }).acceptEarlierHead, undefined, 'the acceptance is used once');
 });

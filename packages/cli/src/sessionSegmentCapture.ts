@@ -97,6 +97,8 @@ interface SegmentLedger {
    * them where they are repeated. Local only; the session file itself holds the values.
    */
   excludedValueDigests?: string[];
+  /** Set when values were collected for an older ledger, until the first segment after it is checked. */
+  acceptEarlierHead?: boolean;
 }
 
 const MAXIMUM_EXCLUDED_VALUE_DIGESTS = 20_000;
@@ -162,7 +164,8 @@ async function readLedger(path: string, expected: Pick<SegmentLedger, 'workspace
     || !validResume(value.resume, value.nextOffset)
     || (value.excludedValueDigests !== undefined && (!Array.isArray(value.excludedValueDigests)
       || value.excludedValueDigests.length > MAXIMUM_EXCLUDED_VALUE_DIGESTS
-      || value.excludedValueDigests.some((digest) => typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest))))) {
+      || value.excludedValueDigests.some((digest) => typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest))))
+    || (value.acceptEarlierHead !== undefined && value.acceptEarlierHead !== true)) {
     throw new Error('session_segment_ledger_invalid');
   }
   return value;
@@ -341,7 +344,7 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
     // A ledger from before excluded values were kept. Its next segment may already be on the server as
     // that version built it (a run that stopped after sending it, before writing the ledger): the
     // first segment of this run accepts that copy instead of stopping on a conflict.
-    let acceptEarlierSegment = ledger.excludedValueDigests === undefined && ledger.nextOffset > 0;
+    let acceptEarlierSegment = (ledger.excludedValueDigests === undefined && ledger.nextOffset > 0) || ledger.acceptEarlierHead === true;
     // Collect the values once from what the ledger already covers.
     if (ledger.nextOffset > 0 && ledger.excludedValueDigests === undefined) {
       try {
@@ -353,6 +356,8 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
         }
         if (digests.size > MAXIMUM_EXCLUDED_VALUE_DIGESTS) throw new Error('excluded_value_digest_limit');
         ledger.excludedValueDigests = [...digests];
+        // The acceptance is kept with them, in case this run stops before its first segment.
+        ledger.acceptEarlierHead = true;
         // Kept at once, so a session that does not grow is not read again on every run.
         if (input.store) await writeLedger(path, ledger);
       } catch (error) {
@@ -431,6 +436,7 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
       const head = input.store ? await input.store.head(capsule) : null;
       const earlier = acceptEarlierSegment && head !== null && head.capsuleHash !== capsule.capsuleHash;
       acceptEarlierSegment = false;
+      delete ledger.acceptEarlierHead;
       if (head && head.capsuleHash !== capsule.capsuleHash && !earlier) throw new StopSession('segment_conflict');
       if (!head) {
         if (report.uploadedBytes + bytes > budget) {
