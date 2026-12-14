@@ -722,7 +722,7 @@ function redactExcludedValues(value: unknown, digests: ReadonlySet<string>, work
     const redact = (raw: string, token: string) => {
       stats.redactedValues += 1;
       stats.classes.add('configured_excluded_path');
-      return raw.replace(token, ECHO_MARKER);
+      return raw.replaceAll(token, ECHO_MARKER);
     };
     // First whole values (and the value of a `NAME=value` word), then the narrower tokens inside them.
     const wide = value.replace(WIDE_TOKEN, (raw) => {
@@ -736,6 +736,8 @@ function redactExcludedValues(value: unknown, digests: ReadonlySet<string>, work
           candidates.add(piece.slice(piece.indexOf('=') + 1));
         }
       }
+      // Every piece between URL separators, for a value that sits among them (user info before a port).
+      for (const piece of raw.split(/[:/?#@&=]/)) candidates.add(piece);
       for (const candidate of candidates) {
         const token = candidate.replace(EDGE_PUNCTUATION, '');
         if (token && known(token)) return redact(raw, token);
