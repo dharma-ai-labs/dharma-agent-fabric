@@ -186,7 +186,13 @@ When a task names registered commands, `allowedCommandArgv` is empty. For
 Claude tasks this means no `Bash(...)` tools: the commands run only in the
 sandboxed acceptance loop after the provider stops. Codex keeps its own shell
 under its own sandbox setting, which limits writes and network but not reads;
-that shell is outside this boundary (see docs/10, T11 residuals). Every named
+that shell is outside this boundary (see docs/10, T11 residuals). For a task
+that may write, the relay starts Codex with `--sandbox workspace-write` and
+`-c sandbox_workspace_write.network_access=false`: its shell can write the task
+worktree and Codex's default extra roots (the system temporary folders), with
+no network. For a read-only task it starts Codex with `--sandbox read-only`.
+`--ignore-user-config` keeps the operator's own Codex settings from widening
+either mode. Every named
 command must still resolve in the policy the relay loaded before the provider
 started; no command lookup reads the workspace policy file again.
 
@@ -384,6 +390,10 @@ and after each command):
   (`relay_git_isolation_failed`, reason `index_flags_set`) when the copy
   already has such entries: a sparse checkout (Git 2.36 and later copy the
   sparse-checkout settings into the new worktree) or assume-unchanged files.
+  The relay records the copy's SHA-256 and checks it before every write-scope
+  listing, because the copy can sit where the provider can write (the relay
+  state folder may be in a temporary folder Codex can write); a changed copy
+  fails the task (`relay_git_isolation_failed`, reason `index_changed`).
   `git diff` runs with `--no-renames`, so a file moved from outside the write
   paths into them is listed under both names. `.gitignore` and `.gitattributes`
   files count in every case (`.GITIGNORE`), because a case-insensitive file
