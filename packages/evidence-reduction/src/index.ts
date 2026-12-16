@@ -338,6 +338,23 @@ function excludeRepresentative(pattern: string) {
   return { segments: path.split('/'), anywhere, directory };
 }
 
+// Command text is not always a valid glob: `rows[n-5:n+5]` holds a range that runs backwards, which
+// `RegExp` refuses. Such a bracket is read as any one character.
+function bracketExpression(body: string): string {
+  try {
+    new RegExp(`[${body}]`);
+    return `[${body}]`;
+  } catch {
+    return '[^/]';
+  }
+}
+
+// A bracket or brace is read exactly only when it holds these plain characters. Anything else (a
+// quote, `$`, a backslash, a nested bracket, a `..` range) can change what a shell expands it to, so
+// it is read as `*`.
+const PLAIN_BRACKET = /^[!^]?[A-Za-z0-9_.,:=+@%#~*?-]+$/;
+const PLAIN_BRACE = /^(?!.*\.\.)[A-Za-z0-9_.,:=+@%#~^!-]*$/;
+
 // A shell glob segment as a regular expression: `*`, `?`, `[...]` and `{a,b}`. As in a shell, a
 // wildcard does not match a leading dot.
 function globSegment(segment: string): RegExp {
@@ -349,12 +366,25 @@ function globSegment(segment: string): RegExp {
     else if (char === '?') source += `${leading}[^/]`;
     else if (char === '[' && segment.indexOf(']', index + 2) > index) {
       const end = segment.indexOf(']', index + 2);
-      const body = segment.slice(index + 1, end).replace(/^[!^]/, '^').replace(/\\/g, '\\\\');
-      source += `${leading}[${body}]`;
+      const body = segment.slice(index + 1, end);
+      // A shell may also close this bracket later than here, so what follows is unknown.
+      if (!PLAIN_BRACKET.test(body)) {
+        source += `${leading}[^/]*`;
+        break;
+      }
+      source += `${leading}${bracketExpression(body.replace(/^[!^]/, '^'))}`;
       index = end;
     } else if (char === '{' && segment.indexOf('}', index) > index) {
       const end = segment.indexOf('}', index);
-      source += `(?:${segment.slice(index + 1, end).split(',').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`;
+      const body = segment.slice(index + 1, end);
+      if (!PLAIN_BRACE.test(body)) {
+        // Braces expand before globs. A choice that is empty or starts with a dot, quote, `$`,
+        // backslash or brace can leave a dot first, so then this may name a dot file.
+        const dotSafe = body.split(',').every((choice) => choice.length > 0 && !/^[."'$\\{`]/.test(choice));
+        source += `${dotSafe ? leading : ''}[^/]*`;
+        break;
+      }
+      source += `(?:${body.split(',').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`;
       index = end;
     } else source += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
   }
