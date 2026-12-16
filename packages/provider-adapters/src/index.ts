@@ -362,8 +362,8 @@ export async function executeProviderTask(input: {
       '-c', 'mcp_servers.dharma_task_knowledge.enabled_tools=["read_document","catalog_search","catalog_concept"]',
     ] : [];
     argv = input.allowWrites
-      ? ['exec', '--ignore-user-config', '--json', ...(configuredModel ? ['--model', configuredModel] : []), '--color', 'never', '--sandbox', 'workspace-write', '-c', 'sandbox_workspace_write.network_access=false', '-C', input.workspace, '-']
-      : ['exec', '--ignore-user-config', '--json', ...(configuredModel ? ['--model', configuredModel] : []), '--color', 'never', '--sandbox', 'read-only', ...knowledgeConfig, '-C', input.workspace, '-'];
+      ? ['exec', '--ignore-user-config', '--json', '--ignore-rules', ...(configuredModel ? ['--model', configuredModel] : []), '--color', 'never', '--sandbox', 'workspace-write', '-c', 'sandbox_workspace_write.network_access=false', '-C', input.workspace, '-']
+      : ['exec', '--ignore-user-config', '--json', '--ignore-rules', ...(configuredModel ? ['--model', configuredModel] : []), '--color', 'never', '--sandbox', 'read-only', ...knowledgeConfig, '-C', input.workspace, '-'];
   } else if (input.provider === 'claude') {
     command = 'claude';
     const configuredModel = (process.env.DHARMA_CLAUDE_MODEL || '').trim();

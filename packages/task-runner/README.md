@@ -191,8 +191,11 @@ that may write, the relay starts Codex with `--sandbox workspace-write` and
 `-c sandbox_workspace_write.network_access=false`: its shell can write the task
 worktree and Codex's default extra roots (the system temporary folders), with
 no network. For a read-only task it starts Codex with `--sandbox read-only`.
-`--ignore-user-config` keeps the operator's own Codex settings from widening
-either mode. Every named
+`--ignore-user-config` and `--ignore-rules` stop the operator's own Codex
+configuration, and user or project exec-policy rules, from being loaded, so an
+earlier "always allow" answer cannot run a command outside that sandbox. A
+`forbidden` rule is not loaded either; the sandbox is the limit. System or
+managed Codex configuration is not covered. Every named
 command must still resolve in the policy the relay loaded before the provider
 started; no command lookup reads the workspace policy file again.
 
