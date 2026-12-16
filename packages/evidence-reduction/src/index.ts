@@ -338,7 +338,7 @@ function excludeRepresentative(pattern: string) {
   return { segments: path.split('/'), anywhere, directory };
 }
 
-// Command text is not always a valid glob: `s[i-40:i+60]` holds a range that runs backwards, which
+// Command text is not always a valid glob: `rows[n-5:n+5]` holds a range that runs backwards, which
 // `RegExp` refuses. Such a bracket stands for any one character, so it cannot hide an excluded path.
 function bracketExpression(body: string): string {
   try {

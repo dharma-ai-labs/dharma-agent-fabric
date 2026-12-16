@@ -1539,7 +1539,7 @@ test('values read in an earlier capsule of a session are redacted in a later one
 
 test('a shell glob with a backwards bracket range does not throw, and cannot hide an excluded path', () => {
   const matcher = excludePathMatcher(['**/.env', '**/.env.*']);
-  assert.equal(matcher.glob('s[i-40:i+60]'), false, 'a slice expression names no excluded file');
+  assert.equal(matcher.glob('rows[n-5:n+5]'), false, 'a slice expression names no excluded file');
   assert.equal(matcher.glob('.e[z-an]v'), true, 'the unreadable bracket stands for any one character');
 });
 

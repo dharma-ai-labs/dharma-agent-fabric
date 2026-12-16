@@ -674,13 +674,13 @@ test('a transcript file id that names more than one listed file selects none of 
     .map((file) => file.path), [two]);
 });
 
-// A slice such as `s[i-40:i+60]` in a command reads as a shell glob whose range `i-4` runs backwards.
+// A slice such as `rows[n-5:n+5]` in a command reads as a shell glob whose range `n-5` runs backwards.
 test('a command with a backwards bracket range is captured instead of stopping the session', async () => {
   const base = await fixture('dharma-segments-backwards-range-', 2);
   const turn = claudeTurn(base.workspace, 2);
   turn.splice(1, 0,
     { type: 'assistant', cwd: base.workspace, timestamp: at(2, 1), message: { role: 'assistant', content: [
-      { type: 'tool_use', id: 'toolu_slice', name: 'Bash', input: { command: 'python slice.py s[i-40:i+60]' } }] } },
+      { type: 'tool_use', id: 'toolu_slice', name: 'Bash', input: { command: 'python slice.py rows[n-5:n+5]' } }] } },
     { type: 'user', cwd: base.workspace, timestamp: at(2, 1), message: { role: 'user', content: [
       { type: 'tool_result', tool_use_id: 'toolu_slice', content: 'sliced' }] } });
   await appendFile(base.source, jsonl(turn));
