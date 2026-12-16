@@ -1,6 +1,6 @@
 import type { Stats } from 'node:fs';
 import { mkdir, open, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
 import { canonicalize, sha256 } from '@dharma-ai-labs/agent-fabric-contracts';
 import {
   TRAJECTORY_SEGMENT_TOO_LARGE,
@@ -289,14 +289,40 @@ function turnUnit(turn: SessionTurn): Unit {
 
 const sourceSpan = (units: Unit[]) => units.at(-1)!.endOffset - units[0]!.startOffset;
 
+/** The transcript file's own id: its name without `.jsonl`, or null. */
+function transcriptFileId(path: string): string | null {
+  const name = basename(path);
+  return name.endsWith('.jsonl') ? name.slice(0, -'.jsonl'.length) : null;
+}
+
 /**
- * Whether a session file is on a capture allowlist: by the id `dharma evidence preview` shows
- * (`<provider>-<hash of the path>`) or by the transcript file's own id (its name without `.jsonl`).
+ * Whether a session file may be on a capture allowlist: by the id `dharma evidence preview` shows
+ * (`<provider>-<hash of the path>`) or by the transcript file's own id. A cheap first filter;
+ * `allowlistedSessionFiles` makes the final choice.
  */
 export function sessionIdAllowed(provider: 'claude' | 'codex', path: string, allowed: ReadonlySet<string>): boolean {
   if (allowed.has(providerSessionId(provider, path))) return true;
-  const name = path.split(/[\\/]/).pop() ?? '';
-  return name.endsWith('.jsonl') && allowed.has(name.slice(0, -'.jsonl'.length));
+  const id = transcriptFileId(path);
+  return id !== null && allowed.has(id);
+}
+
+/**
+ * The listed files the allowlist selects. A derived id selects its file. A transcript file id
+ * selects a file only when no other listed file has the same name, because the same name in two
+ * folders does not say which one the person listed.
+ */
+export function allowlistedSessionFiles<T extends { path: string }>(provider: 'claude' | 'codex', files: T[],
+  allowed: ReadonlySet<string>): T[] {
+  const named = new Map<string, number>();
+  for (const file of files) {
+    const id = transcriptFileId(file.path);
+    if (id !== null && allowed.has(id)) named.set(id, (named.get(id) ?? 0) + 1);
+  }
+  return files.filter((file) => {
+    if (allowed.has(providerSessionId(provider, file.path))) return true;
+    const id = transcriptFileId(file.path);
+    return id !== null && named.get(id) === 1;
+  });
 }
 
 export async function captureSessionSegments(input: SessionSegmentCaptureInput): Promise<SessionSegmentCaptureReport> {

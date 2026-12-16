@@ -223,8 +223,9 @@ default 15), `--capture-lookback-hours` (1 to 720, default 24),
 (`customer_authorized_content`), a tick captures only the sessions listed in
 `--capture-session-ids-file` (a JSON array of session ids from
 `dharma evidence preview`, or transcript file names without `.jsonl`, read
-again on every tick; other transcripts are skipped before their file details
-are read); without it the tick
+again on every tick; a file name selects a transcript only when no other
+transcript has the same name, and other transcripts are skipped before their
+file details are read); without it the tick
 captures nothing and logs `session_capture_requires_session_allowlist`. One tick
 runs for about 30 seconds: once it has written a segment or finished a
 session, it stops at the first session, segment, turn or tool exchange after its

@@ -16,7 +16,7 @@ import {
 import { buildTrajectoryCapsule, captureContentRecord, containsDisallowedLocalPath, isCaptureContent, policyCaptureContent, redactValue, excludedToolRecords, excludedValueDigests, trajectoryCapsuleHash, trajectorySegmentSessionLink, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import { assertPolicy, loadOrganizationPolicy, verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import { agyAdapter, claudeAdapter, codexAdapter, hermesAdapter, listProviderSessionFiles, providerAdapters, providerExecutionRecords, providerLaunch, providerProcessEnvironment, sessionWorkspaceQualified, type ProviderSession } from '@dharma-ai-labs/agent-fabric-provider-adapters';
-import { assertSessionSegmentUploadAvailable, captureSessionSegments, relaySessionCaptureBlocked, relaySessionCaptureSettings, runRelaySessionCaptureTick, isDefinitiveSecretDisclosureRejection, sessionFailureDetail, sessionIdAllowed, type SessionSegmentCaptureReport, type SessionSegmentStore } from './sessionSegmentCapture.js';
+import { assertSessionSegmentUploadAvailable, captureSessionSegments, relaySessionCaptureBlocked, relaySessionCaptureSettings, runRelaySessionCaptureTick, isDefinitiveSecretDisclosureRejection, sessionFailureDetail, sessionIdAllowed, allowlistedSessionFiles, type SessionSegmentCaptureReport, type SessionSegmentStore } from './sessionSegmentCapture.js';
 import {
   AgentFabricClient, beginEnrollment, loadDeviceIdentity, loadOrCreateDeviceIdentity, normalizeHqUrl, pollEnrollment,
   assertDeviceEnrollmentAnchorAbsent, deleteActiveSkillAuthorizationAnchor, loadActiveSkillAuthorizationAnchor, loadDeviceEnrollmentAnchor, saveActiveSkillAuthorizationAnchor,
@@ -5031,7 +5031,8 @@ async function captureWorkspaceSessionSegments(input: {
   const sources: Array<{ path: string; modifiedAt: Date }> = [];
   // With an allowlist, other transcripts are skipped before their file details are read.
   const include = allowed ? (path: string) => sessionIdAllowed(input.provider, path, allowed) : undefined;
-  for (const file of await listProviderSessionFiles(input.provider, input.roots, include ? { include } : {})) {
+  const listed = await listProviderSessionFiles(input.provider, input.roots, include ? { include } : {});
+  for (const file of allowed ? allowlistedSessionFiles(input.provider, listed, allowed) : listed) {
     if (sources.length >= input.maximumSessions) break;
     if (input.since && file.modifiedAt < input.since) continue;
     if (!await sessionWorkspaceQualified(input.provider, file.path, input.workspace.path)) continue;
