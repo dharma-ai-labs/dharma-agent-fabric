@@ -688,7 +688,7 @@ test('a command with a backwards bracket range is captured instead of stopping t
   const excluding = policy(60_000);
   excluding.evidence.excludePaths = ['**/.env', '**/.env.*'];
   const report = await captureSessionSegments(input(base, { store, policy: excluding, now: () => new Date(Date.parse(at(3)) + 3_600_000) }));
-  assert.equal(report.sessions[0]!.failure, undefined);
+  assert.equal(report.sessions[0]!.failure, null);
   assert.equal(report.sessions[0]!.stoppedReason, null);
   assert.ok(committed.length >= 1);
 });
