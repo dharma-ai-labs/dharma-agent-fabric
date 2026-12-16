@@ -349,6 +349,12 @@ function bracketExpression(body: string): string {
   }
 }
 
+// A bracket or brace is read exactly only when it holds these plain characters. Anything else (a
+// quote, `$`, a backslash, a nested bracket, a `..` range) can change what a shell expands it to, so
+// it is read as `*`.
+const PLAIN_BRACKET = /^[!^]?[A-Za-z0-9_.,:=+@%#~*?-]+$/;
+const PLAIN_BRACE = /^(?!.*\.\.)[A-Za-z0-9_.,:=+@%#~^!-]*$/;
+
 // A shell glob segment as a regular expression: `*`, `?`, `[...]` and `{a,b}`. As in a shell, a
 // wildcard does not match a leading dot.
 function globSegment(segment: string): RegExp {
@@ -361,9 +367,8 @@ function globSegment(segment: string): RegExp {
     else if (char === '[' && segment.indexOf(']', index + 2) > index) {
       const end = segment.indexOf(']', index + 2);
       const body = segment.slice(index + 1, end);
-      // A shell may close this bracket later than here (a nested `[`, an escape, or a `]` listed
-      // first), so what follows is unknown and the rest of the segment is read as `*`.
-      if (/[[\\]|^[!^]?\]|^[!^]$/.test(body)) {
+      // A shell may also close this bracket later than here, so what follows is unknown.
+      if (!PLAIN_BRACKET.test(body)) {
         source += `${leading}[^/]*`;
         break;
       }
@@ -371,7 +376,13 @@ function globSegment(segment: string): RegExp {
       index = end;
     } else if (char === '{' && segment.indexOf('}', index) > index) {
       const end = segment.indexOf('}', index);
-      source += `(?:${segment.slice(index + 1, end).split(',').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`;
+      const body = segment.slice(index + 1, end);
+      if (!PLAIN_BRACE.test(body)) {
+        // Braces expand before globs, so an alternative that starts with a dot can name a dot file.
+        source += `${/(^|[,{])\./.test(body) ? '' : leading}[^/]*`;
+        break;
+      }
+      source += `(?:${body.split(',').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`;
       index = end;
     } else source += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
   }
