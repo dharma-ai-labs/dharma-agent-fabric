@@ -1559,6 +1559,13 @@ test('quotes, variables and brace patterns still count as naming an excluded pat
   for (const glob of ['*.{js,ts}', '{*.js,*.ts}', '{}']) assert.equal(matcher.glob(glob), false, `${glob} names no .env file`);
 });
 
+test('a brace with an empty or quoted choice before a dot still counts as naming an excluded path', () => {
+  const matcher = excludePathMatcher(['**/.env', '**/.env.*']);
+  for (const glob of ['{,"x"}.e?v', '{"",x}.e*', "{'',x}.e*"]) {
+    assert.equal(matcher.glob(glob), true, `${glob} can name .env`);
+  }
+});
+
 test('a shell glob that could name an excluded path counts as reading it', () => {
   const capsule = excludedPathCapsule('claude', [
     { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
