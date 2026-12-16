@@ -289,6 +289,16 @@ function turnUnit(turn: SessionTurn): Unit {
 
 const sourceSpan = (units: Unit[]) => units.at(-1)!.endOffset - units[0]!.startOffset;
 
+/**
+ * Whether a session file is on a capture allowlist: by the id `dharma evidence preview` shows
+ * (`<provider>-<hash of the path>`) or by the transcript file's own id (its name without `.jsonl`).
+ */
+export function sessionIdAllowed(provider: 'claude' | 'codex', path: string, allowed: ReadonlySet<string>): boolean {
+  if (allowed.has(providerSessionId(provider, path))) return true;
+  const name = path.split(/[\\/]/).pop() ?? '';
+  return name.endsWith('.jsonl') && allowed.has(name.slice(0, -'.jsonl'.length));
+}
+
 export async function captureSessionSegments(input: SessionSegmentCaptureInput): Promise<SessionSegmentCaptureReport> {
   const now = input.now ?? (() => new Date());
   const idleMs = Math.max(0, input.idleMinutes ?? 30) * 60_000;
