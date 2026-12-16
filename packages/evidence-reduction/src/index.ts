@@ -339,7 +339,7 @@ function excludeRepresentative(pattern: string) {
 }
 
 // Command text is not always a valid glob: `rows[n-5:n+5]` holds a range that runs backwards, which
-// `RegExp` refuses. Such a bracket stands for any one character, so it cannot hide an excluded path.
+// `RegExp` refuses. Such a bracket is read as any one character.
 function bracketExpression(body: string): string {
   try {
     new RegExp(`[${body}]`);
@@ -360,8 +360,14 @@ function globSegment(segment: string): RegExp {
     else if (char === '?') source += `${leading}[^/]`;
     else if (char === '[' && segment.indexOf(']', index + 2) > index) {
       const end = segment.indexOf(']', index + 2);
-      const body = segment.slice(index + 1, end).replace(/^[!^]/, '^').replace(/\\/g, '\\\\');
-      source += `${leading}${bracketExpression(body)}`;
+      const body = segment.slice(index + 1, end);
+      // A shell may close this bracket later than here (a nested `[`, an escape, or a `]` listed
+      // first), so what follows is unknown and the rest of the segment is read as `*`.
+      if (/[[\\]|^[!^]?\]|^[!^]$/.test(body)) {
+        source += `${leading}[^/]*`;
+        break;
+      }
+      source += `${leading}${bracketExpression(body.replace(/^[!^]/, '^'))}`;
       index = end;
     } else if (char === '{' && segment.indexOf('}', index) > index) {
       const end = segment.indexOf('}', index);
