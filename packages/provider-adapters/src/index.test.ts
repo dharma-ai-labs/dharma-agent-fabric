@@ -1272,3 +1272,19 @@ test('provider runner timeout terminates descendant processes', async (t) => {
     });
   }
 });
+
+test('Codex task execution ignores the operator exec-policy rules in both sandbox modes', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dharma-codex-rules-'));
+  for (const allowWrites of [true, false]) {
+    let argv: string[] = [];
+    await executeProviderTask({
+      provider: 'codex', workspace: root, instructions: 'Read the repository.', timeoutSeconds: 30,
+      allowedCommandArgv: [], allowWrites,
+      runner: async (input) => {
+        argv = input.argv as string[];
+        return { exitCode: 0, signal: null, timedOut: false, stdout: Buffer.from('{"type":"result"}\n'), stderr: Buffer.alloc(0) };
+      },
+    });
+    assert.ok(argv.includes('--ignore-rules'), `missing --ignore-rules when allowWrites is ${allowWrites}`);
+  }
+});
