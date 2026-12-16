@@ -2534,6 +2534,77 @@ test('a provider that replaces the pinned index copy with a folder still gets a 
   assert.equal(receipt.status, 'failed');
 });
 
+// Codex in workspace-write mode can also write the temporary folder, which may hold the relay state
+// folder. A provider that stages its own change in the relay's copy would hide that change from a
+// listing against the copy, so the relay must notice the copy changed.
+test('a provider that rewrites the pinned index copy fails the task with an isolation refusal', async (t) => {
+  const fixture = await requiredArtifactFixture(t, []);
+  await commitFixtureFiles(fixture.workspace, { 'notes/tracked.txt': 'original\n' });
+  const scratch = resolve(fixture.input.relayStateDirectory, 'relay-git', 'scratch');
+  let rewritten = 0;
+  const receipt = await executeTask({ ...fixture.input, task: fixture.signed(),
+    providerExecutor: async ({ workspace }) => {
+      await writeFile(resolve(workspace, 'notes', 'tracked.txt'), 'changed by the task\n');
+      for (const name of (await readdir(scratch)).filter(name => name.startsWith('index-'))) {
+        const result = spawnSync('git', ['add', 'notes/tracked.txt'], { cwd: workspace, windowsHide: true, encoding: 'utf8',
+          env: { ...process.env, GIT_INDEX_FILE: resolve(scratch, name) } });
+        assert.equal(result.status, 0, result.stderr);
+        rewritten++;
+      }
+      return fixture.providerResult;
+    } });
+  const stderr = receipt.commandResults.at(-1)?.stderr || '';
+  assert.equal(rewritten, 1);
+  assert.equal(receipt.status, 'failed', stderr);
+  assert.match(stderr, /relay_git_isolation_failed: The relay's pinned copy of the worktree index changed during the task\./);
+});
+
+test('the pinned index copy is removed after the task on every exit path', async (t) => {
+  const copies = async (relayStateDirectory: string) =>
+    (await readdir(resolve(relayStateDirectory, 'relay-git', 'scratch')).catch(() => [] as string[]))
+      .filter(name => name.startsWith('index-'));
+
+  await t.test('a completed task', async (child) => {
+    const fixture = await requiredArtifactFixture(child, []);
+    let during = -1;
+    const receipt = await executeTask({ ...fixture.input, task: fixture.signed(),
+      providerExecutor: async () => {
+        during = (await copies(fixture.input.relayStateDirectory)).length;
+        return fixture.providerResult;
+      } });
+    assert.equal(receipt.status, 'completed', receipt.commandResults.at(-1)?.stderr);
+    assert.equal(during, 1);
+    assert.deepEqual(await copies(fixture.input.relayStateDirectory), []);
+  });
+
+  await t.test('a provider that throws', async (child) => {
+    const fixture = await requiredArtifactFixture(child, []);
+    let during = -1;
+    const receipt = await executeTask({ ...fixture.input, task: fixture.signed(),
+      providerExecutor: async () => {
+        during = (await copies(fixture.input.relayStateDirectory)).length;
+        throw new Error('provider stopped');
+      } });
+    assert.equal(receipt.status, 'failed');
+    assert.equal(during, 1);
+    assert.deepEqual(await copies(fixture.input.relayStateDirectory), []);
+  });
+
+  await t.test('a checkout refused before the provider runs', async (child) => {
+    const fixture = await requiredArtifactFixture(child, []);
+    await commitFixtureFiles(fixture.workspace, { 'docs/readme.md': 'docs\n', 'notes/tracked.txt': 'original\n' });
+    const sparse = spawnSync('git', ['sparse-checkout', 'set', '--no-cone', '/reports/', '/docs/'],
+      { cwd: fixture.workspace, windowsHide: true, encoding: 'utf8' });
+    assert.equal(sparse.status, 0, sparse.stderr);
+    let calls = 0;
+    const receipt = await executeTask({ ...fixture.input, task: fixture.signed(),
+      providerExecutor: async () => { calls++; return fixture.providerResult; } });
+    assert.match(receipt.commandResults.at(-1)?.stderr || '', /relay_git_isolation_failed/);
+    assert.equal(calls, 0);
+    assert.deepEqual(await copies(fixture.input.relayStateDirectory), []);
+  });
+});
+
 // Git 2.36 and later copy the operator's sparse-checkout settings into the task worktree, whose index
 // then marks the files outside the sparse set skip-worktree, and Git does not compare those files with
 // the worktree. Git clears the flag when such a file is present, unless the repository sets
