@@ -17,6 +17,7 @@ import {
   relaySessionCaptureSettings,
   sessionFailureCode,
   sessionFailureDetail,
+  allowlistedSessionFiles,
   sessionIdAllowed,
   type SessionSegmentCaptureInput,
 } from './sessionSegmentCapture.js';
@@ -657,4 +658,18 @@ test('the capture allowlist matches a session by its derived id or its transcrip
   assert.equal(sessionIdAllowed('claude', path, new Set(['0f6b3a52-1c1d-4a0e-9a57-5c0c6f1f2d10'])), true);
   assert.equal(sessionIdAllowed('claude', path, new Set(['0f6b3a52'])), false);
   assert.equal(sessionIdAllowed('claude', path, new Set(['claude-000000000000000000000000'])), false);
+});
+
+// A transcript file id is only unique per folder. A name that two listed files share does not say
+// which one the person listed, so neither is captured by name; a derived id still selects its file.
+test('a transcript file id that names more than one listed file selects none of them', () => {
+  const id = '0f6b3a52-1c1d-4a0e-9a57-5c0c6f1f2d10';
+  const one = join(tmpdir(), 'projects', 'one', `${id}.jsonl`);
+  const two = join(tmpdir(), 'projects', 'two', `${id}.jsonl`);
+  const unique = join(tmpdir(), 'projects', 'one', '1a2b3c4d-0000-4000-8000-000000000000.jsonl');
+  const files = [one, two, unique].map((path) => ({ path }));
+  assert.deepEqual(allowlistedSessionFiles('claude', files, new Set([id, '1a2b3c4d-0000-4000-8000-000000000000']))
+    .map((file) => file.path), [unique]);
+  assert.deepEqual(allowlistedSessionFiles('claude', files, new Set([id, providerSessionId('claude', two)]))
+    .map((file) => file.path), [two]);
 });
