@@ -338,6 +338,17 @@ function excludeRepresentative(pattern: string) {
   return { segments: path.split('/'), anywhere, directory };
 }
 
+// Command text is not always a valid glob: `s[i-40:i+60]` holds a range that runs backwards, which
+// `RegExp` refuses. Such a bracket stands for any one character, so it cannot hide an excluded path.
+function bracketExpression(body: string): string {
+  try {
+    new RegExp(`[${body}]`);
+    return `[${body}]`;
+  } catch {
+    return '[^/]';
+  }
+}
+
 // A shell glob segment as a regular expression: `*`, `?`, `[...]` and `{a,b}`. As in a shell, a
 // wildcard does not match a leading dot.
 function globSegment(segment: string): RegExp {
@@ -350,7 +361,7 @@ function globSegment(segment: string): RegExp {
     else if (char === '[' && segment.indexOf(']', index + 2) > index) {
       const end = segment.indexOf(']', index + 2);
       const body = segment.slice(index + 1, end).replace(/^[!^]/, '^').replace(/\\/g, '\\\\');
-      source += `${leading}[${body}]`;
+      source += `${leading}${bracketExpression(body)}`;
       index = end;
     } else if (char === '{' && segment.indexOf('}', index) > index) {
       const end = segment.indexOf('}', index);
