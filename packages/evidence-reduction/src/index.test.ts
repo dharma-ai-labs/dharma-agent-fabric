@@ -1537,6 +1537,35 @@ test('values read in an earlier capsule of a session are redacted in a later one
   assert.equal(later(digests).includes(route), false, 'with them the repeated value is redacted');
 });
 
+test('a shell glob with a backwards bracket range does not throw, and cannot hide an excluded path', () => {
+  const matcher = excludePathMatcher(['**/.env', '**/.env.*']);
+  assert.equal(matcher.glob('rows[n-5:n+5]'), false, 'a slice expression names no excluded file');
+  assert.equal(matcher.glob('.e[z-an]v'), true, 'the unreadable bracket stands for any one character');
+});
+
+test('a bracket a shell could read differently still counts as naming an excluded path', () => {
+  const matcher = excludePathMatcher(['**/.env', '**/.env.*']);
+  for (const glob of ['.e[z-a[:alpha:]]v', '.e[z-a\\]n]v', '.en[[:alpha:]]', '.e[]n]v', '.e[!]a]v']) {
+    assert.equal(matcher.glob(glob), true, `${glob} can name .env`);
+  }
+});
+
+test('quotes, variables and brace patterns still count as naming an excluded path', () => {
+  const matcher = excludePathMatcher(['**/.env', '**/.env.*']);
+  for (const glob of ['.e["z-a]"n]v', ".e['z-a]'n]v", ".e[z-a$']'n]v", '.e["]"n]v', '.e{[n],x}v', '.e{m..o}v', '{.e*,x}']) {
+    assert.equal(matcher.glob(glob), true, `${glob} can name .env`);
+  }
+  assert.equal(excludePathMatcher(['**/*.key']).glob('{*.key,*.pem}'), true, 'a brace of wildcards can name a key file');
+  for (const glob of ['*.{js,ts}', '{*.js,*.ts}', '{}']) assert.equal(matcher.glob(glob), false, `${glob} names no .env file`);
+});
+
+test('a brace with an empty or quoted choice before a dot still counts as naming an excluded path', () => {
+  const matcher = excludePathMatcher(['**/.env', '**/.env.*']);
+  for (const glob of ['{,"x"}.e?v', '{"",x}.e*', "{'',x}.e*"]) {
+    assert.equal(matcher.glob(glob), true, `${glob} can name .env`);
+  }
+});
+
 test('a shell glob that could name an excluded path counts as reading it', () => {
   const capsule = excludedPathCapsule('claude', [
     { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
