@@ -341,3 +341,17 @@ test('CLI pins evidence-reduction published with the excluded-value echo redacti
   assert.equal(cli.dependencies[evidence.name], evidence.version);
   assert.equal(cli.dependencies[vault.name], vault.version);
 });
+
+test('CLI pins provider-adapters published with the session listing filter', async () => {
+  const manifest = async workspace => JSON.parse(await readFile(resolve(sourceRoot, 'packages', workspace, 'package.json'), 'utf8'));
+  const [cli, provider, runner, evidence, vault, lifecycle] = await Promise.all(
+    ['cli', 'provider-adapters', 'task-runner', 'evidence-reduction', 'local-vault', 'lifecycle-adapter'].map(manifest));
+  // provider-adapters 0.1.48 is on npm without the include option of listProviderSessionFiles, which the relay
+  // capture passes to skip transcripts outside the allowlist. 0.1.49 adds it; every package that pins it moves.
+  assert.ok(provider.version.localeCompare('0.1.49', undefined, {numeric: true}) >= 0,
+    `provider-adapters ${provider.version} has no session listing filter`);
+  for (const consumer of [cli, runner, evidence]) assert.equal(consumer.dependencies[provider.name], provider.version);
+  for (const consumer of [cli, vault, lifecycle]) assert.equal(consumer.dependencies[evidence.name], evidence.version);
+  assert.equal(cli.dependencies[runner.name], runner.version);
+  assert.equal(cli.dependencies[vault.name], vault.version);
+});
