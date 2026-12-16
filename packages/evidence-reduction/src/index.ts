@@ -378,8 +378,9 @@ function globSegment(segment: string): RegExp {
       const end = segment.indexOf('}', index);
       const body = segment.slice(index + 1, end);
       if (!PLAIN_BRACE.test(body)) {
-        // Braces expand before globs, so an alternative that starts with a dot can name a dot file.
-        source += `${/(^|[,{])\./.test(body) ? '' : leading}[^/]*`;
+        // Braces expand before globs, and an empty or quoted choice can leave a dot first, so
+        // this may name a dot file.
+        source += '[^/]*';
         break;
       }
       source += `(?:${body.split(',').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`;
