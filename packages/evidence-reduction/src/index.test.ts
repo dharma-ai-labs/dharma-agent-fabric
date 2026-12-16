@@ -1591,6 +1591,23 @@ test('a command substitution inside double quotes, or a quote inside a word, sti
     assert.equal(commandCapsule(command), 2, command);
   }
   for (const command of ['echo "$(date)"', "echo '$(cat .env)'", "echo 'cat .env'"]) assert.equal(commandCapsule(command), 0, command);
+  for (const command of [`bash -c "cat '.env'"`, `echo "$(cat '.env')"`, `sh -c 'cat ".env"'`, 'bash -c "cat \\".env\\""',
+    'cat .env|grep KEY', 'export $(<.env)', 'cat .env>/tmp/out', 'cat .e$()nv', "cat $'\\x2eenv'", 'cat .e\\\nnv',
+    "bash <<'EOF'\ncat .env\nEOF"]) assert.equal(commandCapsule(command), 2, command);
+  assert.equal(commandCapsule(`git commit -m "$(cat <<'EOF'\nIgnore *.key and .env.* files\nEOF\n)"`), 0,
+    'a heredoc given to a command other than a shell is data');
+});
+
+test('an excluded path counts when a glob reaches it from any segment, through a Windows path or a long brace', () => {
+  assert.equal(excludePathMatcher(['config/secrets.json']).glob('/repo/config/secret*'), true);
+  assert.equal(excludePathMatcher(['**/private/**']).glob('src/priv*/notes.txt'), true);
+  assert.equal(excludePathMatcher(['config/*/credentials.json']).glob('config/prod/cred*'), true);
+  const matcher = excludePathMatcher(['**/.env', '**/.env.*']);
+  assert.equal(matcher.glob('.\\.env*'), true, 'a Windows path');
+  const choices = Array.from({ length: 70 }, (_, index) => `a${index}`);
+  assert.equal(matcher.glob(`{${[...choices, '.e?v'].join(',')}}`), true, 'a brace with many choices');
+  assert.equal(matcher.glob(`{${choices.join(',')}}{x,y}`), false, 'many choices that name no .env file');
+  assert.equal(matcher.glob(`[${'{"i":0,"n":"a"},'.repeat(5000)}]`), false, 'one-line JSON is no glob of an excluded file');
 });
 
 test('a shell glob that could name an excluded path counts as reading it', () => {
