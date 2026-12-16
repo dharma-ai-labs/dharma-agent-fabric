@@ -673,3 +673,29 @@ test('a transcript file id that names more than one listed file selects none of 
   assert.deepEqual(allowlistedSessionFiles('claude', files, new Set([id, providerSessionId('claude', two)]))
     .map((file) => file.path), [two]);
 });
+
+// A slice such as `s[i-40:i+60]` in a command reads as a shell glob whose range `i-4` runs backwards.
+test('a command with a backwards bracket range is captured instead of stopping the session', async () => {
+  const base = await fixture('dharma-segments-backwards-range-', 2);
+  const turn = claudeTurn(base.workspace, 2);
+  turn.splice(1, 0,
+    { type: 'assistant', cwd: base.workspace, timestamp: at(2, 1), message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_slice', name: 'Bash', input: { command: 'python slice.py s[i-40:i+60]' } }] } },
+    { type: 'user', cwd: base.workspace, timestamp: at(2, 1), message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_slice', content: 'sliced' }] } });
+  await appendFile(base.source, jsonl(turn));
+  const { store, committed } = fakeStore();
+  const excluding = policy(60_000);
+  excluding.evidence.excludePaths = ['**/.env', '**/.env.*'];
+  const report = await captureSessionSegments(input(base, { store, policy: excluding, now: () => new Date(Date.parse(at(3)) + 3_600_000) }));
+  assert.equal(report.sessions[0]!.failure, undefined);
+  assert.equal(report.sessions[0]!.stoppedReason, null);
+  assert.ok(committed.length >= 1);
+});
+
+test('a failure without a code reports its error class and never its message', () => {
+  assert.equal(sessionFailureCode(new SyntaxError('Invalid regular expression: /private/')), 'capture_syntax_error');
+  assert.equal(sessionFailureCode(new RangeError('private')), 'capture_range_error');
+  assert.equal(sessionFailureCode(new TypeError('private')), 'capture_type_error');
+  assert.equal(sessionFailureCode(new Error('private')), 'unexpected');
+});

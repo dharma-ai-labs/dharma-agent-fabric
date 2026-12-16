@@ -1537,6 +1537,12 @@ test('values read in an earlier capsule of a session are redacted in a later one
   assert.equal(later(digests).includes(route), false, 'with them the repeated value is redacted');
 });
 
+test('a shell glob with a backwards bracket range does not throw, and cannot hide an excluded path', () => {
+  const matcher = excludePathMatcher(['**/.env', '**/.env.*']);
+  assert.equal(matcher.glob('s[i-40:i+60]'), false, 'a slice expression names no excluded file');
+  assert.equal(matcher.glob('.e[z-an]v'), true, 'the unreadable bracket stands for any one character');
+});
+
 test('a shell glob that could name an excluded path counts as reading it', () => {
   const capsule = excludedPathCapsule('claude', [
     { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
