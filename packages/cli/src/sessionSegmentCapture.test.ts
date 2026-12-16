@@ -9,6 +9,7 @@ import { canonicalize, signCanonicalObject, validateContract } from '@dharma-ai-
 import { containsDisallowedLocalPath, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import { verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import { AgentFabricRequestError } from '@dharma-ai-labs/agent-fabric-relay-client';
+import { providerSessionId } from '@dharma-ai-labs/agent-fabric-provider-adapters';
 import {
   assertSessionSegmentUploadAvailable,
   captureSessionSegments,
@@ -16,6 +17,7 @@ import {
   relaySessionCaptureSettings,
   sessionFailureCode,
   sessionFailureDetail,
+  sessionIdAllowed,
   type SessionSegmentCaptureInput,
 } from './sessionSegmentCapture.js';
 
@@ -645,4 +647,14 @@ test('relay session capture is off unless explicitly enabled and its timer is bo
   }
   assert.throws(() => relaySessionCaptureSettings(new Map<string, string | boolean>([['capture-interval-minutes', '30']])),
     /relay_session_capture_setting_invalid/, 'timer settings without the opt-in flag are refused');
+});
+
+// `dharma evidence preview` lists the derived id; people also copy the transcript file's own id.
+test('the capture allowlist matches a session by its derived id or its transcript file id', () => {
+  const path = join(tmpdir(), 'projects', 'slug', '0f6b3a52-1c1d-4a0e-9a57-5c0c6f1f2d10.jsonl');
+  const derived = providerSessionId('claude', path);
+  assert.equal(sessionIdAllowed('claude', path, new Set([derived])), true);
+  assert.equal(sessionIdAllowed('claude', path, new Set(['0f6b3a52-1c1d-4a0e-9a57-5c0c6f1f2d10'])), true);
+  assert.equal(sessionIdAllowed('claude', path, new Set(['0f6b3a52'])), false);
+  assert.equal(sessionIdAllowed('claude', path, new Set(['claude-000000000000000000000000'])), false);
 });
