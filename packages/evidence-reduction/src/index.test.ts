@@ -1566,6 +1566,33 @@ test('a brace with an empty or quoted choice before a dot still counts as naming
   }
 });
 
+test('a glob that names an excluded file other than the first one the pattern suggests still counts', () => {
+  assert.equal(excludePathMatcher(['**/*.key']).glob('server.ke?'), true, 'server.ke? can name server.key');
+  assert.equal(excludePathMatcher(['**/.env', '**/.env.*']).glob('.e?v.local'), true, '.e?v.local can name .env.local');
+  assert.equal(excludePathMatcher(['**/*.key']).glob('server.kez?'), false, 'server.kez? names no key file');
+});
+
+test('quotes and variables inside a word, and braces holding a slash or another brace, still count as naming an excluded path', () => {
+  const matcher = excludePathMatcher(['**/.env', '**/.env.*']);
+  for (const glob of ['.""e*', "'.'e*", '${X}.e*', '$X.e*', '.e\\n?', '{a/b,.e*}', '{a{b,c},.e*}', '{x,a"}",.e*}', 'config/{a,.e*}']) {
+    assert.equal(matcher.glob(glob), true, `${glob} can name .env`);
+  }
+  for (const glob of ['$X', '${HOME}/*', '{a/b,c}.md', '{x,"}"}.md']) assert.equal(matcher.glob(glob), false, `${glob} names no .env file`);
+});
+
+test('a command substitution inside double quotes, or a quote inside a word, still counts as reading an excluded path', () => {
+  const commandCapsule = (command: string) => excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_cmd', name: 'Bash', input: { command } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_cmd', content: 'COMMAND-OUTPUT-MARKER' }] } } },
+  ]).redactionReceipt.excludedPaths;
+  for (const command of ['echo "$(cat .env)"', 'X="$(cat .e*)"', "cat .e''nv", 'echo "`cat .env`"', 'cat ".e"nv']) {
+    assert.equal(commandCapsule(command), 2, command);
+  }
+  for (const command of ['echo "$(date)"', "echo '$(cat .env)'", "echo 'cat .env'"]) assert.equal(commandCapsule(command), 0, command);
+});
+
 test('a shell glob that could name an excluded path counts as reading it', () => {
   const capsule = excludedPathCapsule('claude', [
     { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
