@@ -1550,6 +1550,15 @@ test('a bracket a shell could read differently still counts as naming an exclude
   }
 });
 
+test('quotes, variables and brace patterns still count as naming an excluded path', () => {
+  const matcher = excludePathMatcher(['**/.env', '**/.env.*']);
+  for (const glob of ['.e["z-a]"n]v', ".e['z-a]'n]v", ".e[z-a$']'n]v", '.e["]"n]v', '.e{[n],x}v', '.e{m..o}v', '{.e*,x}']) {
+    assert.equal(matcher.glob(glob), true, `${glob} can name .env`);
+  }
+  assert.equal(excludePathMatcher(['**/*.key']).glob('{*.key,*.pem}'), true, 'a brace of wildcards can name a key file');
+  for (const glob of ['*.{js,ts}', '{*.js,*.ts}', '{}']) assert.equal(matcher.glob(glob), false, `${glob} names no .env file`);
+});
+
 test('a shell glob that could name an excluded path counts as reading it', () => {
   const capsule = excludedPathCapsule('claude', [
     { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
