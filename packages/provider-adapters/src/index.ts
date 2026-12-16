@@ -1217,11 +1217,17 @@ export function providerSessionId(provider: 'claude' | 'codex', path: string): s
   return `${provider}-${createHash('sha256').update(path).digest('hex').slice(0, 24)}`;
 }
 
-export async function listProviderSessionFiles(provider: 'claude' | 'codex', roots?: string[]):
-  Promise<Array<{ path: string; modifiedAt: Date; size: number }>> {
+/**
+ * Session files under the provider roots, newest first. `include` is asked about each path before
+ * its file details are read, so a caller with an allowlist does not read the details of every
+ * transcript in a large provider home.
+ */
+export async function listProviderSessionFiles(provider: 'claude' | 'codex', roots?: string[],
+  options: { include?: (path: string) => boolean } = {}): Promise<Array<{ path: string; modifiedAt: Date; size: number }>> {
   const files: Array<{ path: string; modifiedAt: Date; size: number }> = [];
   for (const root of roots ?? defaultRoots(provider)) {
     for (const path of await jsonlFiles(root)) {
+      if (options.include && !options.include(path)) continue;
       const fileStat = await stat(path);
       files.push({ path, modifiedAt: fileStat.mtime, size: fileStat.size });
     }
