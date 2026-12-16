@@ -188,7 +188,8 @@ concurrent device connections, 10,000 relayed request envelopes, and a
   are removed before capsule creation;
 - remote tasks use isolated worktrees; a task that names registered commands
   is refused with `registered_commands_refused` unless the local relay can run
-  them inside a usable operating-system command sandbox;
+  them inside a usable operating-system command sandbox, where they run with
+  network access denied;
 - installed Skills are immutable signed bundles, never mutable branch heads;
 - merge, deploy, secret, and destructive authority are denied by default.
 
