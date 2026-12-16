@@ -183,6 +183,25 @@ test('session files are listed newest first and qualified by their first recorde
   assert.equal(providerSessionId('claude', inside), providerSessionId('claude', inside));
 });
 
+// A provider home can hold tens of thousands of transcripts. With an allowlist the relay must
+// skip the others before reading their file details, or one capture tick spends its whole budget
+// listing files it will never capture.
+test('session files can be filtered by path before they are read', async () => {
+  const { root, workspace } = await fixtureWorkspace('dharma-turns-include-');
+  const projects = join(root, 'projects', 'slug');
+  await mkdir(projects, { recursive: true });
+  const wanted = join(projects, 'wanted.jsonl');
+  const other = join(projects, 'other.jsonl');
+  await writeFile(wanted, jsonl(claudeTurn(workspace, 0)));
+  await writeFile(other, jsonl(claudeTurn(workspace, 0)));
+  const seen: string[] = [];
+  const files = await listProviderSessionFiles('claude', [join(root, 'projects')], {
+    include: (path) => { seen.push(path); return path === wanted; },
+  });
+  assert.deepEqual(files.map((file) => file.path), [wanted]);
+  assert.deepEqual(seen.sort(), [other, wanted].sort());
+});
+
 test('a read resumed inside a turn yields the parts and turns of a read from the start', async () => {
   const { root, workspace } = await fixtureWorkspace('dharma-turns-resume-');
   const path = join(root, 'session.jsonl');
