@@ -1834,6 +1834,20 @@ test('the work for one command stays bounded however its variables and quotes re
   }
 });
 
+test('an ssh command that names its own host, a clustered -o and the PowerShell tool count as reading an excluded path', () => {
+  assert.deepEqual(miscounted(["gh codespace ssh -c cs -- 'cat .env'", "minikube ssh 'cat /app/.env'",
+    "bash -ceo pipefail 'cat .env'", "bash -co pipefail 'cat .env'"], 2), []);
+  assert.deepEqual(miscounted(["gh codespace ssh -- 'ls'", "bash -ceo pipefail 'ls'"], 0), []);
+  const powershellTool = (command: string) => excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_ps', name: 'PowerShell', input: { command } }] } } },
+  ]).redactionReceipt.excludedPaths;
+  // The PowerShell tool's wildcards match a leading dot.
+  assert.equal(powershellTool('Get-Content *.env*'), 1);
+  assert.equal(powershellTool('Select-String -Path *env* -Pattern KEY'), 1);
+  assert.equal(powershellTool('Get-ChildItem *.ts'), 0);
+});
+
 test('a value next to brackets or inside a URL is redacted, and metadata of an omitted read is not a value', () => {
   const value = 'Xk9>mP2(vL8q';
   const capsule = excludedPathCapsule('claude', [
