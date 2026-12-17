@@ -326,70 +326,341 @@ export type ExcludeMatcher = ((candidate: string) => boolean) & { glob(candidate
 
 const excludeMatchers = new Map<string, ExcludeMatcher>();
 
-// A path each exclude pattern matches, standing in for it when a shell glob is tested against it:
-// `.env.*` is represented by `.env.x`, `**/*.key` by `x.key` (anywhere), `private/**` by the
-// directory `private`.
-function excludeRepresentative(pattern: string) {
-  const normalized = pattern.replaceAll('\\', '/').replace(/^\.\//, '');
-  const anywhere = normalized.startsWith('**/') || !normalized.includes('/');
-  const directory = /\/\*\*$/.test(normalized);
-  const path = normalized.replace(/^(?:\*\*\/)+/, '').replace(/\/\*\*$/, '').replace(/\*\*/g, 'x').replace(/[*?]/g, 'x')
-    .replace(/\[!?\^?([^\]])[^\]]*\]/g, '$1');
-  return { segments: path.split('/'), anywhere, directory };
+// One character position of a glob segment, or a star. `wildcard` marks a shell wildcard, which
+// cannot match a leading dot. `letters` are the characters worth trying for the position. An unknown
+// text (`$'\x2e'`, `{m..o}`) is a star that can start with a dot. A variable or command substitution
+// (`$X`, `$(...)`) is `opaque`: it may stand only where the pattern has a star, so `$f.bak` names no
+// `.env.*` file while `${X}.e*` still names `.env`.
+type GlobToken =
+  | { kind: 'char'; test: (char: string) => boolean; chars: string; letters: string[]; wildcard: boolean; any?: true }
+  | { kind: 'star'; wildcard: boolean; opaque?: true };
+
+const STAR: GlobToken = { kind: 'star', wildcard: true };
+const EXPANSION: GlobToken = { kind: 'star', wildcard: false };
+const OPAQUE: GlobToken = { kind: 'star', wildcard: false, opaque: true };
+const ANY: GlobToken = { kind: 'char', test: () => true, chars: '', letters: [], wildcard: true, any: true };
+const PLAIN_LETTERS = ['x', '.'];
+
+const lettersOf = (chars: string) => [...new Set([...chars].flatMap((char) => [char, char.toLowerCase(), char.toUpperCase()]))];
+// Stands for a brace a shell expands to text not known here (`{m..o}`, or too many choices).
+const UNKNOWN_TEXT = '\u0000';
+
+const literalTokens = new Map<string, GlobToken>();
+
+function literalToken(char: string): GlobToken {
+  let token = literalTokens.get(char);
+  if (!token) {
+    const folded = foldCase(char);
+    token = { kind: 'char', test: (other) => foldCase(other) === folded, chars: char, letters: lettersOf(char), wildcard: false };
+    if (literalTokens.size < 4096) literalTokens.set(char, token);
+  }
+  return token;
 }
 
 // Command text is not always a valid glob: `rows[n-5:n+5]` holds a range that runs backwards, which
 // `RegExp` refuses. Such a bracket is read as any one character.
-function bracketExpression(body: string): string {
-  try {
-    new RegExp(`[${body}]`);
-    return `[${body}]`;
-  } catch {
-    return '[^/]';
-  }
+function bracketToken(body: string): GlobToken {
+  let expression = /^[^/]$/;
+  try { expression = new RegExp(`^[${body.replace(/^[!^]/, '^')}]$`, 'i'); } catch {}
+  return { kind: 'char', test: (char) => expression.test(char), chars: body, letters: lettersOf(body), wildcard: true };
 }
 
-// A bracket or brace is read exactly only when it holds these plain characters. Anything else (a
-// quote, `$`, a backslash, a nested bracket, a `..` range) can change what a shell expands it to, so
-// it is read as `*`.
-const PLAIN_BRACKET = /^[!^]?[A-Za-z0-9_.,:=+@%#~*?-]+$/;
-const PLAIN_BRACE = /^(?!.*\.\.)[A-Za-z0-9_.,:=+@%#~^!-]*$/;
-
-// A shell glob segment as a regular expression: `*`, `?`, `[...]` and `{a,b}`. As in a shell, a
-// wildcard does not match a leading dot.
-function globSegment(segment: string): RegExp {
-  let source = '';
+// An exclude pattern segment: `*`, `?` and `[...]` match any character, a dot included.
+function patternTokens(segment: string): GlobToken[] {
+  const tokens: GlobToken[] = [];
   for (let index = 0; index < segment.length; index += 1) {
     const char = segment[index]!;
-    const leading = index === 0 ? '(?!\\.)' : '';
-    if (char === '*') source += `${leading}[^/]*`;
-    else if (char === '?') source += `${leading}[^/]`;
-    else if (char === '[' && segment.indexOf(']', index + 2) > index) {
-      const end = segment.indexOf(']', index + 2);
-      const body = segment.slice(index + 1, end);
-      // A shell may also close this bracket later than here, so what follows is unknown.
-      if (!PLAIN_BRACKET.test(body)) {
-        source += `${leading}[^/]*`;
-        break;
-      }
-      source += `${leading}${bracketExpression(body.replace(/^[!^]/, '^'))}`;
+    const end = char === '[' ? segment.indexOf(']', index + 2) : -1;
+    if (char === '*') tokens.push(STAR);
+    else if (char === '?') tokens.push(ANY);
+    else if (end > index) {
+      tokens.push(bracketToken(segment.slice(index + 1, end)));
       index = end;
-    } else if (char === '{' && segment.indexOf('}', index) > index) {
-      const end = segment.indexOf('}', index);
-      const body = segment.slice(index + 1, end);
-      if (!PLAIN_BRACE.test(body)) {
-        // Braces expand before globs. A choice that is empty or starts with a dot, quote, `$`,
-        // backslash or brace can leave a dot first, so then this may name a dot file.
-        const dotSafe = body.split(',').every((choice) => choice.length > 0 && !/^[."'$\\{`]/.test(choice));
-        source += `${dotSafe ? leading : ''}[^/]*`;
-        break;
-      }
-      source += `(?:${body.split(',').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`;
-      index = end;
-    } else source += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    } else tokens.push(literalToken(char));
   }
-  return new RegExp(`^${source}$`, 'i');
+  return tokens;
 }
+
+// Whether a shell glob segment and an exclude pattern segment match a common name: 0 if not, 1 if
+// so, 2 if so with at least one character that the pattern names exactly also named by the glob
+// rather than by a glob star. `.e*` and `server.ke?` name `.env` and `*.key` that way, while `e*`
+// reaches `e.key` only through its star. The search walks both at once; at each step a character is
+// tried from those the two positions name, plus a plain letter and a dot.
+function segmentsIntersect(glob: GlobToken[], pattern: GlobToken[], budget: { states: number }): 0 | 1 | 2 {
+  // A segment that starts with a wildcard never names a dot file, even when the wildcard is empty.
+  const dotless = glob[0]?.wildcard === true;
+  const width = pattern.length + 1;
+  const seen = new Set<number>();
+  // [glob position, pattern position, flags]: 1 = a character was matched, 2 = one was named by both.
+  const pending: Array<[number, number, number]> = [[0, 0, 0]];
+  let found: 0 | 1 = 0;
+  while (pending.length) {
+    const [i, j, flags] = pending.pop()!;
+    const key = (i * width + j) * 4 + flags;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    // Past its budget a hostile word counts as naming the file, so its read is withheld.
+    if (--budget.states < 0) return 2;
+    if (i === glob.length && j === pattern.length) {
+      if (flags & 2) return 2;
+      found = 1;
+    }
+    const a = glob[i];
+    const b = pattern[j];
+    if (a?.kind === 'star') pending.push([i + 1, j, flags]);
+    if (b?.kind === 'star') pending.push([i, j + 1, flags]);
+    if (!a || !b || (a.kind === 'star' && a.opaque && b.kind !== 'star')) continue;
+    // As in a shell, a wildcard does not match a leading dot.
+    const fitting = (char: string) => char !== '/' && (a.kind === 'star' || a.test(char)) && (b.kind === 'star' || b.test(char))
+      && (flags & 1 || !(a.wildcard || dotless) || char !== '.');
+    const fits = (a.kind === 'char' && a.letters.some(fitting)) || (b.kind === 'char' && b.letters.some(fitting)) || PLAIN_LETTERS.some(fitting);
+    const named = a.kind === 'char' && !a.any && b.kind === 'char' && !b.wildcard ? 2 : 0;
+    if (fits) pending.push([a.kind === 'star' ? i : i + 1, b.kind === 'star' ? j : j + 1, flags | 1 | named]);
+  }
+  return found;
+}
+
+// Each exclude pattern as the segments a shell glob is tested against: `.env.*` anywhere,
+// `**/*.key` as `*.key` anywhere, `private/**` as the directory `private`.
+function excludeSegments(pattern: string) {
+  const normalized = pattern.replaceAll('\\', '/').replace(/^\.\//, '');
+  const anywhere = normalized.startsWith('**/') || !normalized.includes('/');
+  const directory = /\/\*\*$/.test(normalized);
+  const path = normalized.replace(/^(?:\*\*\/)+/, '').replace(/\/\*\*$/, '').replace(/\*\*/g, '*');
+  return { segments: path.split('/').map(patternTokens), anywhere, directory };
+}
+
+// Where a double-quoted string that opens at `start` closes, or -1.
+function doubleQuoteEnd(text: string, start: number): number {
+  for (let index = start + 1; index < text.length; index += 1) {
+    if (text[index] === '\\') index += 1;
+    else if (text[index] === '"') return index;
+  }
+  return -1;
+}
+
+// Where a `$(...)`, `${...}` or `` `...` `` that opens at `start` closes, or -1.
+function expansionEnd(text: string, start: number): number {
+  const open = text[start] === '`' ? '`' : text.slice(start, start + 2);
+  if (open === '`') return text.indexOf('`', start + 1);
+  const close = open === '$(' ? ')' : open === '${' ? '}' : '';
+  if (!close) return -1;
+  let depth = 0;
+  for (let index = start + 1; index < text.length; index += 1) {
+    const char = text[index]!;
+    if (char === '\\') index += 1;
+    else if (char === "'" && close === ')') { index = text.indexOf("'", index + 1); if (index < 0) return -1; }
+    else if (char === '"') { index = doubleQuoteEnd(text, index); if (index < 0) return -1; }
+    else if (char === open[1]) depth += 1;
+    else if (char === close && --depth === 0) return index;
+  }
+  return -1;
+}
+
+// The outermost braces a shell expands in a word, left to right, found in one pass with quotes and
+// `${...}` skipped. `cuts` holds the brace, its top-level commas and its end; a sequence such as
+// `{m..o}` has none.
+type BraceGroup = { start: number; end: number; cuts: number[] | null };
+
+function braceGroups(word: string): BraceGroup[] {
+  const groups: BraceGroup[] = [];
+  const open: Array<{ start: number; cuts: number[] }> = [];
+  let dots = -1;
+  for (let index = 0; index < word.length; index += 1) {
+    const char = word[index]!;
+    let next = index;
+    if (char === '\\') next = index + 1;
+    else if (char === "'") next = word.indexOf("'", index + 1);
+    else if (char === '"') next = doubleQuoteEnd(word, index);
+    else if (char === '$' && word[index + 1] === '{') next = expansionEnd(word, index);
+    else if (char === '.' && word[index + 1] === '.') dots = index;
+    else if (char === '{') open.push({ start: index, cuts: [index] });
+    else if (char === ',' && open.length) open.at(-1)!.cuts.push(index);
+    else if (char === '}') {
+      const group = open.pop();
+      if (group && group.cuts.length > 1) groups.push({ start: group.start, end: index, cuts: [...group.cuts, index] });
+      else if (group && dots > group.start) groups.push({ start: group.start, end: index, cuts: null });
+    }
+    if (next < 0) break;
+    index = next;
+  }
+  groups.sort((first, second) => first.start - second.start);
+  const outermost: BraceGroup[] = [];
+  for (const group of groups) if (group.start > (outermost.at(-1)?.end ?? -1)) outermost.push(group);
+  return outermost;
+}
+
+const braceChoices = (word: string, cuts: number[]) => cuts.slice(0, -1).map((cut, index) => word.slice(cut + 1, cuts[index + 1]));
+
+// `${NAME:-word}` and its kin give either the variable or `word`. Up to four of them are read as both.
+const PARAMETER_DEFAULT = /\$\{[A-Za-z_]\w*:?[-=+?]([^{}]*)\}/g;
+
+function expandDefaults(word: string): string[] {
+  const defaults = [...word.matchAll(PARAMETER_DEFAULT)].slice(0, 4);
+  let words = [''];
+  let from = 0;
+  for (const match of defaults) {
+    const between = word.slice(from, match.index);
+    words = words.flatMap((prefix) => [`${prefix}${between}$X`, `${prefix}${between}${match[1] ?? ''}`]);
+    from = match.index + match[0].length;
+  }
+  return words.map((prefix) => `${prefix}${word.slice(from)}`);
+}
+
+// The words a shell's brace expansion makes of one word. Past 16 words, each choice of each brace is
+// taken on its own, the other braces standing for unknown text; past 256 such words, or 16 KB of
+// them, every brace stands for unknown text.
+function expandBraces(word: string): string[] {
+  const words: string[] = [];
+  const pending = [word];
+  for (let steps = 0; pending.length && words.length + pending.length <= 16 && steps < 64; steps += 1) {
+    const current = pending.pop()!;
+    const [group] = braceGroups(current);
+    if (!group) {
+      words.push(current);
+      continue;
+    }
+    const before = current.slice(0, group.start);
+    const after = current.slice(group.end + 1);
+    if (!group.cuts) pending.push(`${before}${UNKNOWN_TEXT}${after}`);
+    else for (const choice of braceChoices(current, group.cuts)) pending.push(`${before}${choice}${after}`);
+  }
+  if (!pending.length) return words;
+  const groups = braceGroups(word);
+  if (!groups.length) return [word];
+  const between = groups.map((group, index) => word.slice(index ? groups[index - 1]!.end + 1 : 0, group.start));
+  const tail = word.slice(groups.at(-1)!.end + 1);
+  const allUnknown = `${between.join(UNKNOWN_TEXT)}${UNKNOWN_TEXT}${tail}`;
+  const total = groups.reduce((sum, group) => sum + (group.cuts ? group.cuts.length - 1 : 0), 0);
+  // Each choice is written out with the text around its brace.
+  const size = groups.reduce((sum, group) => sum + (group.cuts
+    ? (group.cuts.length - 1) * (word.length - (group.end - group.start + 1)) + group.end - group.start : 0), 0);
+  if (total > 256 || size > 16_384) return [allUnknown];
+  const flattened: string[] = [];
+  groups.forEach((group, index) => {
+    if (!group.cuts) return;
+    const before = between.slice(0, index + 1).join(UNKNOWN_TEXT);
+    const after = [...between.slice(index + 1), tail].join(UNKNOWN_TEXT);
+    for (const choice of braceChoices(word, group.cuts)) flattened.push(`${before}${choice}${after}`);
+  });
+  return flattened.length ? flattened : [allUnknown];
+}
+
+// One expanded shell word as glob segments: quotes removed, expansions as stars that may start with
+// a dot. A bracket that holds anything but plain characters can be closed by a shell later than
+// here, so it and the rest of its segment are read as `*`.
+const PLAIN_BRACKET = /^[!^]?[A-Za-z0-9_.,:=+@%#~*?-]+$/;
+const PARAMETER = /\$(?:[A-Za-z_]\w*|[0-9@*#?$!-])/y;
+const ANSI_ESCAPE = /\\(?:x[0-9A-Fa-f]{1,2}|[0-7]{1,3}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|c[\s\S]|[\s\S])/y;
+
+const ANSI_NAMED: Record<string, string> = { a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
+
+// The character a `$'...'` escape stands for.
+function ansiCharacter(escape: string): string {
+  const body = escape.slice(1);
+  const code = /^x/.test(body) ? Number.parseInt(body.slice(1), 16) : /^[0-7]/.test(body) ? Number.parseInt(body, 8)
+    : /^[uU]/.test(body) ? Number.parseInt(body.slice(1), 16) : Number.NaN;
+  if (Number.isFinite(code) && code <= 0x10ffff) return String.fromCodePoint(code);
+  if (/^c./s.test(body)) return String.fromCharCode(body.charCodeAt(1) & 31);
+  return ANSI_NAMED[body] ?? (body || '\\');
+}
+
+function shellWordSegments(word: string): GlobToken[][] {
+  const segments: GlobToken[][] = [[]];
+  // A run of stars matches what one star does.
+  const push = (token: GlobToken) => {
+    const segment = segments.at(-1)!;
+    if (token.kind !== 'star' || segment.at(-1) !== token) segment.push(token);
+  };
+  const literal = (char: string) => (char === '/' ? segments.push([]) : push(literalToken(char)));
+  // '' outside quotes; '"', "'", or '$' inside `$'...'`.
+  let quote = '';
+  let bracketEnd = -1;
+  for (let index = 0; index < word.length; index += 1) {
+    const char = word[index]!;
+    if (char === UNKNOWN_TEXT) push(EXPANSION);
+    else if (quote === "'") {
+      if (char === "'") quote = '';
+      else literal(char);
+    } else if (quote === '$') {
+      if (char === "'") quote = '';
+      else if (char === '\\') {
+        ANSI_ESCAPE.lastIndex = index;
+        const escape = ANSI_ESCAPE.exec(word)?.[0] ?? char;
+        literal(ansiCharacter(escape));
+        index += escape.length - 1;
+      } else literal(char);
+    } else if (char === '\\') {
+      const next = word[index + 1];
+      if (next === undefined) literal(char);
+      else if (quote === '"' && !'$`"\\'.includes(next)) literal(char);
+      else {
+        literal(next);
+        index += 1;
+      }
+    } else if (char === '$' && !quote && word[index + 1] === "'") {
+      quote = '$';
+      index += 1;
+    } else if (char === '$' && !quote && word[index + 1] === '"') {
+      // `$"..."` is a double quote.
+    } else if (char === '$' || char === '`') {
+      PARAMETER.lastIndex = index;
+      const name = PARAMETER.exec(word);
+      if (name) {
+        push(OPAQUE);
+        index += name[0].length - 1;
+      } else if (char === '`' || word[index + 1] === '(' || word[index + 1] === '{') {
+        // An expansion that is not closed runs to the end of the word.
+        const end = expansionEnd(word, index);
+        push(OPAQUE);
+        index = end < 0 ? word.length : end;
+      } else literal(char);
+    } else if (quote === '"') {
+      if (char === '"') quote = '';
+      else literal(char);
+    } else if (char === '"' || char === "'") quote = char;
+    else if (char === '*') push(STAR);
+    else if (char === '?') push(ANY);
+    else if (char === '[') {
+      // The first `]` past `[x`, found once for all brackets of the word.
+      if (bracketEnd < index + 2) {
+        const found = word.indexOf(']', index + 2);
+        bracketEnd = found < 0 ? Infinity : found;
+      }
+      if (bracketEnd === Infinity) {
+        literal(char);
+        continue;
+      }
+      const end = bracketEnd;
+      const body = word.slice(index + 1, end);
+      if (PLAIN_BRACKET.test(body)) {
+        push(bracketToken(body));
+        index = end;
+        continue;
+      }
+      push(STAR);
+      let inner = '';
+      for (index += 1; index < word.length; index += 1) {
+        const skipped = word[index]!;
+        if (skipped === '\\') index += 1;
+        else if (inner) {
+          if (skipped === inner) inner = '';
+        } else if (skipped === '"' || skipped === "'") inner = skipped;
+        else if (skipped === '/') {
+          index -= 1;
+          break;
+        }
+      }
+    } else literal(char);
+  }
+  // `./` names the current directory.
+  return segments.filter((segment) => {
+    const [first] = segment;
+    return first !== undefined && !(segment.length === 1 && first.kind === 'char' && !first.wildcard && first.chars === '.');
+  });
+}
+
+const wildcardsOnly = (segment: GlobToken[]) => segment.every((token) => token.kind === 'star' || token.any === true);
 
 /** Whether one path candidate matches any exclude pattern, as the policy glob defines it. */
 export function excludePathMatcher(excludePaths: readonly string[]): ExcludeMatcher {
@@ -397,28 +668,47 @@ export function excludePathMatcher(excludePaths: readonly string[]): ExcludeMatc
   const cached = excludeMatchers.get(key);
   if (cached) return cached;
   const compiled = excludePaths.map(compileExcludePattern);
-  const representatives = excludePaths.map(excludeRepresentative);
+  const representatives = excludePaths.map(excludeSegments);
   const matcher = Object.assign((candidate: string) => {
     if (!compiled.length) return false;
     const segments = candidate.split('/').map((raw) => ({ folded: foldCase(raw), dotLine: DOT_LINE.test(raw) }));
     return compiled.some((matches) => matches(segments, candidate));
   }, {
     glob(candidate: string) {
-      const parts = candidate.split('/').filter(Boolean);
-      if (parts.length === 0) return false;
-      const globs = parts.map(globSegment);
-      // A last segment of wildcards only (`*`, `dir/*`) names every file, not an excluded one in
-      // particular; it counts only inside an excluded directory.
-      const unspecific = /^[*?]+$/.test(parts.at(-1)!);
-      return representatives.some(({ segments, anywhere, directory }) => {
-        const shared = Math.min(globs.length, segments.length);
-        const prefix = globs.slice(0, shared).every((glob, index) => glob.test(segments[index]!));
-        // Inside an excluded directory, named by more than wildcards (`*/x` is any directory).
-        if (directory) return prefix && globs.length > segments.length && parts.slice(0, segments.length).every((part) => !/^[*?]+$/.test(part));
-        if (unspecific) return false;
-        if (prefix && globs.length === segments.length) return true;
-        return anywhere && globs.at(-1)!.test(segments.at(-1)!);
-      });
+      if (representatives.length === 0) return false;
+      const budget = { states: 2_000_000 };
+      // A Windows path separates with backslashes, which a POSIX shell reads as escapes.
+      const variants = candidate.includes('\\') ? [candidate, candidate.replaceAll('\\', '/')] : [candidate];
+      return variants.flatMap(expandDefaults).some((variant) => expandBraces(variant).some((word) => {
+        const parts = shellWordSegments(word);
+        if (parts.length === 0) return false;
+        // A last segment of wildcards only (`*`, `dir/*`, `$X`) names every file, not an excluded one
+        // in particular; it counts only inside an excluded directory.
+        const unspecific = wildcardsOnly(parts.at(-1)!);
+        return representatives.some(({ segments, anywhere, directory }) => {
+          // The pattern from glob segment `from` on: every segment overlaps, and one names a character.
+          const overlaps = (from: number) => {
+            let named = false;
+            for (let index = 0; index < segments.length; index += 1) {
+              const overlap = segmentsIntersect(parts[from + index]!, segments[index]!, budget);
+              if (!overlap) return false;
+              if (overlap === 2) named = true;
+            }
+            return named;
+          };
+          // As in the path check, a pattern may start at any segment. Inside an excluded directory
+          // counts when the directory is named by more than wildcards (`*/x` is any directory).
+          if (directory) {
+            for (let from = 0; from + segments.length < parts.length; from += 1) {
+              if (parts.slice(from, from + segments.length).every((part) => !wildcardsOnly(part)) && overlaps(from)) return true;
+            }
+            return false;
+          }
+          if (unspecific) return false;
+          if (parts.length >= segments.length && overlaps(parts.length - segments.length)) return true;
+          return anywhere && segments.length > 1 && segmentsIntersect(parts.at(-1)!, segments.at(-1)!, budget) === 2;
+        });
+      }));
     },
   });
   if (excludeMatchers.size >= 64) excludeMatchers.clear();
@@ -434,30 +724,175 @@ export function referencesExcludedPath(value: unknown, excludePaths: string[], k
   return referencesExcludedCandidate(value, excludePathMatcher(excludePaths), key, depth);
 }
 
-// The unquoted words of a shell command that the shell expands as globs. Quoted words, and words
-// with `=` (an option value or an assignment), are not expanded.
 // Options whose value is a file glob for the tool itself (find, grep, rg, fd), quoted or not.
 const GLOB_OPTIONS = /^(?:-i?name|-i?path|-i?wholename|-g|--i?glob|--include)$/;
 
-function shellGlobWords(command: string, depth = 0): string[] {
-  const words = [...command.matchAll(/"(?:[^"\\]|\\.)*"|'[^']*'|[^\s;|&<>()]+/g)].map((match) => match[0]);
-  const unquote = (word: string) => /^["']/.test(word) ? word.slice(1, -1) : word;
-  const globs: string[] = [];
-  words.forEach((word, index) => {
-    const previous = words[index - 1] ?? '';
-    const option = /^(--[\w-]+)=(.*)$/.exec(word);
-    if (/^["']/.test(word) && /^-\w*c$/.test(previous) && depth < 4) {
-      // A script given to a shell with -c is itself a command line.
-      globs.push(...shellGlobWords(unquote(word), depth + 1));
-    } else if (GLOB_OPTIONS.test(previous)) {
-      globs.push(unquote(word));
-    } else if (option && GLOB_OPTIONS.test(option[1]!)) {
-      globs.push(unquote(option[2]!));
-    } else if (!/^["']/.test(word) && !word.includes('=')) {
-      globs.push(word);
+const QUOTED_WORD = /^(?:"(?:[^"\\]|\\.)*"|'[^']*')$/;
+
+// A quoted word's text, as a shell reads it.
+function unquote(word: string): string {
+  if (!QUOTED_WORD.test(word)) return word;
+  const text = word.slice(1, -1);
+  return word.startsWith('"') ? text.replace(/\\([$`"\\])/g, '$1') : text;
+}
+
+// The scripts of the command substitutions in a word (`$(...)`, `` `...` ``), outside single quotes.
+function commandSubstitutions(word: string): string[] {
+  const scripts: string[] = [];
+  let quote = '';
+  for (let index = 0; index < word.length; index += 1) {
+    const char = word[index]!;
+    if (quote === "'") {
+      if (char === "'") quote = '';
+    } else if (char === '\\') index += 1;
+    else if (char === '"') quote = quote ? '' : '"';
+    else if (char === "'" && !quote) quote = "'";
+    else if (char === '`' || (char === '$' && word[index + 1] === '(')) {
+      const end = expansionEnd(word, index);
+      scripts.push(word.slice(char === '`' ? index + 1 : index + 2, end < 0 ? word.length : end));
+      if (end < 0) break;
+      index = end;
     }
+  }
+  return scripts;
+}
+
+// `$(cat <<'EOF' ... EOF)` as an argument only passes text, such as a commit message: the delimiter
+// is quoted, so nothing in the body runs. Any other script, including one whose output a shell runs,
+// is searched.
+function quotedCatHeredoc(script: string): boolean {
+  const lines = script.split('\n');
+  const head = /^\s*cat\s+<<(-?)\s*(['"])([A-Za-z_][\w.-]*)\2\s*$/.exec(lines[0] ?? '');
+  if (!head) return false;
+  const end = lines.findIndex((line, index) => index > 0 && (head[1] ? line.replace(/^\t+/, '') : line) === head[3]);
+  return end > 0 && lines.slice(end + 1).every((line) => !line.trim());
+}
+
+// A quote in a whole-line comment or a heredoc body is text. Where such a line holds an unpaired
+// quote, its quotes are blanked so that they cannot join later lines into one word.
+const HEREDOC = /(?<!<)<<(?!<)(-?)\s*(['"]?)([A-Za-z_][\w.-]*)\2/;
+
+const unpaired = (line: string) => (line.match(/'/g) ?? []).length % 2 === 1 || (line.match(/(?<!\\)"/g) ?? []).length % 2 === 1
+  || (line.match(/`/g) ?? []).length % 2 === 1;
+const blanked = (line: string) => (unpaired(line) ? line.replace(/['"`]/g, ' ') : line);
+
+// The quote still open at the end of a line, given the quote open at its start; where a quote open at
+// the start closed (0 when none was open, -1 when it stays open); and where a comment starts (`#`
+// after a space or an operator, outside quotes and `${...}`), or -1. `$` stands for a `$'...'` quote;
+// a backtick span counts as a quote, carried across lines like one.
+function openQuoteAfter(line: string, open: string): { quote: string; closed: number; comment: number } {
+  let quote = open;
+  let closed = open ? -1 : 0;
+  let braces = 0;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index]!;
+    if (quote === "'") {
+      if (char === "'") quote = '';
+    } else if (char === '\\') index += 1;
+    else if (quote === '$') {
+      if (char === "'") quote = '';
+    } else if (quote === '"') {
+      if (char === '"') quote = '';
+    } else if (quote === '`') {
+      if (char === '`') quote = '';
+    } else if (char === '$' && line[index + 1] === "'") {
+      quote = '$';
+      index += 1;
+    } else if (char === '`') quote = '`';
+    else if (char === '$' && line[index + 1] === '{') {
+      braces += 1;
+      index += 1;
+    } else if (char === '}' && braces) braces -= 1;
+    else if (char === '"' || char === "'") quote = char;
+    else if (char === '#' && !braces && (index === 0 || /[\s;|&(]/.test(line[index - 1]!))) return { quote, closed, comment: index };
+    if (closed < 0 && !quote) closed = index + 1;
+  }
+  return { quote, closed, comment: -1 };
+}
+
+// Comment text never runs, so all its quotes are blanked.
+const commentText = (text: string) => text.replace(/['"`]/g, ' ');
+const withComment = (line: string, comment: number) => (comment < 0 ? line : `${line.slice(0, comment)}${commentText(line.slice(comment))}`);
+
+// The heredoc a piece of code starts: the first `<<` outside quotes, or inside double quotes after a
+// command substitution opens there.
+const HEREDOCS = new RegExp(HEREDOC.source, 'g');
+
+function heredocStart(code: string): { delimiter: string; tabs: boolean } | null {
+  for (const heredoc of code.matchAll(HEREDOCS)) {
+    const before = code.slice(0, heredoc.index);
+    const quote = openQuoteAfter(before, '').quote;
+    if (!quote || (quote === '"' && before.lastIndexOf('$(') > before.lastIndexOf('"'))) {
+      return { delimiter: heredoc[3]!, tabs: heredoc[1] === '-' };
+    }
+  }
+  return null;
+}
+
+function plainText(script: string): string {
+  let delimiter = '';
+  let tabs = false;
+  let open = '';
+  return script.split('\n').map((line) => {
+    if (delimiter) {
+      if ((tabs ? line.replace(/^\t+/, '') : line) === delimiter) delimiter = '';
+      else return blanked(line);
+      return line;
+    }
+    // A line that starts inside a string spanning lines is not a comment; after the string closes, its
+    // code may still start a heredoc.
+    if (!open && /^\s*#/.test(line)) return commentText(line);
+    const after = openQuoteAfter(line, open);
+    open = after.quote;
+    if (after.closed >= 0) {
+      const heredoc = heredocStart(line.slice(after.closed, after.comment < 0 ? undefined : after.comment));
+      if (heredoc) ({ delimiter, tabs } = heredoc);
+    }
+    return withComment(line, after.comment);
+  }).join('\n');
+}
+
+// A word's text with its quotes and escapes removed.
+const shellText = (word: string) => word.replace(/"((?:[^"\\]|\\.)*)"|'([^']*)'|\\([\s\S])/g,
+  (_match, double: string | undefined, single: string | undefined, escaped: string | undefined) =>
+    double !== undefined ? double.replace(/\\([$`"\\])/g, '$1') : single ?? escaped ?? '');
+
+// Shell words: quoted pieces, escapes, command substitutions (bounded, so an unclosed one costs
+// little) and plain characters, up to a space or an operator.
+const SHELL_WORD = /(?:"(?:[^"\\]|\\.)*"|\$'(?:[^'\\]|\\.)*'|'[^']*'|\\.|\$\((?:[^()\n]|\([^()\n]*\)){0,512}\)|`[^`]*`|[^\s;|&<>()"'\\`])+/g;
+
+const ASSIGNMENT = /^(?:[A-Za-z_]\w*(?:\[[^\]]*\])?\+?|--?[\w-]+)=/;
+
+// The words of a shell command that may name a file, with those of the scripts it runs: command
+// substitutions and a script given to a shell with -c.
+function shellGlobWords(command: string, depth = 0): string[] {
+  const found: string[] = [];
+  const nest = (script: string) => {
+    if (depth < 4) for (const word of shellGlobWords(script, depth + 1)) found.push(word);
+  };
+  // A backslash before a line break joins the lines.
+  const script = plainText(command.replace(/\\\r?\n/g, ''));
+  const matches = [...script.matchAll(SHELL_WORD)];
+  matches.forEach((match, index) => {
+    const word = match[0];
+    const before = matches[index - 1];
+    const previous = before?.[0] ?? '';
+    // The first word of a command, after an operator or a line break, runs what it holds.
+    const commandWord = !before || /[;&|()\n]/.test(script.slice(before.index + previous.length, match.index));
+    const option = /^(--[\w-]+)=([\s\S]*)$/.exec(word);
+    const runsOutput = commandWord || /^(?:-\w*c|eval|exec|source|\.)$/.test(previous);
+    for (const inner of commandSubstitutions(word)) if (runsOutput || !quotedCatHeredoc(inner)) nest(inner);
+    // A script after -c is read as a command line; the word itself is still a word.
+    if (/^-\w*c$/.test(previous)) {
+      nest(shellText(word));
+      if (!ASSIGNMENT.test(word)) found.push(word);
+    }
+    else if (GLOB_OPTIONS.test(previous)) found.push(unquote(word));
+    else if (option && GLOB_OPTIONS.test(option[1]!)) found.push(unquote(option[2]!));
+    // An assignment or an option value is not expanded as a glob.
+    else if (!ASSIGNMENT.test(word)) found.push(word);
   });
-  return globs.filter((word) => /[*?[{]/.test(word)).map((word) => word.replace(/^\.\//, ''));
+  return found;
 }
 
 function referencesExcludedCandidate(value: unknown, excluded: ExcludeMatcher, key: string, depth: number): boolean {

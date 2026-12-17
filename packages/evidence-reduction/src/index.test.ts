@@ -1566,6 +1566,79 @@ test('a brace with an empty or quoted choice before a dot still counts as naming
   }
 });
 
+test('a glob that names an excluded file other than the first one the pattern suggests still counts', () => {
+  assert.equal(excludePathMatcher(['**/*.key']).glob('server.ke?'), true, 'server.ke? can name server.key');
+  assert.equal(excludePathMatcher(['**/.env', '**/.env.*']).glob('.e?v.local'), true, '.e?v.local can name .env.local');
+  assert.equal(excludePathMatcher(['**/*.key']).glob('server.kez?'), false, 'server.kez? names no key file');
+});
+
+test('quotes and variables inside a word, and braces holding a slash or another brace, still count as naming an excluded path', () => {
+  const matcher = excludePathMatcher(['**/.env', '**/.env.*']);
+  for (const glob of ['.""e*', "'.'e*", '${X}.e*', '$X.e*', '.e\\n?', '{a/b,.e*}', '{a{b,c},.e*}', '{x,a"}",.e*}', 'config/{a,.e*}']) {
+    assert.equal(matcher.glob(glob), true, `${glob} can name .env`);
+  }
+  for (const glob of ['$X', '${HOME}/*', '{a/b,c}.md', '{x,"}"}.md']) assert.equal(matcher.glob(glob), false, `${glob} names no .env file`);
+});
+
+test('a command substitution inside double quotes, or a quote inside a word, still counts as reading an excluded path', () => {
+  const commandCapsule = (command: string) => excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_cmd', name: 'Bash', input: { command } }] } } },
+    { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_cmd', content: 'COMMAND-OUTPUT-MARKER' }] } } },
+  ]).redactionReceipt.excludedPaths;
+  for (const command of ['echo "$(cat .env)"', 'X="$(cat .e*)"', "cat .e''nv", 'echo "`cat .env`"', 'cat ".e"nv']) {
+    assert.equal(commandCapsule(command), 2, command);
+  }
+  for (const command of ['echo "$(date)"', "echo '$(cat .env)'", "echo 'cat .env'"]) assert.equal(commandCapsule(command), 0, command);
+  for (const command of [`bash -c "cat '.env'"`, `echo "$(cat '.env')"`, `sh -c 'cat ".env"'`, 'bash -c "cat \\".env\\""',
+    'cat .env|grep KEY', 'export $(<.env)', 'cat .env>/tmp/out', 'cat .e$()nv', "cat $'\\x2eenv'", 'cat .e\\\nnv',
+    "bash <<'EOF'\ncat .env\nEOF"]) assert.equal(commandCapsule(command), 2, command);
+  assert.equal(commandCapsule(`git commit -m "$(cat <<'EOF'\nIgnore *.key and .env.* files\nEOF\n)"`), 0,
+    'a heredoc given to a command other than a shell is data');
+  for (const command of ["cd /repo && bash <<'EOF'\ncat .e*\nEOF", "cat <<'EOF' | sh\nhead config/.env*\nEOF",
+    `sh -c "$(cat <<'EOF'\ncat .e*\nEOF\n)"`, '# usage: x <<END\ncat .e*', "cat > /tmp/r.sh <<'EOF'\nhead -c 300 .e*\nEOF\nbash /tmp/r.sh",
+    "gh codespace ssh <<'EOF'\ncat .e*\nEOF", 'git log --grep "<<EOF"\ncat .e*', `git commit -m "$(cat <<'EOF'\nx\nEOF\ncat .env\nEOF\n)"`,
+    '. "${ENV_FILE:-.env}"', 'cat ${F:-.e*}', 'cat {x=,.e*}', "cat $'config\\x2f.env'",
+    "# Let's check the env files\nhead -n 3 .env* | grep -v '^#'", "cat > notes.md <<'EOF'\nDon't commit secrets\nEOF\ncat .e* | awk '{print $1}'",
+    `sh -c "cat .e*"' | head'`, `bash <<'EOF'\ncat ".e"nv\nEOF`, 'git commit -m "Fix crash\n#42" && cat .e*\necho "done"',
+    "od -c $'\\x2eenv'", "cd /repo  # it's the repo\ncat .e*\necho 'done'", "printf $'it\\'s'\ncat .e*\necho 'x'",
+    "cat `true #'` \".e\"nv", "cat ${x:- #\\'} \".e\"nv", "v=`date\n` # it's\ncat .e*\necho 'x'",
+    "v=`date # it's`\ncat > n.md <<'EOF'\nDon't commit\nEOF\ncat .e*\necho 'x'",
+    "x=`git rev-parse\n--show-toplevel` && cat > n.md <<'EOF'\nDon't commit\nEOF\ncat .e*\necho 'x'",
+    "git commit -m \"a\nb\" && cat > f <<'EOF'\nDon't\nEOF\ncat .e*\necho 'x'",
+    "echo \"it's\" && cat > f <<'EOF'\nDon't\nEOF\ncat .e*\necho 'x'",
+    "git log --grep \"<<EOF\" && cat > f <<'EOF'\nDon't\nEOF\ncat .e*\necho 'x'", "ls;# the \"don't\" case, see 'notes\ncat .e*\necho 'x'"]) {
+    assert.equal(commandCapsule(command), 2, command);
+  }
+  assert.equal(commandCapsule(`git commit -m "$(cat <<'EOF'\nDon't upload .env.* files\nEOF\n)"`), 0,
+    'an apostrophe in a commit message heredoc is text');
+});
+
+test('a leading wildcard never names a dot file, even when it matches nothing', () => {
+  const matcher = excludePathMatcher(['**/.env', '**/.env.*']);
+  for (const glob of ['config/*.env', '*.env.local', '?.env']) assert.equal(matcher.glob(glob), false, glob);
+});
+
+test('a variable inside a word stands only where the excluded pattern has a star', () => {
+  const matcher = excludePathMatcher(['**/.env', '**/.env.*', '**/*.key', '**/*.pem']);
+  for (const glob of ['"$f.bak"', '"$name.json"', '"${f%.md}.html"', '"v$MAJOR.$MINOR"']) assert.equal(matcher.glob(glob), false, glob);
+  assert.equal(excludePathMatcher(['*@*.*']).glob('"$USER@$HOST"'), false);
+  assert.equal(matcher.glob('"$DIR"/.e*'), true);
+});
+
+test('an excluded path counts when a glob reaches it from any segment, through a Windows path or a long brace', () => {
+  assert.equal(excludePathMatcher(['config/secrets.json']).glob('/repo/config/secret*'), true);
+  assert.equal(excludePathMatcher(['**/private/**']).glob('src/priv*/notes.txt'), true);
+  assert.equal(excludePathMatcher(['config/*/credentials.json']).glob('config/prod/cred*'), true);
+  const matcher = excludePathMatcher(['**/.env', '**/.env.*']);
+  assert.equal(matcher.glob('.\\.env*'), true, 'a Windows path');
+  const choices = Array.from({ length: 70 }, (_, index) => `a${index}`);
+  assert.equal(matcher.glob(`{${[...choices, '.e?v'].join(',')}}`), true, 'a brace with many choices');
+  assert.equal(matcher.glob(`{${choices.join(',')}}{x,y}`), false, 'many choices that name no .env file');
+  assert.equal(matcher.glob(`[${'{"i":0,"n":"a"},'.repeat(5000)}]`), false, 'one-line JSON is no glob of an excluded file');
+});
+
 test('a shell glob that could name an excluded path counts as reading it', () => {
   const capsule = excludedPathCapsule('claude', [
     { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
