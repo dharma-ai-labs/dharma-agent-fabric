@@ -814,16 +814,19 @@ function openQuoteAfter(line: string, open: string): { quote: string; closed: nu
 const commentText = (text: string) => text.replace(/['"`]/g, ' ');
 const withComment = (line: string, comment: number) => (comment < 0 ? line : `${line.slice(0, comment)}${commentText(line.slice(comment))}`);
 
-// The heredoc a piece of code starts: a `<<` inside quotes is text, unless a command substitution opens
-// after the quote.
+// The heredoc a piece of code starts: the first `<<` outside quotes, or inside double quotes after a
+// command substitution opens there.
+const HEREDOCS = new RegExp(HEREDOC.source, 'g');
+
 function heredocStart(code: string): { delimiter: string; tabs: boolean } | null {
-  const heredoc = HEREDOC.exec(code);
-  if (!heredoc) return null;
-  const before = code.slice(0, heredoc.index);
-  const singles = (before.match(/'/g) ?? []).length % 2 === 1;
-  const doubles = (before.match(/(?<!\\)"/g) ?? []).length % 2 === 1;
-  if (singles || (doubles && before.lastIndexOf('$(') < before.lastIndexOf('"'))) return null;
-  return { delimiter: heredoc[3]!, tabs: heredoc[1] === '-' };
+  for (const heredoc of code.matchAll(HEREDOCS)) {
+    const before = code.slice(0, heredoc.index);
+    const quote = openQuoteAfter(before, '').quote;
+    if (!quote || (quote === '"' && before.lastIndexOf('$(') > before.lastIndexOf('"'))) {
+      return { delimiter: heredoc[3]!, tabs: heredoc[1] === '-' };
+    }
+  }
+  return null;
 }
 
 function plainText(script: string): string {
