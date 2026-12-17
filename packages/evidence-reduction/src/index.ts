@@ -415,7 +415,9 @@ function segmentsIntersect(glob: GlobToken[], pattern: GlobToken[], budget: { st
     const fitting = (char: string) => char !== '/' && (a.kind === 'star' || a.test(char)) && (b.kind === 'star' || b.test(char))
       && (flags & 1 || dots || !(a.wildcard || dotless) || char !== '.');
     const fits = (a.kind === 'char' && a.letters.some(fitting)) || (b.kind === 'char' && b.letters.some(fitting)) || PLAIN_LETTERS.some(fitting);
-    const named = a.kind === 'char' && !a.any && b.kind === 'char' && !b.wildcard ? 2 : 0;
+    // Where a leading wildcard may take a dot, a dot further into the pattern (`*.ts` against `.env.*`)
+    // is matched only because the wildcard took the leading one, so it names nothing.
+    const named = a.kind === 'char' && !a.any && b.kind === 'char' && !b.wildcard && (!dots || j === 0 || !b.test('.')) ? 2 : 0;
     if (fits) pending.push([a.kind === 'star' ? i : i + 1, b.kind === 'star' ? j : j + 1, flags | 1 | named]);
   }
   return found;
@@ -874,27 +876,52 @@ const SHELL_WORD = /(?:"(?:[^"\\]|\\.)*"|\$'(?:[^'\\]|\\.)*'|'[^']*'|\\.|\$\((?:
 const ASSIGNMENT = /^(?:[A-Za-z_]\w*(?:\[[^\]]*\])?\+?|--?[\w-]+)=/;
 
 // The words of a shell command that may name a file, with those of the scripts it runs: command
-// substitutions, a script given to a shell with -c (or to PowerShell with -Command, cmd with /C), on a
-// here-string or through a pipe from echo or printf. `dots` marks a file glob for the tool itself (find,
-// rg, grep), where a leading wildcard can match a leading dot.
-interface GlobWord { word: string; dots?: boolean }
+// substitutions; a script given to a shell (after a flag holding c, past its other options, on a
+// here-string, or piped from echo or printf), to PowerShell (-Command, -EncodedCommand), to cmd (/C, /K)
+// or to an interpreter (-e); a script held in a variable and run. `dots` marks a glob read by a program
+// whose wildcards match a leading dot: the file globs of find, rg and grep, and PowerShell and cmd.
+interface GlobWord { word: string; dots?: boolean; deep?: boolean }
 
 const SHELLS = /^(?:ba|da|z|k|mk|a|fi|y|tc|c)?sh$/;
-const commandName = (word: string) => (shellText(word).split(/[\\/]/).pop() ?? '').toLowerCase().replace(/\.exe$/, '');
+const POWERSHELLS = /^(?:powershell|pwsh)$/;
+const INTERPRETERS = /^(?:node(?:js)?|deno|bun|ruby|perl|php|python[\d.]*)$/;
+const DECLARATIONS = /^(?:export|declare|local|readonly|typeset)$/;
+const POWERSHELL_COMMAND = /^[-/](?:c|co|com|comm|comma|comman|command)$/i;
+const POWERSHELL_ENCODED = /^[-/]e(?:c|n|nc|nco|ncod|ncode|ncoded|ncodedc|ncodedco|ncodedcom|ncodedcomm|ncodedcomma|ncodedcomman|ncodedcommand)?$/i;
+// A program's name: the last part of its path, quotes removed (a Windows path keeps its backslashes).
+const commandName = (word: string) => (word.replace(/["']/g, '').split(/[\\/]/).pop() ?? '').toLowerCase().replace(/\.exe$/, '');
+const programKind = (name: string) => (SHELLS.test(name) ? 'sh' : POWERSHELLS.test(name) ? 'ps' : name === 'cmd' ? 'cmd'
+  : INTERPRETERS.test(name) ? 'interpreter' : '');
+// PowerShell blocks are words of the script.
+const windowsScript = (text: string) => text.replace(/[{}]/g, ' ');
 
-function shellGlobWords(command: string, depth = 0): GlobWord[] {
+function shellGlobWords(command: string, depth = 0, dots = false): GlobWord[] {
   const found: GlobWord[] = [];
-  const nest = (script: string) => {
-    if (depth < 4) for (const word of shellGlobWords(script, depth + 1)) found.push(word);
+  const add = (word: string, toolDots = false) => found.push(toolDots || dots ? { word, dots: true } : { word });
+  // Past the reading limit a script is not read, so it counts as naming an excluded file.
+  const nest = (script: string, scriptDots = dots) => {
+    if (depth >= 4) found.push({ word: script, deep: true });
+    else for (const word of shellGlobWords(script, depth + 1, scriptDots)) found.push(word);
   };
   // A backslash before a line break joins the lines.
   const script = plainText(command.replace(/\\\r?\n/g, ''));
   const matches = [...script.matchAll(SHELL_WORD)];
-  // Values assigned in this command line, so that an unquoted `$NAME` later stands for its glob.
+  // Values assigned in this command line, so that a later `$NAME` stands for its glob or script.
   const variables = new Map<string, string>();
+  const expand = (text: string) => text.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g,
+    (whole, braced: string | undefined, plain: string | undefined) => variables.get(braced ?? plain!) ?? whole);
   let name = '';
   let args: string[] = [];
   let atCommand = true;
+  // The program a command runs, past wrappers such as env, sudo or timeout: the last shell,
+  // PowerShell, cmd or interpreter named in it.
+  let runner = '';
+  // What echo or printf wrote into a pipe, until a shell in this command reads it.
+  let piped: string | null = null;
+  // A shell script flag was seen; the next word that is not an option is the script.
+  let pending = false;
+  // Past PowerShell's -Command or cmd's /C, every word is part of the script.
+  let windows = false;
   matches.forEach((match, index) => {
     const word = match[0];
     const before = matches[index - 1];
@@ -903,43 +930,61 @@ function shellGlobWords(command: string, depth = 0): GlobWord[] {
     // The first word of a command, after an operator or a line break, runs what it holds.
     const commandWord = !before || /[;&|()\n]/.test(gap);
     if (commandWord) {
-      // A shell reading a pipe runs what echo or printf writes into it.
-      const piped = before !== undefined && /(?:^|[^|])\|(?!\|)/.test(gap);
-      const writer = name;
-      const written = args;
+      piped = before !== undefined && /(?:^|[^|])\|(?!\|)/.test(gap) && /^(?:echo|printf)$/.test(name) ? args.join(' ') : null;
       name = '';
       args = [];
       atCommand = true;
-      if (piped && /^(?:echo|printf)$/.test(writer) && SHELLS.test(commandName(word))) nest(written.join(' '));
+      runner = '';
+      pending = false;
+      windows = false;
     }
+    const text = shellText(word);
     const assignment = /^([A-Za-z_]\w*)=([\s\S]*)$/.exec(word);
-    if (atCommand && assignment) variables.set(assignment[1]!, shellText(assignment[2]!));
+    const program = atCommand && !assignment;
+    if (assignment && (atCommand || DECLARATIONS.test(name))) variables.set(assignment[1]!, shellText(assignment[2]!));
     else if (atCommand) {
       name = commandName(word);
       atCommand = false;
-    } else args.push(shellText(word));
+    } else args.push(text);
     const option = /^(--[\w-]+)=([\s\S]*)$/.exec(word);
     const runsOutput = commandWord || /^(?:-\w*c|eval|exec|source|\.)$/.test(previous);
     for (const inner of commandSubstitutions(word)) if (runsOutput || !quotedCatHeredoc(inner)) nest(inner);
-    // The flag before a script, past a `--` that ends a shell's options.
-    const flag = previous === '--' ? matches[index - 2]?.[0] ?? '' : previous;
-    const scriptFlag = /^-\w*c$/.test(previous)
-      || (SHELLS.test(name) && /^-[A-Za-z]*c[A-Za-z]*$/.test(flag))
-      || (/^(?:powershell|pwsh)$/.test(name) && /^[-/](?:c|co|com|comm|comma|comman|command)$/i.test(previous))
-      || (name === 'cmd' && /^\/[ck]$/i.test(previous))
-      || (SHELLS.test(name) && /<<<\s*$/.test(gap));
     const variable = /^\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))$/.exec(word);
-    // A script given to a shell is read as a command line; the word itself is still a word.
-    if (scriptFlag) {
-      nest(shellText(word));
-      if (!ASSIGNMENT.test(word)) found.push({ word });
+    const held = variable ? variables.get(variable[1] ?? variable[2]!) : undefined;
+    const cmdJoined = runner === 'cmd' ? /^\/[ck](.+)$/i.exec(word) : null;
+    let scriptText: string | undefined;
+    let scriptDots = dots;
+    if (windows) [scriptText, scriptDots] = [windowsScript(text), true];
+    else if (runner === 'ps' && POWERSHELL_COMMAND.test(previous)) [scriptText, scriptDots, windows] = [windowsScript(text), true, true];
+    else if (runner === 'ps' && POWERSHELL_ENCODED.test(previous)) {
+      [scriptText, scriptDots] = [windowsScript(Buffer.from(text, 'base64').toString('utf16le')), true];
+    } else if (runner === 'cmd' && /^\/[ck]$/i.test(previous)) [scriptText, scriptDots, windows] = [windowsScript(text), true, true];
+    else if (cmdJoined) [scriptText, scriptDots, windows] = [windowsScript(shellText(cmdJoined[1]!)), true, true];
+    else if (pending && !word.startsWith('-')) {
+      scriptText = expand(text);
+      pending = false;
+    } else if (runner === 'sh' && /<<<\s*$/.test(gap)) scriptText = expand(text);
+    else if (runner === 'interpreter' && /^(?:-[eEpr]|--eval|--print)$/.test(previous)) scriptText = text;
+    else if (previous === 'eval' || (program && held !== undefined)) scriptText = expand(held ?? text);
+    if ((runner === 'sh' && /^-[A-Za-z]*c[A-Za-z]*$/.test(word)) || /^-\w*c$/.test(word)) pending = true;
+    // A script given to a program is read as a command line; the word itself is still a word.
+    if (scriptText !== undefined) {
+      nest(scriptText, scriptDots);
+      if (!ASSIGNMENT.test(word)) add(word, scriptDots);
     }
-    else if (GLOB_OPTIONS.test(previous)) found.push({ word: unquote(word), dots: true });
-    else if (option && GLOB_OPTIONS.test(option[1]!)) found.push({ word: unquote(option[2]!), dots: true });
+    else if (GLOB_OPTIONS.test(previous)) add(unquote(word), true);
+    else if (option && GLOB_OPTIONS.test(option[1]!)) add(unquote(option[2]!), true);
     // An unquoted variable holding an assigned glob expands to it.
-    else if (variable && variables.has(variable[1] ?? variable[2]!)) found.push({ word: variables.get(variable[1] ?? variable[2]!)! });
+    else if (held !== undefined) add(held);
     // An assignment or an option value is not expanded as a glob.
-    else if (!ASSIGNMENT.test(word)) found.push({ word });
+    else if (!ASSIGNMENT.test(word)) add(word);
+    const kind = programKind(commandName(word));
+    if (kind) runner = kind;
+    // A shell in this command reads what echo or printf piped into it.
+    if (runner === 'sh' && piped !== null) {
+      nest(piped);
+      piped = null;
+    }
   });
   return found;
 }
@@ -949,7 +994,7 @@ function referencesExcludedCandidate(value: unknown, excluded: ExcludeMatcher, k
   if (typeof value === 'string') {
     // A shell command, or a tool's file glob, that could name an excluded path counts as naming it.
     const field = normalizedFieldName(key);
-    if (/(?:^|_)(?:command|cmd|chars)(?:$|_)/.test(field) && shellGlobWords(value).some(({ word, dots }) => excluded.glob(word, dots))) return true;
+    if (/(?:^|_)(?:command|cmd|chars)(?:$|_)/.test(field) && shellGlobWords(value).some(({ word, dots, deep }) => deep || excluded.glob(word, dots))) return true;
     if (/^(?:glob|include)$/.test(field) && /[*?[{]/.test(value) && excluded.glob(value.replace(/^\.\//, ''), true)) return true;
     if (/^[\[{]/.test(value.trim())) {
       let parsed: unknown;
