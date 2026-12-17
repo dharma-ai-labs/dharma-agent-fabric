@@ -1848,6 +1848,13 @@ test('an ssh command that names its own host, a clustered -o and the PowerShell 
   assert.equal(powershellTool('Get-ChildItem *.ts'), 0);
 });
 
+test('an ssh remote command keeps its own command line, and a PowerShell tool block next to a glob counts', () => {
+  assert.deepEqual(miscounted(["ssh host 'F=.env; cat $F'", "ssh host 'export F=.env; cat $F'",
+    `ssh host 'echo "cat .env" | bash'`, `ssh host 'S="cat .env"; $S'`], 2), []);
+  assert.equal(referencesExcludedPath({ type: 'tool_use', name: 'PowerShell', input: { command: '1..2 | % {Get-Content .env*}' } },
+    ['**/.env']), true);
+});
+
 test('a value next to brackets or inside a URL is redacted, and metadata of an omitted read is not a value', () => {
   const value = 'Xk9>mP2(vL8q';
   const capsule = excludedPathCapsule('claude', [
