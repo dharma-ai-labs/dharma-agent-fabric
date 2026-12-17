@@ -1602,7 +1602,8 @@ test('a command substitution inside double quotes, or a quote inside a word, sti
     '. "${ENV_FILE:-.env}"', 'cat ${F:-.e*}', 'cat {x=,.e*}', "cat $'config\\x2f.env'",
     "# Let's check the env files\nhead -n 3 .env* | grep -v '^#'", "cat > notes.md <<'EOF'\nDon't commit secrets\nEOF\ncat .e* | awk '{print $1}'",
     `sh -c "cat .e*"' | head'`, `bash <<'EOF'\ncat ".e"nv\nEOF`, 'git commit -m "Fix crash\n#42" && cat .e*\necho "done"',
-    "od -c $'\\x2eenv'", "cd /repo  # it's the repo\ncat .e*\necho 'done'", "printf $'it\\'s'\ncat .e*\necho 'x'"]) {
+    "od -c $'\\x2eenv'", "cd /repo  # it's the repo\ncat .e*\necho 'done'", "printf $'it\\'s'\ncat .e*\necho 'x'",
+    "cat `true #'` \".e\"nv", "cat ${x:- #\\'} \".e\"nv", "ls;# the \"don't\" case, see 'notes\ncat .e*\necho 'x'"]) {
     assert.equal(commandCapsule(command), 2, command);
   }
   assert.equal(commandCapsule(`git commit -m "$(cat <<'EOF'\nDon't upload .env.* files\nEOF\n)"`), 0,

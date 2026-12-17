@@ -777,9 +777,12 @@ const unpaired = (line: string) => (line.match(/'/g) ?? []).length % 2 === 1 || 
 const blanked = (line: string) => (unpaired(line) ? line.replace(/['"`]/g, ' ') : line);
 
 // The quote still open at the end of a line, given the quote open at its start, and where a comment
-// starts (`#` after a space, outside quotes), or -1. `$` stands for a `$'...'` quote.
+// starts (`#` after a space or an operator, outside quotes, backticks and `${...}`), or -1. `$` stands
+// for a `$'...'` quote.
 function openQuoteAfter(line: string, open: string): { quote: string; comment: number } {
   let quote = open;
+  let tick = false;
+  let braces = 0;
   for (let index = 0; index < line.length; index += 1) {
     const char = line[index]!;
     if (quote === "'") {
@@ -792,14 +795,20 @@ function openQuoteAfter(line: string, open: string): { quote: string; comment: n
     } else if (char === '$' && line[index + 1] === "'") {
       quote = '$';
       index += 1;
-    } else if (char === '"' || char === "'") quote = char;
-    else if (char === '#' && (index === 0 || /\s/.test(line[index - 1]!))) return { quote, comment: index };
+    } else if (char === '`') tick = !tick;
+    else if (char === '$' && line[index + 1] === '{') {
+      braces += 1;
+      index += 1;
+    } else if (char === '}' && braces) braces -= 1;
+    else if (char === '"' || char === "'") quote = char;
+    else if (char === '#' && !tick && !braces && (index === 0 || /[\s;|&(]/.test(line[index - 1]!))) return { quote, comment: index };
   }
   return { quote, comment: -1 };
 }
 
-// A trailing comment is text: its unpaired quotes are blanked too.
-const withComment = (line: string, comment: number) => (comment < 0 ? line : `${line.slice(0, comment)}${blanked(line.slice(comment))}`);
+// Comment text never runs, so all its quotes are blanked.
+const commentText = (text: string) => text.replace(/['"`]/g, ' ');
+const withComment = (line: string, comment: number) => (comment < 0 ? line : `${line.slice(0, comment)}${commentText(line.slice(comment))}`);
 
 function plainText(script: string): string {
   let delimiter = '';
@@ -817,7 +826,7 @@ function plainText(script: string): string {
       open = after.quote;
       return withComment(line, after.comment);
     }
-    if (/^\s*#/.test(line)) return blanked(line);
+    if (/^\s*#/.test(line)) return commentText(line);
     const heredoc = HEREDOC.exec(line);
     if (heredoc) {
       // A `<<` inside quotes is text, unless a command substitution opens after the quote.
