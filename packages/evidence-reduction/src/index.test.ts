@@ -1597,7 +1597,14 @@ test('a command substitution inside double quotes, or a quote inside a word, sti
   assert.equal(commandCapsule(`git commit -m "$(cat <<'EOF'\nIgnore *.key and .env.* files\nEOF\n)"`), 0,
     'a heredoc given to a command other than a shell is data');
   for (const command of ["cd /repo && bash <<'EOF'\ncat .e*\nEOF", "cat <<'EOF' | sh\nhead config/.env*\nEOF",
-    `sh -c "$(cat <<'EOF'\ncat .e*\nEOF\n)"`, '# usage: x <<END\ncat .e*']) assert.equal(commandCapsule(command), 2, command);
+    `sh -c "$(cat <<'EOF'\ncat .e*\nEOF\n)"`, '# usage: x <<END\ncat .e*', "cat > /tmp/r.sh <<'EOF'\nhead -c 300 .e*\nEOF\nbash /tmp/r.sh",
+    "gh codespace ssh <<'EOF'\ncat .e*\nEOF", 'git log --grep "<<EOF"\ncat .e*', `git commit -m "$(cat <<'EOF'\nx\nEOF\ncat .env\nEOF\n)"`,
+    '. "${ENV_FILE:-.env}"', 'cat ${F:-.e*}', 'cat {x=,.e*}', "cat $'config\\x2f.env'"]) assert.equal(commandCapsule(command), 2, command);
+});
+
+test('a leading wildcard never names a dot file, even when it matches nothing', () => {
+  const matcher = excludePathMatcher(['**/.env', '**/.env.*']);
+  for (const glob of ['config/*.env', '*.env.local', '?.env']) assert.equal(matcher.glob(glob), false, glob);
 });
 
 test('a variable inside a word stands only where the excluded pattern has a star', () => {

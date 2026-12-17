@@ -345,9 +345,16 @@ const lettersOf = (chars: string) => [...new Set([...chars].flatMap((char) => [c
 // Stands for a brace a shell expands to text not known here (`{m..o}`, or too many choices).
 const UNKNOWN_TEXT = '\u0000';
 
+const literalTokens = new Map<string, GlobToken>();
+
 function literalToken(char: string): GlobToken {
-  const folded = foldCase(char);
-  return { kind: 'char', test: (other) => foldCase(other) === folded, chars: char, letters: lettersOf(char), wildcard: false };
+  let token = literalTokens.get(char);
+  if (!token) {
+    const folded = foldCase(char);
+    token = { kind: 'char', test: (other) => foldCase(other) === folded, chars: char, letters: lettersOf(char), wildcard: false };
+    if (literalTokens.size < 4096) literalTokens.set(char, token);
+  }
+  return token;
 }
 
 // Command text is not always a valid glob: `rows[n-5:n+5]` holds a range that runs backwards, which
@@ -380,6 +387,8 @@ function patternTokens(segment: string): GlobToken[] {
 // reaches `e.key` only through its star. The search walks both at once; at each step a character is
 // tried from those the two positions name, plus a plain letter and a dot.
 function segmentsIntersect(glob: GlobToken[], pattern: GlobToken[]): 0 | 1 | 2 {
+  // A segment that starts with a wildcard never names a dot file, even when the wildcard is empty.
+  const dotless = glob[0]?.wildcard === true;
   const width = pattern.length + 1;
   const seen = new Set<number>();
   // [glob position, pattern position, flags]: 1 = a character was matched, 2 = one was named by both.
@@ -399,10 +408,10 @@ function segmentsIntersect(glob: GlobToken[], pattern: GlobToken[]): 0 | 1 | 2 {
     if (a?.kind === 'star') pending.push([i + 1, j, flags]);
     if (b?.kind === 'star') pending.push([i, j + 1, flags]);
     if (!a || !b || (a.kind === 'star' && a.opaque && b.kind !== 'star')) continue;
-    const letters = [...(a.kind === 'char' ? a.letters : []), ...(b.kind === 'char' ? b.letters : []), ...PLAIN_LETTERS];
     // As in a shell, a wildcard does not match a leading dot.
-    const fits = letters.some((char) => char !== '/' && (a.kind === 'star' || a.test(char)) && (b.kind === 'star' || b.test(char))
-      && (flags & 1 || !a.wildcard || char !== '.'));
+    const fitting = (char: string) => char !== '/' && (a.kind === 'star' || a.test(char)) && (b.kind === 'star' || b.test(char))
+      && (flags & 1 || !(a.wildcard || dotless) || char !== '.');
+    const fits = (a.kind === 'char' && a.letters.some(fitting)) || (b.kind === 'char' && b.letters.some(fitting)) || PLAIN_LETTERS.some(fitting);
     const named = a.kind === 'char' && !a.any && b.kind === 'char' && !b.wildcard ? 2 : 0;
     if (fits) pending.push([a.kind === 'star' ? i : i + 1, b.kind === 'star' ? j : j + 1, flags | 1 | named]);
   }
@@ -481,13 +490,28 @@ function braceGroups(word: string): BraceGroup[] {
 
 const braceChoices = (word: string, cuts: number[]) => cuts.slice(0, -1).map((cut, index) => word.slice(cut + 1, cuts[index + 1]));
 
-// The words a shell's brace expansion makes of one word. Past 64 words, each choice of each brace is
-// taken on its own, the other braces standing for unknown text; past 256 such words every brace
-// stands for unknown text.
+// `${NAME:-word}` and its kin give either the variable or `word`. Up to four of them are read as both.
+const PARAMETER_DEFAULT = /\$\{[A-Za-z_]\w*:?[-=+?]([^{}]*)\}/g;
+
+function expandDefaults(word: string): string[] {
+  const defaults = [...word.matchAll(PARAMETER_DEFAULT)].slice(0, 4);
+  let words = [''];
+  let from = 0;
+  for (const match of defaults) {
+    const between = word.slice(from, match.index);
+    words = words.flatMap((prefix) => [`${prefix}${between}$X`, `${prefix}${between}${match[1] ?? ''}`]);
+    from = match.index + match[0].length;
+  }
+  return words.map((prefix) => `${prefix}${word.slice(from)}`);
+}
+
+// The words a shell's brace expansion makes of one word. Past 16 words, each choice of each brace is
+// taken on its own, the other braces standing for unknown text; past 256 such words, or 16 KB of
+// them, every brace stands for unknown text.
 function expandBraces(word: string): string[] {
   const words: string[] = [];
   const pending = [word];
-  for (let steps = 0; pending.length && words.length + pending.length <= 64 && steps < 256; steps += 1) {
+  for (let steps = 0; pending.length && words.length + pending.length <= 16 && steps < 64; steps += 1) {
     const current = pending.pop()!;
     const [group] = braceGroups(current);
     if (!group) {
@@ -506,7 +530,10 @@ function expandBraces(word: string): string[] {
   const tail = word.slice(groups.at(-1)!.end + 1);
   const allUnknown = `${between.join(UNKNOWN_TEXT)}${UNKNOWN_TEXT}${tail}`;
   const total = groups.reduce((sum, group) => sum + (group.cuts ? group.cuts.length - 1 : 0), 0);
-  if (total > 256 || total * word.length > 1_000_000) return [allUnknown];
+  // Each choice is written out with the text around its brace.
+  const size = groups.reduce((sum, group) => sum + (group.cuts
+    ? (group.cuts.length - 1) * (word.length - (group.end - group.start + 1)) + group.end - group.start : 0), 0);
+  if (total > 256 || size > 16_384) return [allUnknown];
   const flattened: string[] = [];
   groups.forEach((group, index) => {
     if (!group.cuts) return;
@@ -524,6 +551,18 @@ const PLAIN_BRACKET = /^[!^]?[A-Za-z0-9_.,:=+@%#~*?-]+$/;
 const PARAMETER = /\$(?:[A-Za-z_]\w*|[0-9@*#?$!-])/y;
 const ANSI_ESCAPE = /\\(?:x[0-9A-Fa-f]{1,2}|[0-7]{1,3}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|c[\s\S]|[\s\S])/y;
 
+const ANSI_NAMED: Record<string, string> = { a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
+
+// The character a `$'...'` escape stands for.
+function ansiCharacter(escape: string): string {
+  const body = escape.slice(1);
+  const code = /^x/.test(body) ? Number.parseInt(body.slice(1), 16) : /^[0-7]/.test(body) ? Number.parseInt(body, 8)
+    : /^[uU]/.test(body) ? Number.parseInt(body.slice(1), 16) : Number.NaN;
+  if (Number.isFinite(code) && code <= 0x10ffff) return String.fromCodePoint(code);
+  if (/^c./s.test(body)) return String.fromCharCode(body.charCodeAt(1) & 31);
+  return ANSI_NAMED[body] ?? (body || '\\');
+}
+
 function shellWordSegments(word: string): GlobToken[][] {
   const segments: GlobToken[][] = [[]];
   const push = (token: GlobToken) => segments.at(-1)!.push(token);
@@ -538,12 +577,12 @@ function shellWordSegments(word: string): GlobToken[][] {
       if (char === "'") quote = '';
       else literal(char);
     } else if (quote === '$') {
-      // In `$'...'` an escape names a character not worked out here.
       if (char === "'") quote = '';
       else if (char === '\\') {
         ANSI_ESCAPE.lastIndex = index;
-        push(EXPANSION);
-        index += (ANSI_ESCAPE.exec(word)?.[0].length ?? 1) - 1;
+        const escape = ANSI_ESCAPE.exec(word)?.[0] ?? char;
+        literal(ansiCharacter(escape));
+        index += escape.length - 1;
       } else literal(char);
     } else if (char === '\\') {
       const next = word[index + 1];
@@ -633,7 +672,7 @@ export function excludePathMatcher(excludePaths: readonly string[]): ExcludeMatc
       if (representatives.length === 0) return false;
       // A Windows path separates with backslashes, which a POSIX shell reads as escapes.
       const variants = candidate.includes('\\') ? [candidate, candidate.replaceAll('\\', '/')] : [candidate];
-      return variants.some((variant) => expandBraces(variant).some((word) => {
+      return variants.flatMap(expandDefaults).some((variant) => expandBraces(variant).some((word) => {
         const parts = shellWordSegments(word);
         if (parts.length === 0) return false;
         // A last segment of wildcards only (`*`, `dir/*`, `$X`) names every file, not an excluded one
@@ -690,21 +729,20 @@ function unquote(word: string): string {
   return word.startsWith('"') ? text.replace(/\\([$`"\\])/g, '$1') : text;
 }
 
-// The scripts of the command substitutions in a text (`$(...)`, `` `...` ``). In a word single quotes
-// hide them; in a heredoc body quotes are plain text.
-function commandSubstitutions(text: string, quotesArePlain = false): string[] {
+// The scripts of the command substitutions in a word (`$(...)`, `` `...` ``), outside single quotes.
+function commandSubstitutions(word: string): string[] {
   const scripts: string[] = [];
   let quote = '';
-  for (let index = 0; index < text.length; index += 1) {
-    const char = text[index]!;
+  for (let index = 0; index < word.length; index += 1) {
+    const char = word[index]!;
     if (quote === "'") {
       if (char === "'") quote = '';
     } else if (char === '\\') index += 1;
-    else if (char === '"' && !quotesArePlain) quote = quote ? '' : '"';
-    else if (char === "'" && !quote && !quotesArePlain) quote = "'";
-    else if (char === '`' || (char === '$' && text[index + 1] === '(')) {
-      const end = expansionEnd(text, index);
-      scripts.push(text.slice(char === '`' ? index + 1 : index + 2, end < 0 ? text.length : end));
+    else if (char === '"') quote = quote ? '' : '"';
+    else if (char === "'" && !quote) quote = "'";
+    else if (char === '`' || (char === '$' && word[index + 1] === '(')) {
+      const end = expansionEnd(word, index);
+      scripts.push(word.slice(char === '`' ? index + 1 : index + 2, end < 0 ? word.length : end));
       if (end < 0) break;
       index = end;
     }
@@ -712,45 +750,15 @@ function commandSubstitutions(text: string, quotesArePlain = false): string[] {
   return scripts;
 }
 
-// A heredoc gives text to a command. Given to a program that reads it as text (`cat`, `tee`, `git`,
-// `gh`) on a line with no shell and no pipe onward, it is data, in which only command substitutions
-// run, and only when the delimiter is not quoted. Otherwise its body is read as a script.
-const HEREDOC = /(?<!<)<<(?!<)-?[ \t]*(['"]?)([A-Za-z_][\w.-]*)\1/;
-const DATA_PROGRAMS = new Set(['cat', 'tee', 'git', 'gh']);
-const COMMAND_PREFIXES = new Set(['sudo', 'env', 'command', 'exec', 'nohup', 'time']);
-const SHELL_ON_LINE = /(?:^|[\s;&|(`])(?:\S*\/)?(?:ba|da|k|z)?sh(?=[\s;&|)`]|$)/;
-
-// The program of the simple command that ends a line's text, past prefixes such as `sudo` and `X=1`.
-function lastProgram(text: string): string {
-  const words = (text.split(/;|&&|\|\||\||\$\(|`|\(/).at(-1) ?? '').trim().split(/\s+/);
-  let index = 0;
-  while (index < words.length) {
-    const word = words[index]!;
-    if (word === 'timeout') index += 2;
-    else if (COMMAND_PREFIXES.has(word) || /^\w+=/.test(word)) index += 1;
-    else break;
-  }
-  return words[index] ?? '';
-}
-
-function withoutHeredocData(script: string, nest: (inner: string) => void): string {
+// `$(cat <<'EOF' ... EOF)` as an argument only passes text, such as a commit message: the delimiter
+// is quoted, so nothing in the body runs. Any other script, including one whose output a shell runs,
+// is searched.
+function quotedCatHeredoc(script: string): boolean {
   const lines = script.split('\n');
-  const kept: string[] = [];
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index]!;
-    kept.push(line);
-    const heredoc = HEREDOC.exec(line);
-    if (!heredoc) continue;
-    const before = line.slice(0, heredoc.index);
-    // After a `#` the `<<` is a comment.
-    if (/(?:^|\s)#/.test(before) || !DATA_PROGRAMS.has(lastProgram(before)) || SHELL_ON_LINE.test(line)
-      || line.slice(heredoc.index).includes('|')) continue;
-    let end = index + 1;
-    while (end < lines.length && lines[end]!.replace(/^\t+/, '').trimEnd() !== heredoc[2]) end += 1;
-    if (!heredoc[1]) for (const inner of commandSubstitutions(lines.slice(index + 1, end).join('\n'), true)) nest(inner);
-    index = end;
-  }
-  return kept.join('\n');
+  const head = /^\s*cat\s+<<(-?)\s*(['"])([A-Za-z_][\w.-]*)\2\s*$/.exec(lines[0] ?? '');
+  if (!head) return false;
+  const end = lines.findIndex((line, index) => index > 0 && (head[1] ? line.replace(/^\t+/, '') : line) === head[3]);
+  return end > 0 && lines.slice(end + 1).every((line) => !line.trim());
 }
 
 // Shell words: quoted pieces, escapes, command substitutions (bounded, so an unclosed one costs
@@ -758,24 +766,29 @@ function withoutHeredocData(script: string, nest: (inner: string) => void): stri
 const SHELL_WORD = /(?:"(?:[^"\\]|\\.)*"|'[^']*'|\\.|\$\((?:[^()\n]|\([^()\n]*\)){0,512}\)|`[^`]*`|[^\s;|&<>()"'\\`])+/g;
 
 // The words of a shell command that may name a file, with those of the scripts it runs: command
-// substitutions, a script given to a shell with -c, and heredocs given to a shell.
+// substitutions and a script given to a shell with -c.
 function shellGlobWords(command: string, depth = 0): string[] {
   const found: string[] = [];
   const nest = (script: string) => {
     if (depth < 4) for (const word of shellGlobWords(script, depth + 1)) found.push(word);
   };
   // A backslash before a line break joins the lines.
-  const script = withoutHeredocData(command.replace(/\\\r?\n/g, ''), nest);
-  const words = [...script.matchAll(SHELL_WORD)].map((match) => match[0]);
-  words.forEach((word, index) => {
-    const previous = words[index - 1] ?? '';
+  const script = command.replace(/\\\r?\n/g, '');
+  const matches = [...script.matchAll(SHELL_WORD)];
+  matches.forEach((match, index) => {
+    const word = match[0];
+    const before = matches[index - 1];
+    const previous = before?.[0] ?? '';
+    // The first word of a command, after an operator or a line break, runs what it holds.
+    const commandWord = !before || /[;&|()\n]/.test(script.slice(before.index + previous.length, match.index));
     const option = /^(--[\w-]+)=([\s\S]*)$/.exec(word);
-    for (const inner of commandSubstitutions(word)) nest(inner);
+    const runsOutput = commandWord || /^(?:-\w*c|eval|exec|source|\.)$/.test(previous);
+    for (const inner of commandSubstitutions(word)) if (runsOutput || !quotedCatHeredoc(inner)) nest(inner);
     if (QUOTED_WORD.test(word) && /^-\w*c$/.test(previous)) nest(unquote(word));
     else if (GLOB_OPTIONS.test(previous)) found.push(unquote(word));
     else if (option && GLOB_OPTIONS.test(option[1]!)) found.push(unquote(option[2]!));
-    // A word with `=` (an option value or an assignment) is not expanded as a glob.
-    else if (!word.includes('=')) found.push(word);
+    // An assignment or an option value is not expanded as a glob.
+    else if (!/^(?:[A-Za-z_]\w*(?:\[[^\]]*\])?\+?|--?[\w-]+)=/.test(word)) found.push(word);
   });
   return found;
 }
