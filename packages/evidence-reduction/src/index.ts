@@ -776,22 +776,30 @@ const unpaired = (line: string) => (line.match(/'/g) ?? []).length % 2 === 1 || 
   || (line.match(/`/g) ?? []).length % 2 === 1;
 const blanked = (line: string) => (unpaired(line) ? line.replace(/['"`]/g, ' ') : line);
 
-// The quote still open at the end of a line, given the quote open at its start. A `#` after a space
-// outside quotes starts a comment.
-function openQuoteAfter(line: string, open: string): string {
+// The quote still open at the end of a line, given the quote open at its start, and where a comment
+// starts (`#` after a space, outside quotes), or -1. `$` stands for a `$'...'` quote.
+function openQuoteAfter(line: string, open: string): { quote: string; comment: number } {
   let quote = open;
   for (let index = 0; index < line.length; index += 1) {
     const char = line[index]!;
     if (quote === "'") {
       if (char === "'") quote = '';
     } else if (char === '\\') index += 1;
-    else if (quote === '"') {
+    else if (quote === '$') {
+      if (char === "'") quote = '';
+    } else if (quote === '"') {
       if (char === '"') quote = '';
+    } else if (char === '$' && line[index + 1] === "'") {
+      quote = '$';
+      index += 1;
     } else if (char === '"' || char === "'") quote = char;
-    else if (char === '#' && (index === 0 || /\s/.test(line[index - 1]!))) break;
+    else if (char === '#' && (index === 0 || /\s/.test(line[index - 1]!))) return { quote, comment: index };
   }
-  return quote;
+  return { quote, comment: -1 };
 }
+
+// A trailing comment is text: its unpaired quotes are blanked too.
+const withComment = (line: string, comment: number) => (comment < 0 ? line : `${line.slice(0, comment)}${blanked(line.slice(comment))}`);
 
 function plainText(script: string): string {
   let delimiter = '';
@@ -805,8 +813,9 @@ function plainText(script: string): string {
     }
     // A line inside a string that spans lines is neither a comment nor a heredoc.
     if (open) {
-      open = openQuoteAfter(line, open);
-      return line;
+      const after = openQuoteAfter(line, open);
+      open = after.quote;
+      return withComment(line, after.comment);
     }
     if (/^\s*#/.test(line)) return blanked(line);
     const heredoc = HEREDOC.exec(line);
@@ -820,8 +829,9 @@ function plainText(script: string): string {
         tabs = heredoc[1] === '-';
       }
     }
-    open = openQuoteAfter(line, '');
-    return line;
+    const after = openQuoteAfter(line, '');
+    open = after.quote;
+    return withComment(line, after.comment);
   }).join('\n');
 }
 
@@ -832,7 +842,9 @@ const shellText = (word: string) => word.replace(/"((?:[^"\\]|\\.)*)"|'([^']*)'|
 
 // Shell words: quoted pieces, escapes, command substitutions (bounded, so an unclosed one costs
 // little) and plain characters, up to a space or an operator.
-const SHELL_WORD = /(?:"(?:[^"\\]|\\.)*"|'[^']*'|\\.|\$\((?:[^()\n]|\([^()\n]*\)){0,512}\)|`[^`]*`|[^\s;|&<>()"'\\`])+/g;
+const SHELL_WORD = /(?:"(?:[^"\\]|\\.)*"|\$'(?:[^'\\]|\\.)*'|'[^']*'|\\.|\$\((?:[^()\n]|\([^()\n]*\)){0,512}\)|`[^`]*`|[^\s;|&<>()"'\\`])+/g;
+
+const ASSIGNMENT = /^(?:[A-Za-z_]\w*(?:\[[^\]]*\])?\+?|--?[\w-]+)=/;
 
 // The words of a shell command that may name a file, with those of the scripts it runs: command
 // substitutions and a script given to a shell with -c.
@@ -856,12 +868,12 @@ function shellGlobWords(command: string, depth = 0): string[] {
     // A script after -c is read as a command line; the word itself is still a word.
     if (/^-\w*c$/.test(previous)) {
       nest(shellText(word));
-      found.push(word);
+      if (!ASSIGNMENT.test(word)) found.push(word);
     }
     else if (GLOB_OPTIONS.test(previous)) found.push(unquote(word));
     else if (option && GLOB_OPTIONS.test(option[1]!)) found.push(unquote(option[2]!));
     // An assignment or an option value is not expanded as a glob.
-    else if (!/^(?:[A-Za-z_]\w*(?:\[[^\]]*\])?\+?|--?[\w-]+)=/.test(word)) found.push(word);
+    else if (!ASSIGNMENT.test(word)) found.push(word);
   });
   return found;
 }
