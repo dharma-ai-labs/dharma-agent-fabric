@@ -1043,8 +1043,9 @@ function shellGlobWords(command: string, depth = 0, dots = false, budget = expan
         rest.push(shellText(matches[next]![0]));
       }
       // Some wrappers (gh codespace ssh, minikube ssh) name the host themselves, so the word taken as
-      // the host may be the command; it is read with the rest.
-      nest([text, ...rest].join(' '));
+      // the host may be the command: it is read as a script of its own, apart from the rest.
+      nest(text);
+      if (rest.length) nest(rest.join(' '));
     }
     // A script given to a program is read as a command line, with the text of each quoted string in it
     // as a word; the word itself is still a word.
@@ -1117,7 +1118,7 @@ function referencesExcludedCandidate(value: unknown, excluded: ExcludeMatcher, k
     const input = record.input as Record<string, unknown> | undefined;
     // The PowerShell tool runs its command in PowerShell.
     if (typeof record.name === 'string' && /^powershell$/i.test(record.name) && input && typeof input === 'object'
-      && typeof input.command === 'string' && commandNamesExcluded(input.command, excluded, true)) return true;
+      && typeof input.command === 'string' && commandNamesExcluded(windowsScript(input.command), excluded, true)) return true;
     return Object.entries(record)
       .some(([childKey, child]) => {
         const normalizedChildKey = childKey.replaceAll('\\', '/').replace(/^\.?\/+/, '');
