@@ -1596,6 +1596,15 @@ test('a command substitution inside double quotes, or a quote inside a word, sti
     "bash <<'EOF'\ncat .env\nEOF"]) assert.equal(commandCapsule(command), 2, command);
   assert.equal(commandCapsule(`git commit -m "$(cat <<'EOF'\nIgnore *.key and .env.* files\nEOF\n)"`), 0,
     'a heredoc given to a command other than a shell is data');
+  for (const command of ["cd /repo && bash <<'EOF'\ncat .e*\nEOF", "cat <<'EOF' | sh\nhead config/.env*\nEOF",
+    `sh -c "$(cat <<'EOF'\ncat .e*\nEOF\n)"`, '# usage: x <<END\ncat .e*']) assert.equal(commandCapsule(command), 2, command);
+});
+
+test('a variable inside a word stands only where the excluded pattern has a star', () => {
+  const matcher = excludePathMatcher(['**/.env', '**/.env.*', '**/*.key', '**/*.pem']);
+  for (const glob of ['"$f.bak"', '"$name.json"', '"${f%.md}.html"', '"v$MAJOR.$MINOR"']) assert.equal(matcher.glob(glob), false, glob);
+  assert.equal(excludePathMatcher(['*@*.*']).glob('"$USER@$HOST"'), false);
+  assert.equal(matcher.glob('"$DIR"/.e*'), true);
 });
 
 test('an excluded path counts when a glob reaches it from any segment, through a Windows path or a long brace', () => {
