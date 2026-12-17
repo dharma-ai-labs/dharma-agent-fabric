@@ -1604,7 +1604,9 @@ test('a command substitution inside double quotes, or a quote inside a word, sti
     `sh -c "cat .e*"' | head'`, `bash <<'EOF'\ncat ".e"nv\nEOF`, 'git commit -m "Fix crash\n#42" && cat .e*\necho "done"',
     "od -c $'\\x2eenv'", "cd /repo  # it's the repo\ncat .e*\necho 'done'", "printf $'it\\'s'\ncat .e*\necho 'x'",
     "cat `true #'` \".e\"nv", "cat ${x:- #\\'} \".e\"nv", "v=`date\n` # it's\ncat .e*\necho 'x'",
-    "v=`date # it's`\ncat > n.md <<'EOF'\nDon't commit\nEOF\ncat .e*\necho 'x'", "ls;# the \"don't\" case, see 'notes\ncat .e*\necho 'x'"]) {
+    "v=`date # it's`\ncat > n.md <<'EOF'\nDon't commit\nEOF\ncat .e*\necho 'x'",
+    "x=`git rev-parse\n--show-toplevel` && cat > n.md <<'EOF'\nDon't commit\nEOF\ncat .e*\necho 'x'",
+    "git commit -m \"a\nb\" && cat > f <<'EOF'\nDon't\nEOF\ncat .e*\necho 'x'", "ls;# the \"don't\" case, see 'notes\ncat .e*\necho 'x'"]) {
     assert.equal(commandCapsule(command), 2, command);
   }
   assert.equal(commandCapsule(`git commit -m "$(cat <<'EOF'\nDon't upload .env.* files\nEOF\n)"`), 0,

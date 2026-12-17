@@ -776,11 +776,13 @@ const unpaired = (line: string) => (line.match(/'/g) ?? []).length % 2 === 1 || 
   || (line.match(/`/g) ?? []).length % 2 === 1;
 const blanked = (line: string) => (unpaired(line) ? line.replace(/['"`]/g, ' ') : line);
 
-// The quote still open at the end of a line, given the quote open at its start, and where a comment
-// starts (`#` after a space or an operator, outside quotes, backticks and `${...}`), or -1. `$` stands
-// for a `$'...'` quote; a backtick span counts as a quote, carried across lines like one.
-function openQuoteAfter(line: string, open: string): { quote: string; comment: number } {
+// The quote still open at the end of a line, given the quote open at its start; where a quote open at
+// the start closed (0 when none was open, -1 when it stays open); and where a comment starts (`#`
+// after a space or an operator, outside quotes and `${...}`), or -1. `$` stands for a `$'...'` quote;
+// a backtick span counts as a quote, carried across lines like one.
+function openQuoteAfter(line: string, open: string): { quote: string; closed: number; comment: number } {
   let quote = open;
+  let closed = open ? -1 : 0;
   let braces = 0;
   for (let index = 0; index < line.length; index += 1) {
     const char = line[index]!;
@@ -802,14 +804,27 @@ function openQuoteAfter(line: string, open: string): { quote: string; comment: n
       index += 1;
     } else if (char === '}' && braces) braces -= 1;
     else if (char === '"' || char === "'") quote = char;
-    else if (char === '#' && !braces && (index === 0 || /[\s;|&(]/.test(line[index - 1]!))) return { quote, comment: index };
+    else if (char === '#' && !braces && (index === 0 || /[\s;|&(]/.test(line[index - 1]!))) return { quote, closed, comment: index };
+    if (closed < 0 && !quote) closed = index + 1;
   }
-  return { quote, comment: -1 };
+  return { quote, closed, comment: -1 };
 }
 
 // Comment text never runs, so all its quotes are blanked.
 const commentText = (text: string) => text.replace(/['"`]/g, ' ');
 const withComment = (line: string, comment: number) => (comment < 0 ? line : `${line.slice(0, comment)}${commentText(line.slice(comment))}`);
+
+// The heredoc a piece of code starts: a `<<` inside quotes is text, unless a command substitution opens
+// after the quote.
+function heredocStart(code: string): { delimiter: string; tabs: boolean } | null {
+  const heredoc = HEREDOC.exec(code);
+  if (!heredoc) return null;
+  const before = code.slice(0, heredoc.index);
+  const singles = (before.match(/'/g) ?? []).length % 2 === 1;
+  const doubles = (before.match(/(?<!\\)"/g) ?? []).length % 2 === 1;
+  if (singles || (doubles && before.lastIndexOf('$(') < before.lastIndexOf('"'))) return null;
+  return { delimiter: heredoc[3]!, tabs: heredoc[1] === '-' };
+}
 
 function plainText(script: string): string {
   let delimiter = '';
@@ -821,26 +836,15 @@ function plainText(script: string): string {
       else return blanked(line);
       return line;
     }
-    // A line inside a string that spans lines is neither a comment nor a heredoc.
-    if (open) {
-      const after = openQuoteAfter(line, open);
-      open = after.quote;
-      return withComment(line, after.comment);
-    }
-    if (/^\s*#/.test(line)) return commentText(line);
-    const heredoc = HEREDOC.exec(line);
-    if (heredoc) {
-      // A `<<` inside quotes is text, unless a command substitution opens after the quote.
-      const before = line.slice(0, heredoc.index);
-      const singles = (before.match(/'/g) ?? []).length % 2 === 1;
-      const doubles = (before.match(/(?<!\\)"/g) ?? []).length % 2 === 1;
-      if (!singles && (!doubles || before.lastIndexOf('$(') > before.lastIndexOf('"'))) {
-        delimiter = heredoc[3]!;
-        tabs = heredoc[1] === '-';
-      }
-    }
-    const after = openQuoteAfter(line, '');
+    // A line that starts inside a string spanning lines is not a comment; after the string closes, its
+    // code may still start a heredoc.
+    if (!open && /^\s*#/.test(line)) return commentText(line);
+    const after = openQuoteAfter(line, open);
     open = after.quote;
+    if (after.closed >= 0) {
+      const heredoc = heredocStart(line.slice(after.closed, after.comment < 0 ? undefined : after.comment));
+      if (heredoc) ({ delimiter, tabs } = heredoc);
+    }
     return withComment(line, after.comment);
   }).join('\n');
 }
