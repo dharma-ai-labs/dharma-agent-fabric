@@ -355,3 +355,20 @@ test('CLI pins provider-adapters published with the session listing filter', asy
   assert.equal(cli.dependencies[runner.name], runner.version);
   assert.equal(cli.dependencies[vault.name], vault.version);
 });
+
+test('CLI pins evidence-reduction and task-runner published with the excluded-path and exec-rule fixes', async () => {
+  const manifest = async workspace => JSON.parse(await readFile(resolve(sourceRoot, 'packages', workspace, 'package.json'), 'utf8'));
+  const [cli, provider, runner, evidence, vault, lifecycle] = await Promise.all(
+    ['cli', 'provider-adapters', 'task-runner', 'evidence-reduction', 'local-vault', 'lifecycle-adapter'].map(manifest));
+  // evidence-reduction 0.2.52 is on npm without the excluded-path shell forms and the bracket-range fix, and
+  // task-runner 0.1.53 and provider-adapters 0.1.49 without the relayed Codex exec-rule fix. Every package that
+  // pins them moves.
+  const atLeast = (version, floor) => version.localeCompare(floor, undefined, {numeric: true}) >= 0;
+  assert.ok(atLeast(evidence.version, '0.2.53'), `evidence-reduction ${evidence.version} lacks the excluded-path fixes`);
+  assert.ok(atLeast(runner.version, '0.1.54'), `task-runner ${runner.version} lacks the exec-rule fix`);
+  assert.ok(atLeast(provider.version, '0.1.50'), `provider-adapters ${provider.version} lacks the exec-rule fix`);
+  for (const consumer of [cli, runner, evidence]) assert.equal(consumer.dependencies[provider.name], provider.version);
+  for (const consumer of [cli, vault, lifecycle]) assert.equal(consumer.dependencies[evidence.name], evidence.version);
+  assert.equal(cli.dependencies[runner.name], runner.version);
+  assert.equal(cli.dependencies[vault.name], vault.version);
+});
