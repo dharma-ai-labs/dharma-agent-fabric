@@ -1883,6 +1883,12 @@ test('PowerShell double-dash flags and a script piped into cmd count as reading 
   assert.deepEqual(miscounted(["pwsh --command 'Get-Date'", "echo 'dir' | cmd"], 0), []);
 });
 
+test('pwsh -CommandWithArgs and the double-dash switch, value and encoded forms count as reading an excluded path', () => {
+  const encoded = Buffer.from('Get-Content .env', 'utf16le').toString('base64');
+  assert.deepEqual(miscounted(["pwsh -CommandWithArgs 'Get-Content .env'", "pwsh -cwa 'Get-Content $args[0]' .env*",
+    "pwsh --nop 'Get-Content .env'", "pwsh --ep Bypass 'Get-Content .env'", `pwsh --encodedcommand ${encoded}`], 2), []);
+});
+
 test('a value next to brackets or inside a URL is redacted, and metadata of an omitted read is not a value', () => {
   const value = 'Xk9>mP2(vL8q';
   const capsule = excludedPathCapsule('claude', [
