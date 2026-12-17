@@ -1016,13 +1016,15 @@ function shellGlobWords(command: string, depth = 0, dots = false, budget = expan
     // null: a script too long to read, which counts as naming an excluded file.
     let scriptText: string | null | undefined;
     let scriptDots = dots;
+    // pwsh also takes its parameters with two dashes (`--command`, `--c`).
+    const psFlag = (flag: string) => flag.replace(/^--/, '-');
     if (windows) [scriptText, scriptDots] = [windowsScript(text), true];
-    else if (runner === 'ps' && (POWERSHELL_COMMAND.test(previous)
+    else if (runner === 'ps' && (POWERSHELL_COMMAND.test(psFlag(previous))
       // powershell.exe runs a first word that is not an option as -Command.
-      || (!/^[-/]/.test(word) && (previousProgram || POWERSHELL_SWITCH.test(previous)
-        || (!/^[-/]/.test(previous) && POWERSHELL_VALUE.test(matches[index - 2]?.[0] ?? '')))))) {
+      || (!/^[-/]/.test(word) && (previousProgram || POWERSHELL_SWITCH.test(psFlag(previous))
+        || (!/^[-/]/.test(previous) && POWERSHELL_VALUE.test(psFlag(matches[index - 2]?.[0] ?? ''))))))) {
       [scriptText, scriptDots, windows] = [windowsScript(text), true, true];
-    } else if (runner === 'ps' && POWERSHELL_ENCODED.test(previous)) {
+    } else if (runner === 'ps' && POWERSHELL_ENCODED.test(psFlag(previous))) {
       [scriptText, scriptDots] = [windowsScript(Buffer.from(text, 'base64').toString('utf16le')), true];
     } else if (runner === 'cmd' && /^\/\/?[ck]$/i.test(previous)) [scriptText, scriptDots, windows] = [windowsScript(text), true, true];
     else if (cmdJoined) [scriptText, scriptDots, windows] = [windowsScript(shellText(cmdJoined[1]!)), true, true];
@@ -1072,10 +1074,11 @@ function shellGlobWords(command: string, depth = 0, dots = false, budget = expan
     else if (!ASSIGNMENT.test(word)) add(word);
     const kind = programKind(commandName(word));
     if (kind) runner = kind;
-    // A shell, PowerShell or an interpreter in this command reads what echo or printf piped into it.
-    if ((runner === 'sh' || runner === 'ps' || runner === 'interpreter') && piped !== null) {
-      nest(piped, runner === 'ps' || dots);
-      for (const quoted of runner === 'ps' ? windowsQuotedStrings(piped) : quotedStrings(piped)) add(quoted, runner === 'ps');
+    // A shell, PowerShell, cmd or an interpreter in this command reads what echo or printf piped into it.
+    if (runner !== '' && runner !== 'remote' && piped !== null) {
+      const windowsReader = runner === 'ps' || runner === 'cmd';
+      nest(windowsReader ? windowsScript(piped) : piped, windowsReader || dots);
+      for (const quoted of windowsReader ? windowsQuotedStrings(piped) : quotedStrings(piped)) add(quoted, windowsReader);
       piped = null;
     }
   });
