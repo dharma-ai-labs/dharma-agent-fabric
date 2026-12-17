@@ -1863,6 +1863,14 @@ test('a quoted wildcard in a PowerShell tool command counts, since PowerShell ex
   assert.equal(powershellTool('Get-ChildItem "*.ts"'), false);
 });
 
+test('in PowerShell a backslash before a quote does not escape it, so a quoted path ending in one hides nothing after it', () => {
+  const powershellTool = (command: string) => referencesExcludedPath({ type: 'tool_use', name: 'PowerShell', input: { command } },
+    ['**/.env', '**/.env.*']);
+  assert.deepEqual(['Set-Location "C:\\dev\\app\\"; Get-Content ".env*"',
+    'Get-ChildItem -Path "C:\\dev\\app\\" -Filter ".env*" -Force | Get-Content'].filter((command) => !powershellTool(command)), []);
+  assert.deepEqual(miscounted(['powershell -Command "Set-Location \'C:\\dev\\app\\\'; Get-Content \\".env*\\""'], 2), []);
+});
+
 test('a value next to brackets or inside a URL is redacted, and metadata of an omitted read is not a value', () => {
   const value = 'Xk9>mP2(vL8q';
   const capsule = excludedPathCapsule('claude', [
