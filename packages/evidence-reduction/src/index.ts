@@ -322,7 +322,7 @@ function compileExcludePattern(pattern: string): CompiledExclude {
 }
 
 /** Matches a path candidate against the exclude patterns; `glob` asks whether a shell glob could name an excluded path. */
-export type ExcludeMatcher = ((candidate: string) => boolean) & { glob(candidate: string): boolean };
+export type ExcludeMatcher = ((candidate: string) => boolean) & { glob(candidate: string, dots?: boolean): boolean };
 
 const excludeMatchers = new Map<string, ExcludeMatcher>();
 
@@ -385,10 +385,13 @@ function patternTokens(segment: string): GlobToken[] {
 // so, 2 if so with at least one character that the pattern names exactly also named by the glob
 // rather than by a glob star. `.e*` and `server.ke?` name `.env` and `*.key` that way, while `e*`
 // reaches `e.key` only through its star. The search walks both at once; at each step a character is
-// tried from those the two positions name, plus a plain letter and a dot.
-function segmentsIntersect(glob: GlobToken[], pattern: GlobToken[], budget: { states: number }): 0 | 1 | 2 {
-  // A segment that starts with a wildcard never names a dot file, even when the wildcard is empty.
-  const dotless = glob[0]?.wildcard === true;
+// tried from those the two positions name, plus a plain letter and a dot. With `dots`, as in the file
+// globs of find, rg and grep, a wildcard may also match a leading dot.
+function segmentsIntersect(glob: GlobToken[], pattern: GlobToken[], budget: { states: number }, dots = false): 0 | 1 | 2 {
+  // In a shell, a segment that starts with a wildcard never names a dot file, even when the wildcard is empty.
+  const dotless = !dots && glob[0]?.wildcard === true;
+  const first = pattern[0];
+  const leadingDot = first?.kind === 'char' && first.test('.');
   const width = pattern.length + 1;
   const seen = new Set<number>();
   // [glob position, pattern position, flags]: 1 = a character was matched, 2 = one was named by both.
@@ -412,9 +415,12 @@ function segmentsIntersect(glob: GlobToken[], pattern: GlobToken[], budget: { st
     if (!a || !b || (a.kind === 'star' && a.opaque && b.kind !== 'star')) continue;
     // As in a shell, a wildcard does not match a leading dot.
     const fitting = (char: string) => char !== '/' && (a.kind === 'star' || a.test(char)) && (b.kind === 'star' || b.test(char))
-      && (flags & 1 || !(a.wildcard || dotless) || char !== '.');
+      && (flags & 1 || dots || !(a.wildcard || dotless) || char !== '.');
     const fits = (a.kind === 'char' && a.letters.some(fitting)) || (b.kind === 'char' && b.letters.some(fitting)) || PLAIN_LETTERS.some(fitting);
-    const named = a.kind === 'char' && !a.any && b.kind === 'char' && !b.wildcard ? 2 : 0;
+    // Where a leading wildcard may take the leading dot of a pattern such as `.env.*`, a later dot
+    // (`*.ts` against `.env.*`) is matched only because the wildcard took the first one, so it names nothing.
+    const named = a.kind === 'char' && !a.any && b.kind === 'char' && !b.wildcard
+      && (!dots || j === 0 || !leadingDot || !b.test('.')) ? 2 : 0;
     if (fits) pending.push([a.kind === 'star' ? i : i + 1, b.kind === 'star' ? j : j + 1, flags | 1 | named]);
   }
   return found;
@@ -442,7 +448,14 @@ function doubleQuoteEnd(text: string, start: number): number {
 // Where a `$(...)`, `${...}` or `` `...` `` that opens at `start` closes, or -1.
 function expansionEnd(text: string, start: number): number {
   const open = text[start] === '`' ? '`' : text.slice(start, start + 2);
-  if (open === '`') return text.indexOf('`', start + 1);
+  if (open === '`') {
+    // Inside backticks a backslash escapes the next character, so `\`` does not end the span.
+    for (let index = start + 1; index < text.length; index += 1) {
+      if (text[index] === '\\') index += 1;
+      else if (text[index] === '`') return index;
+    }
+    return -1;
+  }
   const close = open === '$(' ? ')' : open === '${' ? '}' : '';
   if (!close) return -1;
   let depth = 0;
@@ -674,7 +687,7 @@ export function excludePathMatcher(excludePaths: readonly string[]): ExcludeMatc
     const segments = candidate.split('/').map((raw) => ({ folded: foldCase(raw), dotLine: DOT_LINE.test(raw) }));
     return compiled.some((matches) => matches(segments, candidate));
   }, {
-    glob(candidate: string) {
+    glob(candidate: string, dots = false) {
       if (representatives.length === 0) return false;
       const budget = { states: 2_000_000 };
       // A Windows path separates with backslashes, which a POSIX shell reads as escapes.
@@ -690,7 +703,7 @@ export function excludePathMatcher(excludePaths: readonly string[]): ExcludeMatc
           const overlaps = (from: number) => {
             let named = false;
             for (let index = 0; index < segments.length; index += 1) {
-              const overlap = segmentsIntersect(parts[from + index]!, segments[index]!, budget);
+              const overlap = segmentsIntersect(parts[from + index]!, segments[index]!, budget, dots);
               if (!overlap) return false;
               if (overlap === 2) named = true;
             }
@@ -706,7 +719,7 @@ export function excludePathMatcher(excludePaths: readonly string[]): ExcludeMatc
           }
           if (unspecific) return false;
           if (parts.length >= segments.length && overlaps(parts.length - segments.length)) return true;
-          return anywhere && segments.length > 1 && segmentsIntersect(parts.at(-1)!, segments.at(-1)!, budget) === 2;
+          return anywhere && segments.length > 1 && segmentsIntersect(parts.at(-1)!, segments.at(-1)!, budget, dots) === 2;
         });
       }));
     },
@@ -749,7 +762,9 @@ function commandSubstitutions(word: string): string[] {
     else if (char === "'" && !quote) quote = "'";
     else if (char === '`' || (char === '$' && word[index + 1] === '(')) {
       const end = expansionEnd(word, index);
-      scripts.push(word.slice(char === '`' ? index + 1 : index + 2, end < 0 ? word.length : end));
+      const inner = word.slice(char === '`' ? index + 1 : index + 2, end < 0 ? word.length : end);
+      // A backtick script is read with its `\``, `\$` and `\\` escapes removed, so a nested one runs.
+      scripts.push(char === '`' ? inner.replace(/\\([`$\\])/g, '$1') : inner);
       if (end < 0) break;
       index = end;
     }
@@ -859,40 +874,223 @@ const shellText = (word: string) => word.replace(/"((?:[^"\\]|\\.)*)"|'([^']*)'|
 
 // Shell words: quoted pieces, escapes, command substitutions (bounded, so an unclosed one costs
 // little) and plain characters, up to a space or an operator.
-const SHELL_WORD = /(?:"(?:[^"\\]|\\.)*"|\$'(?:[^'\\]|\\.)*'|'[^']*'|\\.|\$\((?:[^()\n]|\([^()\n]*\)){0,512}\)|`[^`]*`|[^\s;|&<>()"'\\`])+/g;
+const SHELL_WORD = /(?:"(?:[^"\\]|\\.)*"|\$'(?:[^'\\]|\\.)*'|'[^']*'|\\.|\$\((?:[^()\n]|\([^()\n]*\)){0,512}\)|`(?:[^`\\]|\\.)*`|[^\s;|&<>()"'\\`])+/g;
 
 const ASSIGNMENT = /^(?:[A-Za-z_]\w*(?:\[[^\]]*\])?\+?|--?[\w-]+)=/;
 
 // The words of a shell command that may name a file, with those of the scripts it runs: command
-// substitutions and a script given to a shell with -c.
-function shellGlobWords(command: string, depth = 0): string[] {
-  const found: string[] = [];
-  const nest = (script: string) => {
-    if (depth < 4) for (const word of shellGlobWords(script, depth + 1)) found.push(word);
+// substitutions; a script given to a shell (after a flag holding c, past its other options, on a
+// here-string, or piped from echo or printf), to PowerShell (-Command, -EncodedCommand), to cmd (/C, /K)
+// or to an interpreter (-e); a script held in a variable and run. `dots` marks a glob read by a program
+// whose wildcards match a leading dot: the file globs of find, rg and grep, and PowerShell and cmd.
+interface GlobWord { word: string; dots?: boolean; deep?: boolean }
+
+const SHELLS = /^(?:ba|da|z|k|mk|a|fi|y|tc|c)?sh$/;
+const POWERSHELLS = /^(?:powershell|pwsh)$/;
+const INTERPRETERS = /^(?:node(?:js)?|deno|bun|tsx|ts-node|ruby|perl|php|python[\d.]*)$/;
+// An interpreter flag that takes the script next, alone or last in a cluster (`-e`, `-pe`, `-le`).
+const INTERPRETER_SCRIPT = /^(?:-[A-Za-z]*[eEpr]|--eval|--print)$/;
+const REMOTE = /^(?:ssh|mosh)$/;
+// ssh options that take a value, so the word after them is not the host.
+const REMOTE_VALUE = /^-[bcDEeFIiJLlmOoPpQRSWw]$/;
+// PowerShell switches that take no value, so a word after them may be the script.
+const POWERSHELL_SWITCH = /^[-/](?:noprofile|nop|noninteractive|noni|nologo|noexit|sta|mta)$/i;
+// PowerShell options that take a value; a word after that value may be the script.
+const POWERSHELL_VALUE = /^[-/](?:executionpolicy|exec|ep|ex|windowstyle|win|w|outputformat|of|o|inputformat|if|i|workingdirectory|wd|version|v|configurationname|config|settingsfile)$/i;
+// Options of a shell that take a value, so the word after them is not the script.
+const SHELL_VALUE = /^(?:[-+][A-Za-z]*[oO]|--rcfile|--init-file)$/;
+// The text of the quoted strings in a script, each a word: a name such as `'.env'` in `open('.env', 'r')`.
+// One pass: a quote with no close on its line ends the scan of that line. A backslash escapes a
+// double quote in a POSIX shell, but not in PowerShell or cmd (`"C:\dir\"` closes there).
+function quotedStrings(text: string, backslashEscapes = true): string[] {
+  const strings: string[] = [];
+  for (let index = 0; index < text.length; index += 1) {
+    const quote = text[index]!;
+    if (quote !== "'" && quote !== '"') continue;
+    let end = index + 1;
+    for (; end < text.length && text[end] !== '\n' && text[end] !== quote; end += 1) {
+      if (backslashEscapes && quote === '"' && text[end] === '\\') end += 1;
+    }
+    if (text[end] === quote) {
+      if (end > index + 1) strings.push(text.slice(index + 1, end));
+      index = end;
+    } else {
+      const line = text.indexOf('\n', index);
+      if (line < 0) break;
+      index = line;
+    }
+  }
+  return strings;
+}
+
+// A Windows script is read both ways, since a backslash before a quote may or may not escape it there.
+const windowsQuotedStrings = (text: string) => [...quotedStrings(text), ...quotedStrings(text, false)];
+const DECLARATIONS = /^(?:export|declare|local|readonly|typeset)$/;
+// -Command and its short forms, and -CommandWithArgs (pwsh 7.4), whose script takes the later words as $args.
+const POWERSHELL_COMMAND = /^[-/](?:c|co|com|comm|comma|comman|command|commandwithargs|cwa)$/i;
+const POWERSHELL_ENCODED = /^[-/]e(?:c|n|nc|nco|ncod|ncode|ncoded|ncodedc|ncodedco|ncodedcom|ncodedcomm|ncodedcomma|ncodedcomman|ncodedcommand)?$/i;
+// A program's name: the last part of its path, quotes removed (a Windows path keeps its backslashes).
+const commandName = (word: string) => (word.replace(/["']/g, '').split(/[\\/]/).pop() ?? '').toLowerCase().replace(/\.exe$/, '');
+const programKind = (name: string) => (SHELLS.test(name) ? 'sh' : POWERSHELLS.test(name) ? 'ps' : name === 'cmd' ? 'cmd'
+  : INTERPRETERS.test(name) ? 'interpreter' : REMOTE.test(name) ? 'remote' : '');
+// PowerShell blocks are words of the script.
+const windowsScript = (text: string) => text.replace(/[{}]/g, ' ');
+
+// Text a command may produce from its variables and scripts, shared by all its nested scripts.
+const expansionBudget = (command: string) => ({ bytes: Math.max(262_144, 4 * command.length) });
+
+function shellGlobWords(command: string, depth = 0, dots = false, budget = expansionBudget(command)): GlobWord[] {
+  const found: GlobWord[] = [];
+  const add = (word: string, toolDots = false) => found.push(toolDots || dots ? { word, dots: true } : { word });
+  // Past the reading limit, or past the text budget, a script is not read, so it counts as naming an
+  // excluded file.
+  const spend = (bytes: number) => (budget.bytes -= bytes) >= 0;
+  const nest = (script: string, scriptDots = dots) => {
+    if (depth >= 4 || !spend(script.length)) found.push({ word: script.slice(0, 64), deep: true });
+    else for (const word of shellGlobWords(script, depth + 1, scriptDots, budget)) found.push(word);
   };
   // A backslash before a line break joins the lines.
   const script = plainText(command.replace(/\\\r?\n/g, ''));
   const matches = [...script.matchAll(SHELL_WORD)];
+  // Values assigned in this command line, so that a later `$NAME` stands for its glob or script.
+  const variables = new Map<string, string>();
+  // An expansion past this size is not read; it counts as naming an excluded file.
+  const expansionLimit = Math.max(65_536, 2 * command.length);
+  const VARIABLE = /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g;
+  const expand = (text: string): string | undefined => {
+    let size = text.length;
+    for (const match of text.matchAll(VARIABLE)) {
+      size += (variables.get(match[1] ?? match[2]!)?.length ?? match[0].length) - match[0].length;
+      if (size > expansionLimit) return undefined;
+    }
+    return text.replace(VARIABLE, (whole, braced: string | undefined, plain: string | undefined) => variables.get(braced ?? plain!) ?? whole);
+  };
+  let name = '';
+  let args: string[] = [];
+  let atCommand = true;
+  // The program a command runs, past wrappers such as env, sudo or timeout: the last shell,
+  // PowerShell, cmd or interpreter named in it.
+  let runner = '';
+  // What echo or printf wrote into a pipe, until a shell in this command reads it.
+  let piped: string | null = null;
+  // A shell script flag was seen; the next word that is not an option is the script.
+  let pending = false;
+  // Past PowerShell's -Command or cmd's /C, every word is part of the script.
+  let windows = false;
+  // ssh: the host has been seen, so every later word is part of the remote command.
+  let remoteHost = false;
   matches.forEach((match, index) => {
     const word = match[0];
     const before = matches[index - 1];
     const previous = before?.[0] ?? '';
+    const gap = before ? script.slice(before.index + previous.length, match.index) : '';
     // The first word of a command, after an operator or a line break, runs what it holds.
-    const commandWord = !before || /[;&|()\n]/.test(script.slice(before.index + previous.length, match.index));
+    const commandWord = !before || /[;&|()\n]/.test(gap);
+    if (commandWord) {
+      // printf and echo -e turn `\n` and `\t` into whitespace.
+      piped = before !== undefined && /(?:^|[^|])\|(?!\|)/.test(gap) && /^(?:echo|printf)$/.test(name)
+        ? args.join(' ').replace(/\\[ntr]/g, ' ') : null;
+      name = '';
+      args = [];
+      atCommand = true;
+      runner = '';
+      pending = false;
+      windows = false;
+      remoteHost = false;
+    }
+    const text = shellText(word);
+    const assignment = /^([A-Za-z_]\w*)=([\s\S]*)$/.exec(word);
+    const program = atCommand && !assignment;
+    if (assignment && (atCommand || DECLARATIONS.test(name))) variables.set(assignment[1]!, shellText(assignment[2]!));
+    else if (atCommand) {
+      name = commandName(word);
+      atCommand = false;
+    } else args.push(text);
     const option = /^(--[\w-]+)=([\s\S]*)$/.exec(word);
     const runsOutput = commandWord || /^(?:-\w*c|eval|exec|source|\.)$/.test(previous);
     for (const inner of commandSubstitutions(word)) if (runsOutput || !quotedCatHeredoc(inner)) nest(inner);
-    // A script after -c is read as a command line; the word itself is still a word.
-    if (/^-\w*c$/.test(previous)) {
-      nest(shellText(word));
-      if (!ASSIGNMENT.test(word)) found.push(word);
+    const variable = /^\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))$/.exec(word);
+    const held = variable ? variables.get(variable[1] ?? variable[2]!) : undefined;
+    // cmd from Git Bash is called with `//c`, which the shell does not turn into a path.
+    const cmdJoined = runner === 'cmd' ? /^\/\/?[ck](.+)$/i.exec(word) : null;
+    const previousProgram = runner !== '' && before !== undefined && programKind(commandName(previous)) === runner;
+    // null: a script too long to read, which counts as naming an excluded file.
+    let scriptText: string | null | undefined;
+    let scriptDots = dots;
+    // pwsh also takes its parameters with two dashes (`--command`, `--c`).
+    const psFlag = (flag: string) => flag.replace(/^--/, '-');
+    if (windows) [scriptText, scriptDots] = [windowsScript(text), true];
+    else if (runner === 'ps' && (POWERSHELL_COMMAND.test(psFlag(previous))
+      // powershell.exe runs a first word that is not an option as -Command.
+      || (!/^[-/]/.test(word) && (previousProgram || POWERSHELL_SWITCH.test(psFlag(previous))
+        || (!/^[-/]/.test(previous) && POWERSHELL_VALUE.test(psFlag(matches[index - 2]?.[0] ?? ''))))))) {
+      [scriptText, scriptDots, windows] = [windowsScript(text), true, true];
+    } else if (runner === 'ps' && POWERSHELL_ENCODED.test(psFlag(previous))) {
+      [scriptText, scriptDots] = [windowsScript(Buffer.from(text, 'base64').toString('utf16le')), true];
+    } else if (runner === 'cmd' && /^\/\/?[ck]$/i.test(previous)) [scriptText, scriptDots, windows] = [windowsScript(text), true, true];
+    else if (cmdJoined) [scriptText, scriptDots, windows] = [windowsScript(shellText(cmdJoined[1]!)), true, true];
+    else if (option && /^--(?:command|eval|print)$/.test(option[1]!)) scriptText = shellText(option[2]!);
+    else if (previous === '--command') scriptText = text;
+    else if (pending && !/^[-+]/.test(word) && !SHELL_VALUE.test(previous) && !GLOB_OPTIONS.test(previous)) {
+      scriptText = expand(text) ?? null;
+      pending = false;
+    } else if ((runner === 'sh' || runner === 'ps' || runner === 'interpreter') && /<<<\s*$/.test(gap)) {
+      [scriptText, scriptDots] = [runner === 'ps' ? windowsScript(text) : expand(text) ?? null, runner === 'ps' || dots];
+    } else if (runner === 'interpreter' && INTERPRETER_SCRIPT.test(previous)) scriptText = text;
+    else if (previous === 'eval' || (program && held !== undefined)) scriptText = expand(held ?? text) ?? null;
+    if ((runner === 'sh' && /^-[A-Za-z]*c[A-Za-z]*$/.test(word)) || /^-\w*c$/.test(word)) pending = true;
+    // ssh's host is its first word that is not an option or an option's value.
+    if (runner === 'remote' && !remoteHost && !/^-/.test(word) && !REMOTE_VALUE.test(previous)) {
+      remoteHost = true;
+      // The words after the host form one command line, run by the remote shell.
+      const rest: string[] = [];
+      for (let next = index + 1; next < matches.length; next += 1) {
+        const prior = matches[next - 1]!;
+        if (/[;&|()\n]/.test(script.slice(prior.index + prior[0].length, matches[next]!.index))) break;
+        rest.push(shellText(matches[next]![0]));
+      }
+      // Some wrappers (gh codespace ssh, minikube ssh) name the host themselves, so the word taken as
+      // the host may be the command: it is read as a script of its own, apart from the rest.
+      nest(text);
+      if (rest.length) nest(rest.join(' '));
     }
-    else if (GLOB_OPTIONS.test(previous)) found.push(unquote(word));
-    else if (option && GLOB_OPTIONS.test(option[1]!)) found.push(unquote(option[2]!));
+    // A script given to a program is read as a command line, with the text of each quoted string in it
+    // as a word; the word itself is still a word.
+    if (scriptText === null) found.push({ word, deep: true });
+    else if (scriptText !== undefined) {
+      nest(scriptText, scriptDots);
+      const quotedTexts = scriptDots ? windowsQuotedStrings(scriptText) : quotedStrings(scriptText);
+      for (const quoted of quotedTexts) add(quoted, scriptDots);
+      if (!ASSIGNMENT.test(word)) add(word, scriptDots);
+    }
+    else if (GLOB_OPTIONS.test(previous)) add(unquote(word), true);
+    else if (option && GLOB_OPTIONS.test(option[1]!)) add(unquote(option[2]!), true);
+    // An unquoted variable holding an assigned glob expands to it.
+    else if (held !== undefined) {
+      if (!spend(held.length)) found.push({ word, deep: true });
+      // Unquoted, the value splits into words.
+      else for (const part of held.split(/\s+/)) if (part) add(part);
+    }
     // An assignment or an option value is not expanded as a glob.
-    else if (!ASSIGNMENT.test(word)) found.push(word);
+    else if (!ASSIGNMENT.test(word)) add(word);
+    const kind = programKind(commandName(word));
+    if (kind) runner = kind;
+    // A shell, PowerShell, cmd or an interpreter in this command reads what echo or printf piped into it.
+    if (runner !== '' && runner !== 'remote' && piped !== null) {
+      const windowsReader = runner === 'ps' || runner === 'cmd';
+      nest(windowsReader ? windowsScript(piped) : piped, windowsReader || dots);
+      for (const quoted of windowsReader ? windowsQuotedStrings(piped) : quotedStrings(piped)) add(quoted, windowsReader);
+      piped = null;
+    }
   });
   return found;
+}
+
+// Whether a command line could name an excluded path. A script too long or too deep to read counts
+// before any glob work. `dots`: the command is PowerShell, whose wildcards match a leading dot.
+function commandNamesExcluded(command: string, excluded: ExcludeMatcher, dots = false): boolean {
+  const words = shellGlobWords(command, 0, dots);
+  return words.some(({ deep }) => deep) || words.some(({ word, dots: wordDots }) => excluded.glob(word, wordDots));
 }
 
 function referencesExcludedCandidate(value: unknown, excluded: ExcludeMatcher, key: string, depth: number): boolean {
@@ -900,8 +1098,8 @@ function referencesExcludedCandidate(value: unknown, excluded: ExcludeMatcher, k
   if (typeof value === 'string') {
     // A shell command, or a tool's file glob, that could name an excluded path counts as naming it.
     const field = normalizedFieldName(key);
-    if (/(?:^|_)(?:command|cmd|chars)(?:$|_)/.test(field) && shellGlobWords(value).some((word) => excluded.glob(word))) return true;
-    if (/^(?:glob|include)$/.test(field) && /[*?[{]/.test(value) && excluded.glob(value.replace(/^\.\//, ''))) return true;
+    if (/(?:^|_)(?:command|cmd|chars)(?:$|_)/.test(field) && commandNamesExcluded(value, excluded)) return true;
+    if (/^(?:glob|include)$/.test(field) && /[*?[{]/.test(value) && excluded.glob(value.replace(/^\.\//, ''), true)) return true;
     if (/^[\[{]/.test(value.trim())) {
       let parsed: unknown;
       try { parsed = JSON.parse(value); } catch {}
@@ -925,7 +1123,15 @@ function referencesExcludedCandidate(value: unknown, excluded: ExcludeMatcher, k
   }
   if (Array.isArray(value)) return value.some((item) => referencesExcludedCandidate(item, excluded, key, depth + 1));
   if (value && typeof value === 'object') {
-    return Object.entries(value as Record<string, unknown>)
+    const record = value as Record<string, unknown>;
+    const input = record.input as Record<string, unknown> | undefined;
+    // The PowerShell tool runs its command in PowerShell, which expands wildcards inside quotes too.
+    if (typeof record.name === 'string' && /^powershell$/i.test(record.name) && input && typeof input === 'object'
+      && typeof input.command === 'string') {
+      const script = windowsScript(input.command);
+      if (commandNamesExcluded(script, excluded, true) || windowsQuotedStrings(script).some((text) => excluded.glob(text, true))) return true;
+    }
+    return Object.entries(record)
       .some(([childKey, child]) => {
         const normalizedChildKey = childKey.replaceAll('\\', '/').replace(/^\.?\/+/, '');
         return excluded(normalizedChildKey) || referencesExcludedCandidate(child, excluded, childKey, depth + 1);
