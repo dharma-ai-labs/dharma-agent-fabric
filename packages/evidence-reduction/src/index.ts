@@ -898,7 +898,7 @@ const POWERSHELL_SWITCH = /^[-/](?:noprofile|nop|noninteractive|noni|nologo|noex
 // PowerShell options that take a value; a word after that value may be the script.
 const POWERSHELL_VALUE = /^[-/](?:executionpolicy|exec|ep|ex|windowstyle|win|w|outputformat|of|o|inputformat|if|i|workingdirectory|wd|version|v|configurationname|config|settingsfile)$/i;
 // Options of a shell that take a value, so the word after them is not the script.
-const SHELL_VALUE = /^(?:[-+][oO]|--rcfile|--init-file)$/;
+const SHELL_VALUE = /^(?:[-+][A-Za-z]*[oO]|--rcfile|--init-file)$/;
 // The text of the quoted strings in a script, each a word: a name such as `'.env'` in `open('.env', 'r')`.
 // One pass: a quote with no close on its line ends the scan of that line.
 function quotedStrings(text: string): string[] {
@@ -1042,7 +1042,9 @@ function shellGlobWords(command: string, depth = 0, dots = false, budget = expan
         if (/[;&|()\n]/.test(script.slice(prior.index + prior[0].length, matches[next]!.index))) break;
         rest.push(shellText(matches[next]![0]));
       }
-      if (rest.length) nest(rest.join(' '));
+      // Some wrappers (gh codespace ssh, minikube ssh) name the host themselves, so the word taken as
+      // the host may be the command; it is read with the rest.
+      nest([text, ...rest].join(' '));
     }
     // A script given to a program is read as a command line, with the text of each quoted string in it
     // as a word; the word itself is still a word.
@@ -1074,16 +1076,19 @@ function shellGlobWords(command: string, depth = 0, dots = false, budget = expan
   return found;
 }
 
+// Whether a command line could name an excluded path. A script too long or too deep to read counts
+// before any glob work. `dots`: the command is PowerShell, whose wildcards match a leading dot.
+function commandNamesExcluded(command: string, excluded: ExcludeMatcher, dots = false): boolean {
+  const words = shellGlobWords(command, 0, dots);
+  return words.some(({ deep }) => deep) || words.some(({ word, dots: wordDots }) => excluded.glob(word, wordDots));
+}
+
 function referencesExcludedCandidate(value: unknown, excluded: ExcludeMatcher, key: string, depth: number): boolean {
   if (depth > 64) return true;
   if (typeof value === 'string') {
     // A shell command, or a tool's file glob, that could name an excluded path counts as naming it.
     const field = normalizedFieldName(key);
-    if (/(?:^|_)(?:command|cmd|chars)(?:$|_)/.test(field)) {
-      const words = shellGlobWords(value);
-      // A script too long or too deep to read counts before any glob work.
-      if (words.some(({ deep }) => deep) || words.some(({ word, dots }) => excluded.glob(word, dots))) return true;
-    }
+    if (/(?:^|_)(?:command|cmd|chars)(?:$|_)/.test(field) && commandNamesExcluded(value, excluded)) return true;
     if (/^(?:glob|include)$/.test(field) && /[*?[{]/.test(value) && excluded.glob(value.replace(/^\.\//, ''), true)) return true;
     if (/^[\[{]/.test(value.trim())) {
       let parsed: unknown;
@@ -1108,7 +1113,12 @@ function referencesExcludedCandidate(value: unknown, excluded: ExcludeMatcher, k
   }
   if (Array.isArray(value)) return value.some((item) => referencesExcludedCandidate(item, excluded, key, depth + 1));
   if (value && typeof value === 'object') {
-    return Object.entries(value as Record<string, unknown>)
+    const record = value as Record<string, unknown>;
+    const input = record.input as Record<string, unknown> | undefined;
+    // The PowerShell tool runs its command in PowerShell.
+    if (typeof record.name === 'string' && /^powershell$/i.test(record.name) && input && typeof input === 'object'
+      && typeof input.command === 'string' && commandNamesExcluded(input.command, excluded, true)) return true;
+    return Object.entries(record)
       .some(([childKey, child]) => {
         const normalizedChildKey = childKey.replaceAll('\\', '/').replace(/^\.?\/+/, '');
         return excluded(normalizedChildKey) || referencesExcludedCandidate(child, excluded, childKey, depth + 1);
