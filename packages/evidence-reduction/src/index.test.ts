@@ -1809,6 +1809,31 @@ test('a script expanded from variables stays bounded and counts as reading an ex
   assert.ok(Date.now() - started < 5000, `took ${Date.now() - started} ms`);
 });
 
+test('interpreter flag clusters, PowerShell options with values, ssh commands, stdin scripts and multi-name variables count as reading an excluded path', () => {
+  assert.deepEqual(miscounted([
+    `node -pe "require('fs').readFileSync('.env','utf8')"`, `perl -le 'open F,".env"; print <F>'`,
+    `npx tsx -e "require('fs').readFileSync('.env')"`, `ts-node -e "require('fs').readFileSync('.env')"`,
+    'powershell -NoProfile -ExecutionPolicy Bypass "Get-Content .env"', 'powershell -WindowStyle Hidden "Get-Content .env"',
+    "ssh host grep -r --include '*env' KEY .", "printf 'cat .env\\n' | bash", `python3 <<< "print(open('.env').read())"`,
+    "F='.env .env.local'; cat $F",
+  ], 2), []);
+  assert.deepEqual(miscounted(['powershell -ExecutionPolicy Bypass "Get-Date"', "ssh host grep -r --include '*.ts' KEY .",
+    "printf 'ls\\n' | bash", "F='a.ts b.ts'; cat $F"], 0), []);
+});
+
+test('the work for one command stays bounded however its variables and quotes repeat', { timeout: 30000 }, () => {
+  for (const [command, expected] of [
+    [`A=${'x'.repeat(30000)}; cat${' $A'.repeat(30000)}`, 2],
+    [`A=${'x'.repeat(30000)};${' eval $A;'.repeat(5000)}`, 2],
+    [`bash -c '"${'\\"'.repeat(100000)}'`, undefined],
+  ] as const) {
+    const started = Date.now();
+    const counted = linkedCommandCapsule(command);
+    if (expected !== undefined) assert.equal(counted, expected);
+    assert.ok(Date.now() - started < 5000, `took ${Date.now() - started} ms`);
+  }
+});
+
 test('a value next to brackets or inside a URL is redacted, and metadata of an omitted read is not a value', () => {
   const value = 'Xk9>mP2(vL8q';
   const capsule = excludedPathCapsule('claude', [
