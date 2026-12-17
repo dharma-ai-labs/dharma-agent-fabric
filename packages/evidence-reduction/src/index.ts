@@ -922,6 +922,9 @@ function quotedStrings(text: string, backslashEscapes = true): string[] {
   }
   return strings;
 }
+
+// A Windows script is read both ways, since a backslash before a quote may or may not escape it there.
+const windowsQuotedStrings = (text: string) => [...quotedStrings(text), ...quotedStrings(text, false)];
 const DECLARATIONS = /^(?:export|declare|local|readonly|typeset)$/;
 const POWERSHELL_COMMAND = /^[-/](?:c|co|com|comm|comma|comman|command)$/i;
 const POWERSHELL_ENCODED = /^[-/]e(?:c|n|nc|nco|ncod|ncode|ncoded|ncodedc|ncodedco|ncodedcom|ncodedcomm|ncodedcomma|ncodedcomman|ncodedcommand)?$/i;
@@ -1053,8 +1056,7 @@ function shellGlobWords(command: string, depth = 0, dots = false, budget = expan
     if (scriptText === null) found.push({ word, deep: true });
     else if (scriptText !== undefined) {
       nest(scriptText, scriptDots);
-      // A Windows script is read both ways, since a backslash before a quote may or may not escape it.
-      const quotedTexts = scriptDots ? [...quotedStrings(scriptText), ...quotedStrings(scriptText, false)] : quotedStrings(scriptText);
+      const quotedTexts = scriptDots ? windowsQuotedStrings(scriptText) : quotedStrings(scriptText);
       for (const quoted of quotedTexts) add(quoted, scriptDots);
       if (!ASSIGNMENT.test(word)) add(word, scriptDots);
     }
@@ -1073,7 +1075,7 @@ function shellGlobWords(command: string, depth = 0, dots = false, budget = expan
     // A shell, PowerShell or an interpreter in this command reads what echo or printf piped into it.
     if ((runner === 'sh' || runner === 'ps' || runner === 'interpreter') && piped !== null) {
       nest(piped, runner === 'ps' || dots);
-      for (const quoted of quotedStrings(piped)) add(quoted, runner === 'ps');
+      for (const quoted of runner === 'ps' ? windowsQuotedStrings(piped) : quotedStrings(piped)) add(quoted, runner === 'ps');
       piped = null;
     }
   });
@@ -1123,8 +1125,7 @@ function referencesExcludedCandidate(value: unknown, excluded: ExcludeMatcher, k
     if (typeof record.name === 'string' && /^powershell$/i.test(record.name) && input && typeof input === 'object'
       && typeof input.command === 'string') {
       const script = windowsScript(input.command);
-      const quoted = [...quotedStrings(script), ...quotedStrings(script, false)];
-      if (commandNamesExcluded(script, excluded, true) || quoted.some((text) => excluded.glob(text, true))) return true;
+      if (commandNamesExcluded(script, excluded, true) || windowsQuotedStrings(script).some((text) => excluded.glob(text, true))) return true;
     }
     return Object.entries(record)
       .some(([childKey, child]) => {
