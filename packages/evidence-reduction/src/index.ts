@@ -1116,9 +1116,12 @@ function referencesExcludedCandidate(value: unknown, excluded: ExcludeMatcher, k
   if (value && typeof value === 'object') {
     const record = value as Record<string, unknown>;
     const input = record.input as Record<string, unknown> | undefined;
-    // The PowerShell tool runs its command in PowerShell.
+    // The PowerShell tool runs its command in PowerShell, which expands wildcards inside quotes too.
     if (typeof record.name === 'string' && /^powershell$/i.test(record.name) && input && typeof input === 'object'
-      && typeof input.command === 'string' && commandNamesExcluded(windowsScript(input.command), excluded, true)) return true;
+      && typeof input.command === 'string') {
+      const script = windowsScript(input.command);
+      if (commandNamesExcluded(script, excluded, true) || quotedStrings(script).some((text) => excluded.glob(text, true))) return true;
+    }
     return Object.entries(record)
       .some(([childKey, child]) => {
         const normalizedChildKey = childKey.replaceAll('\\', '/').replace(/^\.?\/+/, '');
