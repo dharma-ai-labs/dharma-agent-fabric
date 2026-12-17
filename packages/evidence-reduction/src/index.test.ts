@@ -1729,6 +1729,166 @@ test('quoted globs given to search tools and shell scripts count as reads; other
   }
 });
 
+// Each list is checked whole, so a failure names every command that is missed, not only the first.
+const linkedCommandCapsule = (command: string) => excludedPathCapsule('claude', [
+  { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+    { type: 'tool_use', id: 'toolu_cmd', name: 'Bash', input: { command } }] } } },
+  { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+    { type: 'tool_result', tool_use_id: 'toolu_cmd', content: 'COMMAND-OUTPUT-MARKER' }] } } },
+]).redactionReceipt.excludedPaths;
+const miscounted = (commands: string[], expected: number) => commands.filter((command) => linkedCommandCapsule(command) !== expected);
+
+test('a script given to a shell other than as a quoted word after -c counts as reading an excluded path', () => {
+  assert.deepEqual(miscounted(['powershell -Command "Get-Content .env"', "pwsh -Command 'Get-Content .env'",
+    'cmd.exe /C "type .env"', "bash <<< 'cat .env'", "echo 'cat .env' | sh", "printf 'cat .env' | bash",
+    "bash -ce 'cat .env'", "bash -c -- 'cat .env'"], 2), []);
+  assert.deepEqual(miscounted(['powershell -Command "Get-Date"', 'cmd.exe /C "dir"', "bash <<< 'ls'", "echo 'ls' | sh",
+    "bash -ce 'ls'", "echo 'cat .env'"], 0), [], 'scripts that name no excluded file, and text that is not run');
+});
+
+test('a command substitution behind an escaped backtick, or a glob held in a variable, counts as reading an excluded path', () => {
+  assert.deepEqual(miscounted(['echo `cat \\`printf .env\\``', 'F=.e*; cat $F'], 2), []);
+  assert.deepEqual(miscounted(['echo `date \\`printf x\\``', 'F=*.md; cat $F'], 0), []);
+});
+
+test('a leading wildcard in a file glob given to find, rg or grep can name a dot file', () => {
+  // Unlike a shell, these tools let a leading `*` match a leading dot.
+  assert.deepEqual(miscounted(["find . -name '*env*'", "rg --glob '*env' KEY", "rg -g '*.env*' KEY",
+    "grep -r --include='*env' KEY .", "find . -name '.e*'"], 2), []);
+  // A shell glob keeps the shell's rule, and tool globs that cannot name an excluded file stay out.
+  assert.deepEqual(miscounted(["find . -name '*.ts'", "rg -g '*.md' KEY", "grep -r --include='*.md' KEY .",
+    'ls *env', 'cat *.env*'], 0), []);
+  assert.equal(excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_grep', name: 'Grep', input: { pattern: 'KEY', glob: '*env', output_mode: 'content' } }] } } },
+  ]).redactionReceipt.excludedPaths, 1, 'the search tool glob follows the same rule');
+});
+
+test('a script for PowerShell, cmd or an interpreter, behind a wrapper command, or held in a variable counts as reading an excluded path', () => {
+  const encoded = Buffer.from('Get-Content .env', 'utf16le').toString('base64');
+  assert.deepEqual(miscounted([
+    // PowerShell and cmd wildcards match dot files, and their scripts may follow the flag without a space or in braces.
+    'powershell -Command "Get-Content *.env*"', 'cmd /c "type *env"', 'powershell -Command Get-Content *env',
+    'C:\\Windows\\System32\\cmd.exe /c "type .env"', 'cmd /c"type .env"', 'powershell -Command "& {Get-Content .env}"',
+    `powershell -EncodedCommand ${encoded}`, `pwsh -enc ${encoded}`,
+    // A shell reached through env, sudo or timeout, or given options after its script flag.
+    "env bash -ce 'cat .env'", "sudo sh -ce 'cat .env'", 'timeout 60 pwsh -Command "Get-Content .env"',
+    "echo 'cat .env' | sudo sh", "bash -c -x 'cat .env'",
+    // Interpreter one-liners.
+    `node -e "require('fs').readFileSync('.env')"`, `ruby -e 'File.read(".env")'`, `perl -e 'open F, ".env"'`, `php -r 'readfile(".env");'`,
+    // A glob set by a declaration builtin, and a script held in a variable.
+    'export F=.e*; cat $F', "CMD='cat .env'; eval $CMD", `CMD='cat .env'; bash -c "$CMD"`,
+    // A script nested past the reading limit counts.
+    'echo $(echo $(echo $(echo $(echo $(cat .env)))))',
+  ], 2), []);
+  assert.deepEqual(miscounted(['powershell -Command "Get-ChildItem *.ts"', 'cmd /c "dir *.md"', "sudo sh -ce 'ls'",
+    'node -e "console.log(1)"', 'export F=*.md; cat $F', "CMD='ls'; eval $CMD", 'grep --include=*.ts -r todo src'], 0), []);
+});
+
+test('a quoted name in an interpreter script, a remote or Windows command, or a script piped to an interpreter counts as reading an excluded path', () => {
+  assert.deepEqual(miscounted([
+    `node -e "console.log(require('fs').readFileSync('.env','utf8'))"`, `python3 -c "print(open('.env', 'r').read())"`,
+    `node -e "require('dotenv').config({path:'.env'})"`, `node --eval="require('fs').readFileSync('.env')"`,
+    'cmd //c "type .env"', 'cmd.exe //C "type .env"', 'powershell "Get-Content .env"', 'powershell -NoProfile "Get-Content .env"',
+    "ssh host 'cd /srv/app && cat .env'", "gcloud compute ssh vm --command='cat .env'",
+    `echo "require('fs').readFileSync('.env')" | node`, "bash -c -o pipefail 'cat .env'",
+  ], 2), []);
+  assert.deepEqual(miscounted(["ssh host 'ls'", 'powershell "Get-Date"', 'cmd //c "dir"', "bash -c -o pipefail 'ls'",
+    "rg -g '*.ts' KEY", 'node -e "console.log(\'utf8\')"'], 0), []);
+});
+
+test('a tool glob of any extension can name an excluded extension, and a dot reached through a wildcard names nothing', () => {
+  assert.equal(excludePathMatcher(['**/*.key']).glob('*.*', true), true);
+  assert.equal(excludePathMatcher(['**/.env.*']).glob('*.ts', true), false);
+});
+
+test('a script expanded from variables stays bounded and counts as reading an excluded path once too long', () => {
+  const command = `A=${'x'.repeat(40000)}; eval ${'$A'.repeat(20000)}`;
+  const started = Date.now();
+  assert.equal(linkedCommandCapsule(command), 2);
+  assert.ok(Date.now() - started < 5000, `took ${Date.now() - started} ms`);
+});
+
+test('interpreter flag clusters, PowerShell options with values, ssh commands, stdin scripts and multi-name variables count as reading an excluded path', () => {
+  assert.deepEqual(miscounted([
+    `node -pe "require('fs').readFileSync('.env','utf8')"`, `perl -le 'open F,".env"; print <F>'`,
+    `npx tsx -e "require('fs').readFileSync('.env')"`, `ts-node -e "require('fs').readFileSync('.env')"`,
+    'powershell -NoProfile -ExecutionPolicy Bypass "Get-Content .env"', 'powershell -WindowStyle Hidden "Get-Content .env"',
+    "ssh host grep -r --include '*env' KEY .", "printf 'cat .env\\n' | bash", `python3 <<< "print(open('.env').read())"`,
+    "F='.env .env.local'; cat $F",
+  ], 2), []);
+  assert.deepEqual(miscounted(['powershell -ExecutionPolicy Bypass "Get-Date"', "ssh host grep -r --include '*.ts' KEY .",
+    "printf 'ls\\n' | bash", "F='a.ts b.ts'; cat $F"], 0), []);
+});
+
+test('the work for one command stays bounded however its variables and quotes repeat', { timeout: 30000 }, () => {
+  for (const [command, expected] of [
+    [`A=${'x'.repeat(30000)}; cat${' $A'.repeat(30000)}`, 2],
+    [`A=${'x'.repeat(30000)};${' eval $A;'.repeat(5000)}`, 2],
+    [`bash -c '"${'\\"'.repeat(100000)}'`, undefined],
+  ] as const) {
+    const started = Date.now();
+    const counted = linkedCommandCapsule(command);
+    if (expected !== undefined) assert.equal(counted, expected);
+    assert.ok(Date.now() - started < 5000, `took ${Date.now() - started} ms`);
+  }
+});
+
+test('an ssh command that names its own host, a clustered -o and the PowerShell tool count as reading an excluded path', () => {
+  assert.deepEqual(miscounted(["gh codespace ssh -c cs -- 'cat .env'", "minikube ssh 'cat /app/.env'",
+    "bash -ceo pipefail 'cat .env'", "bash -co pipefail 'cat .env'"], 2), []);
+  assert.deepEqual(miscounted(["gh codespace ssh -- 'ls'", "bash -ceo pipefail 'ls'"], 0), []);
+  const powershellTool = (command: string) => excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_ps', name: 'PowerShell', input: { command } }] } } },
+  ]).redactionReceipt.excludedPaths;
+  // The PowerShell tool's wildcards match a leading dot.
+  assert.equal(powershellTool('Get-Content *.env*'), 1);
+  assert.equal(powershellTool('Select-String -Path *env* -Pattern KEY'), 1);
+  assert.equal(powershellTool('Get-ChildItem *.ts'), 0);
+});
+
+test('an ssh remote command keeps its own command line, and a PowerShell tool block next to a glob counts', () => {
+  assert.deepEqual(miscounted(["ssh host 'F=.env; cat $F'", "ssh host 'export F=.env; cat $F'",
+    `ssh host 'echo "cat .env" | bash'`, `ssh host 'S="cat .env"; $S'`], 2), []);
+  assert.equal(referencesExcludedPath({ type: 'tool_use', name: 'PowerShell', input: { command: '1..2 | % {Get-Content .env*}' } },
+    ['**/.env']), true);
+});
+
+test('a quoted wildcard in a PowerShell tool command counts, since PowerShell expands it', () => {
+  const powershellTool = (command: string) => referencesExcludedPath({ type: 'tool_use', name: 'PowerShell', input: { command } },
+    ['**/.env', '**/.env.*']);
+  assert.deepEqual(['Get-Content ".env*"', "Select-String -Path '*.env*' -Pattern KEY", '$f = ".env*"; Get-Content $f']
+    .filter((command) => !powershellTool(command)), []);
+  assert.equal(powershellTool('Get-ChildItem "*.ts"'), false);
+});
+
+test('in PowerShell a backslash before a quote does not escape it, so a quoted path ending in one hides nothing after it', () => {
+  const powershellTool = (command: string) => referencesExcludedPath({ type: 'tool_use', name: 'PowerShell', input: { command } },
+    ['**/.env', '**/.env.*']);
+  assert.deepEqual(['Set-Location "C:\\dev\\app\\"; Get-Content ".env*"',
+    'Get-ChildItem -Path "C:\\dev\\app\\" -Filter ".env*" -Force | Get-Content'].filter((command) => !powershellTool(command)), []);
+  assert.deepEqual(miscounted(['powershell -Command "Set-Location \'C:\\dev\\app\\\'; Get-Content \\".env*\\""'], 2), []);
+});
+
+test('a PowerShell script piped from echo or printf reads quotes as PowerShell does', () => {
+  assert.deepEqual(miscounted([`echo 'Set-Location "C:\\dev\\app\\"; Get-Content ".env*"' | powershell -Command -`,
+    `printf 'Set-Location "C:\\dev\\app\\"; Get-Content ".env*"' | pwsh -`], 2), []);
+});
+
+test('PowerShell double-dash flags and a script piped into cmd count as reading an excluded path', () => {
+  assert.deepEqual(miscounted([`pwsh --command 'Set-Location "C:\\dev\\app\\"; Get-Content ".env*"'`, "pwsh --command 'Get-Content *.env'",
+    "pwsh --Command 'Get-Content .env'", "pwsh -NoProfile --c 'Get-Content .env'",
+    `echo 'type ".env"' | cmd`, 'echo type .env | cmd.exe'], 2), []);
+  assert.deepEqual(miscounted(["pwsh --command 'Get-Date'", "echo 'dir' | cmd"], 0), []);
+});
+
+test('pwsh -CommandWithArgs and the double-dash switch, value and encoded forms count as reading an excluded path', () => {
+  const encoded = Buffer.from('Get-Content .env', 'utf16le').toString('base64');
+  assert.deepEqual(miscounted(["pwsh -CommandWithArgs 'Get-Content .env'", "pwsh -cwa 'Get-Content $args[0]' .env*",
+    "pwsh --nop 'Get-Content .env'", "pwsh --ep Bypass 'Get-Content .env'", `pwsh --encodedcommand ${encoded}`], 2), []);
+});
+
 test('a value next to brackets or inside a URL is redacted, and metadata of an omitted read is not a value', () => {
   const value = 'Xk9>mP2(vL8q';
   const capsule = excludedPathCapsule('claude', [
