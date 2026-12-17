@@ -900,15 +900,16 @@ const POWERSHELL_VALUE = /^[-/](?:executionpolicy|exec|ep|ex|windowstyle|win|w|o
 // Options of a shell that take a value, so the word after them is not the script.
 const SHELL_VALUE = /^(?:[-+][A-Za-z]*[oO]|--rcfile|--init-file)$/;
 // The text of the quoted strings in a script, each a word: a name such as `'.env'` in `open('.env', 'r')`.
-// One pass: a quote with no close on its line ends the scan of that line.
-function quotedStrings(text: string): string[] {
+// One pass: a quote with no close on its line ends the scan of that line. A backslash escapes a
+// double quote in a POSIX shell, but not in PowerShell or cmd (`"C:\dir\"` closes there).
+function quotedStrings(text: string, backslashEscapes = true): string[] {
   const strings: string[] = [];
   for (let index = 0; index < text.length; index += 1) {
     const quote = text[index]!;
     if (quote !== "'" && quote !== '"') continue;
     let end = index + 1;
     for (; end < text.length && text[end] !== '\n' && text[end] !== quote; end += 1) {
-      if (quote === '"' && text[end] === '\\') end += 1;
+      if (backslashEscapes && quote === '"' && text[end] === '\\') end += 1;
     }
     if (text[end] === quote) {
       if (end > index + 1) strings.push(text.slice(index + 1, end));
@@ -1052,7 +1053,9 @@ function shellGlobWords(command: string, depth = 0, dots = false, budget = expan
     if (scriptText === null) found.push({ word, deep: true });
     else if (scriptText !== undefined) {
       nest(scriptText, scriptDots);
-      for (const quoted of quotedStrings(scriptText)) add(quoted, scriptDots);
+      // A Windows script is read both ways, since a backslash before a quote may or may not escape it.
+      const quotedTexts = scriptDots ? [...quotedStrings(scriptText), ...quotedStrings(scriptText, false)] : quotedStrings(scriptText);
+      for (const quoted of quotedTexts) add(quoted, scriptDots);
       if (!ASSIGNMENT.test(word)) add(word, scriptDots);
     }
     else if (GLOB_OPTIONS.test(previous)) add(unquote(word), true);
@@ -1120,7 +1123,8 @@ function referencesExcludedCandidate(value: unknown, excluded: ExcludeMatcher, k
     if (typeof record.name === 'string' && /^powershell$/i.test(record.name) && input && typeof input === 'object'
       && typeof input.command === 'string') {
       const script = windowsScript(input.command);
-      if (commandNamesExcluded(script, excluded, true) || quotedStrings(script).some((text) => excluded.glob(text, true))) return true;
+      const quoted = [...quotedStrings(script), ...quotedStrings(script, false)];
+      if (commandNamesExcluded(script, excluded, true) || quoted.some((text) => excluded.glob(text, true))) return true;
     }
     return Object.entries(record)
       .some(([childKey, child]) => {
