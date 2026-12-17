@@ -662,7 +662,12 @@ function localFailureCode(error: unknown): string {
   if (message.includes('revision hash conflict')) return 'vault_revision_conflict';
   if (message.startsWith('Trajectory capsule failed schema validation')) return 'capsule_schema_invalid';
   const code = (error as NodeJS.ErrnoException | null)?.code;
-  return typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,40}$/.test(code) ? code : 'unexpected';
+  if (typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,40}$/.test(code)) return code;
+  // A built-in error class holds no path or content, and tells a defect apart from a plain failure.
+  if (error instanceof SyntaxError) return 'capture_syntax_error';
+  if (error instanceof RangeError) return 'capture_range_error';
+  if (error instanceof TypeError) return 'capture_type_error';
+  return 'unexpected';
 }
 
 /**

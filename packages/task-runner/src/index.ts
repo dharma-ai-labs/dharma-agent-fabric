@@ -604,7 +604,7 @@ async function runProcess(command: string, argv: string[], options: {
 export const RELAY_GIT_ISOLATION_FAILED = 'relay_git_isolation_failed';
 
 export type RelayGitIsolationReason = 'pointer_changed' | 'git_files_changed' | 'attributes_changed' | 'ignore_rules_changed'
-  | 'index_flags_set';
+  | 'index_flags_set' | 'index_changed';
 
 const RELAY_GIT_ISOLATION_MESSAGES: Record<RelayGitIsolationReason, string> = {
   pointer_changed: 'Task worktree Git pointer changed during the task.',
@@ -612,6 +612,7 @@ const RELAY_GIT_ISOLATION_MESSAGES: Record<RelayGitIsolationReason, string> = {
   attributes_changed: 'The task changed a .gitattributes file, and this Git cannot read attributes from the starting commit (Git 2.41 or later can).',
   ignore_rules_changed: 'The task changed or added a .gitignore file that could hide files outside its write paths from the write-scope check.',
   index_flags_set: 'The checkout has index entries Git does not compare (sparse checkout or assume-unchanged).',
+  index_changed: "The relay's pinned copy of the worktree index changed during the task.",
 };
 
 /**
@@ -712,6 +713,12 @@ interface PinnedRepository {
    * assume-unchanged and skip-worktree flags, forged stat data or staged entries there would hide changes.
    */
   index?: string;
+  /**
+   * SHA-256 of `index` as the relay last wrote or read it. Every write-scope listing checks it first,
+   * because the copy can sit where a provider can write (for example a temporary folder Codex in
+   * workspace-write mode may write), and records it again after Git's own write.
+   */
+  indexSha256?: string;
 }
 
 async function readOptionalFile(path: string): Promise<Buffer | null> {
@@ -796,6 +803,9 @@ async function relayGit(repository: string, argv: string[], isolation: RelayGitI
     maximumOutputBytes?: number; writeScope?: boolean } = {}) {
   const { pinned, requireCompleteOutput, operator, input, maximumOutputBytes, writeScope } = options;
   if (writeScope && !pinned?.index) throw new Error('Write-scope check has no pinned index.');
+  if (writeScope && await pinnedIndexDigest(pinned!.index!) !== pinned!.indexSha256) {
+    throw new RelayGitIsolationError('index_changed');
+  }
   let globalOptions: string[] = [];
   if (pinned) {
     await assertRepositoryPinned(pinned);
@@ -826,7 +836,18 @@ async function relayGit(repository: string, argv: string[], isolation: RelayGitI
     ...(maximumOutputBytes === undefined ? {} : { maximumOutputBytes }),
   });
   if (pinned) await assertRepositoryPinned(pinned);
+  // Git may refresh the index it read; that write is the relay's own.
+  if (writeScope) pinned!.indexSha256 = (await pinnedIndexDigest(pinned!.index!)) ?? '';
   return result;
+}
+
+/** SHA-256 of the pinned index copy, or null when it is not a readable file. */
+async function pinnedIndexDigest(path: string): Promise<string | null> {
+  try {
+    return createHash('sha256').update(await readFile(path)).digest('hex');
+  } catch {
+    return null;
+  }
 }
 
 async function git(repository: string, argv: string[], isolation: RelayGitIsolation,
@@ -955,6 +976,7 @@ async function pinIndex(pinned: PinnedRepository): Promise<void> {
   const index = resolve(pinned.isolation.scratch, `index-${randomUUID()}`);
   await copyFile(resolve(pinned.gitDir, 'index'), index);
   pinned.index = index;
+  pinned.indexSha256 = (await pinnedIndexDigest(index)) ?? '';
   const entries = await writeScopeListing(pinned.worktree, ['ls-files', '-v', '-z'], pinned, 256 * 1024 * 1024);
   if (entries.some(entry => entry[0] === 'S' || /^[a-z]/.test(entry))) throw new RelayGitIsolationError('index_flags_set');
 }
