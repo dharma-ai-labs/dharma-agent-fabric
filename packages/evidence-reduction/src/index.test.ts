@@ -1876,6 +1876,13 @@ test('a PowerShell script piped from echo or printf reads quotes as PowerShell d
     `printf 'Set-Location "C:\\dev\\app\\"; Get-Content ".env*"' | pwsh -`], 2), []);
 });
 
+test('PowerShell double-dash flags and a script piped into cmd count as reading an excluded path', () => {
+  assert.deepEqual(miscounted([`pwsh --command 'Set-Location "C:\\dev\\app\\"; Get-Content ".env*"'`, "pwsh --command 'Get-Content *.env'",
+    "pwsh --Command 'Get-Content .env'", "pwsh -NoProfile --c 'Get-Content .env'",
+    `echo 'type ".env"' | cmd`, 'echo type .env | cmd.exe'], 2), []);
+  assert.deepEqual(miscounted(["pwsh --command 'Get-Date'", "echo 'dir' | cmd"], 0), []);
+});
+
 test('a value next to brackets or inside a URL is redacted, and metadata of an omitted read is not a value', () => {
   const value = 'Xk9>mP2(vL8q';
   const capsule = excludedPathCapsule('claude', [
