@@ -1871,6 +1871,11 @@ test('in PowerShell a backslash before a quote does not escape it, so a quoted p
   assert.deepEqual(miscounted(['powershell -Command "Set-Location \'C:\\dev\\app\\\'; Get-Content \\".env*\\""'], 2), []);
 });
 
+test('a PowerShell script piped from echo or printf reads quotes as PowerShell does', () => {
+  assert.deepEqual(miscounted([`echo 'Set-Location "C:\\dev\\app\\"; Get-Content ".env*"' | powershell -Command -`,
+    `printf 'Set-Location "C:\\dev\\app\\"; Get-Content ".env*"' | pwsh -`], 2), []);
+});
+
 test('a value next to brackets or inside a URL is redacted, and metadata of an omitted read is not a value', () => {
   const value = 'Xk9>mP2(vL8q';
   const capsule = excludedPathCapsule('claude', [
