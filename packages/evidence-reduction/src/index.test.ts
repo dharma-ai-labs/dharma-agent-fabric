@@ -1729,6 +1729,41 @@ test('quoted globs given to search tools and shell scripts count as reads; other
   }
 });
 
+// Each list is checked whole, so a failure names every command that is missed, not only the first.
+const linkedCommandCapsule = (command: string) => excludedPathCapsule('claude', [
+  { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+    { type: 'tool_use', id: 'toolu_cmd', name: 'Bash', input: { command } }] } } },
+  { kind: 'tool_result', native: { type: 'user', message: { role: 'user', content: [
+    { type: 'tool_result', tool_use_id: 'toolu_cmd', content: 'COMMAND-OUTPUT-MARKER' }] } } },
+]).redactionReceipt.excludedPaths;
+const miscounted = (commands: string[], expected: number) => commands.filter((command) => linkedCommandCapsule(command) !== expected);
+
+test('a script given to a shell other than as a quoted word after -c counts as reading an excluded path', () => {
+  assert.deepEqual(miscounted(['powershell -Command "Get-Content .env"', "pwsh -Command 'Get-Content .env'",
+    'cmd.exe /C "type .env"', "bash <<< 'cat .env'", "echo 'cat .env' | sh", "printf 'cat .env' | bash",
+    "bash -ce 'cat .env'", "bash -c -- 'cat .env'"], 2), []);
+  assert.deepEqual(miscounted(['powershell -Command "Get-Date"', 'cmd.exe /C "dir"', "bash <<< 'ls'", "echo 'ls' | sh",
+    "bash -ce 'ls'", "echo 'cat .env'"], 0), [], 'scripts that name no excluded file, and text that is not run');
+});
+
+test('a command substitution behind an escaped backtick, or a glob held in a variable, counts as reading an excluded path', () => {
+  assert.deepEqual(miscounted(['echo `cat \\`printf .env\\``', 'F=.e*; cat $F'], 2), []);
+  assert.deepEqual(miscounted(['echo `date \\`printf x\\``', 'F=*.md; cat $F'], 0), []);
+});
+
+test('a leading wildcard in a file glob given to find, rg or grep can name a dot file', () => {
+  // Unlike a shell, these tools let a leading `*` match a leading dot.
+  assert.deepEqual(miscounted(["find . -name '*env*'", "rg --glob '*env' KEY", "rg -g '*.env*' KEY",
+    "grep -r --include='*env' KEY .", "find . -name '.e*'"], 2), []);
+  // A shell glob keeps the shell's rule, and tool globs that cannot name an excluded file stay out.
+  assert.deepEqual(miscounted(["find . -name '*.ts'", "rg -g '*.md' KEY", "grep -r --include='*.md' KEY .",
+    'ls *env', 'cat *.env*'], 0), []);
+  assert.equal(excludedPathCapsule('claude', [
+    { kind: 'tool_call', native: { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'toolu_grep', name: 'Grep', input: { pattern: 'KEY', glob: '*env', output_mode: 'content' } }] } } },
+  ]).redactionReceipt.excludedPaths, 1, 'the search tool glob follows the same rule');
+});
+
 test('a value next to brackets or inside a URL is redacted, and metadata of an omitted read is not a value', () => {
   const value = 'Xk9>mP2(vL8q';
   const capsule = excludedPathCapsule('claude', [
