@@ -776,15 +776,39 @@ const unpaired = (line: string) => (line.match(/'/g) ?? []).length % 2 === 1 || 
   || (line.match(/`/g) ?? []).length % 2 === 1;
 const blanked = (line: string) => (unpaired(line) ? line.replace(/['"`]/g, ' ') : line);
 
+// The quote still open at the end of a line, given the quote open at its start. A `#` after a space
+// outside quotes starts a comment.
+function openQuoteAfter(line: string, open: string): string {
+  let quote = open;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index]!;
+    if (quote === "'") {
+      if (char === "'") quote = '';
+    } else if (char === '\\') index += 1;
+    else if (quote === '"') {
+      if (char === '"') quote = '';
+    } else if (char === '"' || char === "'") quote = char;
+    else if (char === '#' && (index === 0 || /\s/.test(line[index - 1]!))) break;
+  }
+  return quote;
+}
+
 function plainText(script: string): string {
   let delimiter = '';
   let tabs = false;
+  let open = '';
   return script.split('\n').map((line) => {
     if (delimiter) {
       if ((tabs ? line.replace(/^\t+/, '') : line) === delimiter) delimiter = '';
       else return blanked(line);
       return line;
     }
+    // A line inside a string that spans lines is neither a comment nor a heredoc.
+    if (open) {
+      open = openQuoteAfter(line, open);
+      return line;
+    }
+    if (/^\s*#/.test(line)) return blanked(line);
     const heredoc = HEREDOC.exec(line);
     if (heredoc) {
       // A `<<` inside quotes is text, unless a command substitution opens after the quote.
@@ -796,7 +820,8 @@ function plainText(script: string): string {
         tabs = heredoc[1] === '-';
       }
     }
-    return /^\s*#/.test(line) ? blanked(line) : line;
+    open = openQuoteAfter(line, '');
+    return line;
   }).join('\n');
 }
 
@@ -828,7 +853,11 @@ function shellGlobWords(command: string, depth = 0): string[] {
     const option = /^(--[\w-]+)=([\s\S]*)$/.exec(word);
     const runsOutput = commandWord || /^(?:-\w*c|eval|exec|source|\.)$/.test(previous);
     for (const inner of commandSubstitutions(word)) if (runsOutput || !quotedCatHeredoc(inner)) nest(inner);
-    if (/^-\w*c$/.test(previous)) nest(shellText(word));
+    // A script after -c is read as a command line; the word itself is still a word.
+    if (/^-\w*c$/.test(previous)) {
+      nest(shellText(word));
+      found.push(word);
+    }
     else if (GLOB_OPTIONS.test(previous)) found.push(unquote(word));
     else if (option && GLOB_OPTIONS.test(option[1]!)) found.push(unquote(option[2]!));
     // An assignment or an option value is not expanded as a glob.
