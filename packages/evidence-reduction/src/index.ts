@@ -778,10 +778,9 @@ const blanked = (line: string) => (unpaired(line) ? line.replace(/['"`]/g, ' ') 
 
 // The quote still open at the end of a line, given the quote open at its start, and where a comment
 // starts (`#` after a space or an operator, outside quotes, backticks and `${...}`), or -1. `$` stands
-// for a `$'...'` quote.
+// for a `$'...'` quote; a backtick span counts as a quote, carried across lines like one.
 function openQuoteAfter(line: string, open: string): { quote: string; comment: number } {
   let quote = open;
-  let tick = false;
   let braces = 0;
   for (let index = 0; index < line.length; index += 1) {
     const char = line[index]!;
@@ -792,16 +791,18 @@ function openQuoteAfter(line: string, open: string): { quote: string; comment: n
       if (char === "'") quote = '';
     } else if (quote === '"') {
       if (char === '"') quote = '';
+    } else if (quote === '`') {
+      if (char === '`') quote = '';
     } else if (char === '$' && line[index + 1] === "'") {
       quote = '$';
       index += 1;
-    } else if (char === '`') tick = !tick;
+    } else if (char === '`') quote = '`';
     else if (char === '$' && line[index + 1] === '{') {
       braces += 1;
       index += 1;
     } else if (char === '}' && braces) braces -= 1;
     else if (char === '"' || char === "'") quote = char;
-    else if (char === '#' && !tick && !braces && (index === 0 || /[\s;|&(]/.test(line[index - 1]!))) return { quote, comment: index };
+    else if (char === '#' && !braces && (index === 0 || /[\s;|&(]/.test(line[index - 1]!))) return { quote, comment: index };
   }
   return { quote, comment: -1 };
 }
