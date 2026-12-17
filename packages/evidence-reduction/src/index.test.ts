@@ -1764,6 +1764,27 @@ test('a leading wildcard in a file glob given to find, rg or grep can name a dot
   ]).redactionReceipt.excludedPaths, 1, 'the search tool glob follows the same rule');
 });
 
+test('a script for PowerShell, cmd or an interpreter, behind a wrapper command, or held in a variable counts as reading an excluded path', () => {
+  const encoded = Buffer.from('Get-Content .env', 'utf16le').toString('base64');
+  assert.deepEqual(miscounted([
+    // PowerShell and cmd wildcards match dot files, and their scripts may follow the flag without a space or in braces.
+    'powershell -Command "Get-Content *.env*"', 'cmd /c "type *env"', 'powershell -Command Get-Content *env',
+    'C:\\Windows\\System32\\cmd.exe /c "type .env"', 'cmd /c"type .env"', 'powershell -Command "& {Get-Content .env}"',
+    `powershell -EncodedCommand ${encoded}`, `pwsh -enc ${encoded}`,
+    // A shell reached through env, sudo or timeout, or given options after its script flag.
+    "env bash -ce 'cat .env'", "sudo sh -ce 'cat .env'", 'timeout 60 pwsh -Command "Get-Content .env"',
+    "echo 'cat .env' | sudo sh", "bash -c -x 'cat .env'",
+    // Interpreter one-liners.
+    `node -e "require('fs').readFileSync('.env')"`, `ruby -e 'File.read(".env")'`, `perl -e 'open F, ".env"'`, `php -r 'readfile(".env");'`,
+    // A glob set by a declaration builtin, and a script held in a variable.
+    'export F=.e*; cat $F', "CMD='cat .env'; eval $CMD", `CMD='cat .env'; bash -c "$CMD"`,
+    // A script nested past the reading limit counts.
+    'echo $(echo $(echo $(echo $(echo $(cat .env)))))',
+  ], 2), []);
+  assert.deepEqual(miscounted(['powershell -Command "Get-ChildItem *.ts"', 'cmd /c "dir *.md"', "sudo sh -ce 'ls'",
+    'node -e "console.log(1)"', 'export F=*.md; cat $F', "CMD='ls'; eval $CMD", 'grep --include=*.ts -r todo src'], 0), []);
+});
+
 test('a value next to brackets or inside a URL is redacted, and metadata of an omitted read is not a value', () => {
   const value = 'Xk9>mP2(vL8q';
   const capsule = excludedPathCapsule('claude', [
