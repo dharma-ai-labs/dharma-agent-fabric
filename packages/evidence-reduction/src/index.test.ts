@@ -1855,6 +1855,14 @@ test('an ssh remote command keeps its own command line, and a PowerShell tool bl
     ['**/.env']), true);
 });
 
+test('a quoted wildcard in a PowerShell tool command counts, since PowerShell expands it', () => {
+  const powershellTool = (command: string) => referencesExcludedPath({ type: 'tool_use', name: 'PowerShell', input: { command } },
+    ['**/.env', '**/.env.*']);
+  assert.deepEqual(['Get-Content ".env*"', "Select-String -Path '*.env*' -Pattern KEY", '$f = ".env*"; Get-Content $f']
+    .filter((command) => !powershellTool(command)), []);
+  assert.equal(powershellTool('Get-ChildItem "*.ts"'), false);
+});
+
 test('a value next to brackets or inside a URL is redacted, and metadata of an omitted read is not a value', () => {
   const value = 'Xk9>mP2(vL8q';
   const capsule = excludedPathCapsule('claude', [
