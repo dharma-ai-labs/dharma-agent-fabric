@@ -386,7 +386,7 @@ function patternTokens(segment: string): GlobToken[] {
 // rather than by a glob star. `.e*` and `server.ke?` name `.env` and `*.key` that way, while `e*`
 // reaches `e.key` only through its star. The search walks both at once; at each step a character is
 // tried from those the two positions name, plus a plain letter and a dot.
-function segmentsIntersect(glob: GlobToken[], pattern: GlobToken[]): 0 | 1 | 2 {
+function segmentsIntersect(glob: GlobToken[], pattern: GlobToken[], budget: { states: number }): 0 | 1 | 2 {
   // A segment that starts with a wildcard never names a dot file, even when the wildcard is empty.
   const dotless = glob[0]?.wildcard === true;
   const width = pattern.length + 1;
@@ -399,6 +399,8 @@ function segmentsIntersect(glob: GlobToken[], pattern: GlobToken[]): 0 | 1 | 2 {
     const key = (i * width + j) * 4 + flags;
     if (seen.has(key)) continue;
     seen.add(key);
+    // Past its budget a hostile word counts as naming the file, so its read is withheld.
+    if (--budget.states < 0) return 2;
     if (i === glob.length && j === pattern.length) {
       if (flags & 2) return 2;
       found = 1;
@@ -565,7 +567,11 @@ function ansiCharacter(escape: string): string {
 
 function shellWordSegments(word: string): GlobToken[][] {
   const segments: GlobToken[][] = [[]];
-  const push = (token: GlobToken) => segments.at(-1)!.push(token);
+  // A run of stars matches what one star does.
+  const push = (token: GlobToken) => {
+    const segment = segments.at(-1)!;
+    if (token.kind !== 'star' || segment.at(-1) !== token) segment.push(token);
+  };
   const literal = (char: string) => (char === '/' ? segments.push([]) : push(literalToken(char)));
   // '' outside quotes; '"', "'", or '$' inside `$'...'`.
   let quote = '';
@@ -670,6 +676,7 @@ export function excludePathMatcher(excludePaths: readonly string[]): ExcludeMatc
   }, {
     glob(candidate: string) {
       if (representatives.length === 0) return false;
+      const budget = { states: 2_000_000 };
       // A Windows path separates with backslashes, which a POSIX shell reads as escapes.
       const variants = candidate.includes('\\') ? [candidate, candidate.replaceAll('\\', '/')] : [candidate];
       return variants.flatMap(expandDefaults).some((variant) => expandBraces(variant).some((word) => {
@@ -683,7 +690,7 @@ export function excludePathMatcher(excludePaths: readonly string[]): ExcludeMatc
           const overlaps = (from: number) => {
             let named = false;
             for (let index = 0; index < segments.length; index += 1) {
-              const overlap = segmentsIntersect(parts[from + index]!, segments[index]!);
+              const overlap = segmentsIntersect(parts[from + index]!, segments[index]!, budget);
               if (!overlap) return false;
               if (overlap === 2) named = true;
             }
@@ -699,7 +706,7 @@ export function excludePathMatcher(excludePaths: readonly string[]): ExcludeMatc
           }
           if (unspecific) return false;
           if (parts.length >= segments.length && overlaps(parts.length - segments.length)) return true;
-          return anywhere && segments.length > 1 && segmentsIntersect(parts.at(-1)!, segments.at(-1)!) === 2;
+          return anywhere && segments.length > 1 && segmentsIntersect(parts.at(-1)!, segments.at(-1)!, budget) === 2;
         });
       }));
     },
@@ -761,6 +768,43 @@ function quotedCatHeredoc(script: string): boolean {
   return end > 0 && lines.slice(end + 1).every((line) => !line.trim());
 }
 
+// A quote in a whole-line comment or a heredoc body is text. Where such a line holds an unpaired
+// quote, its quotes are blanked so that they cannot join later lines into one word.
+const HEREDOC = /(?<!<)<<(?!<)(-?)\s*(['"]?)([A-Za-z_][\w.-]*)\2/;
+
+const unpaired = (line: string) => (line.match(/'/g) ?? []).length % 2 === 1 || (line.match(/(?<!\\)"/g) ?? []).length % 2 === 1
+  || (line.match(/`/g) ?? []).length % 2 === 1;
+const blanked = (line: string) => (unpaired(line) ? line.replace(/['"`]/g, ' ') : line);
+
+function plainText(script: string): string {
+  let delimiter = '';
+  let tabs = false;
+  return script.split('\n').map((line) => {
+    if (delimiter) {
+      if ((tabs ? line.replace(/^\t+/, '') : line) === delimiter) delimiter = '';
+      else return blanked(line);
+      return line;
+    }
+    const heredoc = HEREDOC.exec(line);
+    if (heredoc) {
+      // A `<<` inside quotes is text, unless a command substitution opens after the quote.
+      const before = line.slice(0, heredoc.index);
+      const singles = (before.match(/'/g) ?? []).length % 2 === 1;
+      const doubles = (before.match(/(?<!\\)"/g) ?? []).length % 2 === 1;
+      if (!singles && (!doubles || before.lastIndexOf('$(') > before.lastIndexOf('"'))) {
+        delimiter = heredoc[3]!;
+        tabs = heredoc[1] === '-';
+      }
+    }
+    return /^\s*#/.test(line) ? blanked(line) : line;
+  }).join('\n');
+}
+
+// A word's text with its quotes and escapes removed.
+const shellText = (word: string) => word.replace(/"((?:[^"\\]|\\.)*)"|'([^']*)'|\\([\s\S])/g,
+  (_match, double: string | undefined, single: string | undefined, escaped: string | undefined) =>
+    double !== undefined ? double.replace(/\\([$`"\\])/g, '$1') : single ?? escaped ?? '');
+
 // Shell words: quoted pieces, escapes, command substitutions (bounded, so an unclosed one costs
 // little) and plain characters, up to a space or an operator.
 const SHELL_WORD = /(?:"(?:[^"\\]|\\.)*"|'[^']*'|\\.|\$\((?:[^()\n]|\([^()\n]*\)){0,512}\)|`[^`]*`|[^\s;|&<>()"'\\`])+/g;
@@ -773,7 +817,7 @@ function shellGlobWords(command: string, depth = 0): string[] {
     if (depth < 4) for (const word of shellGlobWords(script, depth + 1)) found.push(word);
   };
   // A backslash before a line break joins the lines.
-  const script = command.replace(/\\\r?\n/g, '');
+  const script = plainText(command.replace(/\\\r?\n/g, ''));
   const matches = [...script.matchAll(SHELL_WORD)];
   matches.forEach((match, index) => {
     const word = match[0];
@@ -784,7 +828,7 @@ function shellGlobWords(command: string, depth = 0): string[] {
     const option = /^(--[\w-]+)=([\s\S]*)$/.exec(word);
     const runsOutput = commandWord || /^(?:-\w*c|eval|exec|source|\.)$/.test(previous);
     for (const inner of commandSubstitutions(word)) if (runsOutput || !quotedCatHeredoc(inner)) nest(inner);
-    if (QUOTED_WORD.test(word) && /^-\w*c$/.test(previous)) nest(unquote(word));
+    if (/^-\w*c$/.test(previous)) nest(shellText(word));
     else if (GLOB_OPTIONS.test(previous)) found.push(unquote(word));
     else if (option && GLOB_OPTIONS.test(option[1]!)) found.push(unquote(option[2]!));
     // An assignment or an option value is not expanded as a glob.

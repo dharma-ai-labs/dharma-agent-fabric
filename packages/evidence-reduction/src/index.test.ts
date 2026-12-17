@@ -1599,7 +1599,11 @@ test('a command substitution inside double quotes, or a quote inside a word, sti
   for (const command of ["cd /repo && bash <<'EOF'\ncat .e*\nEOF", "cat <<'EOF' | sh\nhead config/.env*\nEOF",
     `sh -c "$(cat <<'EOF'\ncat .e*\nEOF\n)"`, '# usage: x <<END\ncat .e*', "cat > /tmp/r.sh <<'EOF'\nhead -c 300 .e*\nEOF\nbash /tmp/r.sh",
     "gh codespace ssh <<'EOF'\ncat .e*\nEOF", 'git log --grep "<<EOF"\ncat .e*', `git commit -m "$(cat <<'EOF'\nx\nEOF\ncat .env\nEOF\n)"`,
-    '. "${ENV_FILE:-.env}"', 'cat ${F:-.e*}', 'cat {x=,.e*}', "cat $'config\\x2f.env'"]) assert.equal(commandCapsule(command), 2, command);
+    '. "${ENV_FILE:-.env}"', 'cat ${F:-.e*}', 'cat {x=,.e*}', "cat $'config\\x2f.env'",
+    "# Let's check the env files\nhead -n 3 .env* | grep -v '^#'", "cat > notes.md <<'EOF'\nDon't commit secrets\nEOF\ncat .e* | awk '{print $1}'",
+    `sh -c "cat .e*"' | head'`, `bash <<'EOF'\ncat ".e"nv\nEOF`]) assert.equal(commandCapsule(command), 2, command);
+  assert.equal(commandCapsule(`git commit -m "$(cat <<'EOF'\nDon't upload .env.* files\nEOF\n)"`), 0,
+    'an apostrophe in a commit message heredoc is text');
 });
 
 test('a leading wildcard never names a dot file, even when it matches nothing', () => {
