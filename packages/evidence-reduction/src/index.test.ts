@@ -1785,6 +1785,30 @@ test('a script for PowerShell, cmd or an interpreter, behind a wrapper command, 
     'node -e "console.log(1)"', 'export F=*.md; cat $F', "CMD='ls'; eval $CMD", 'grep --include=*.ts -r todo src'], 0), []);
 });
 
+test('a quoted name in an interpreter script, a remote or Windows command, or a script piped to an interpreter counts as reading an excluded path', () => {
+  assert.deepEqual(miscounted([
+    `node -e "console.log(require('fs').readFileSync('.env','utf8'))"`, `python3 -c "print(open('.env', 'r').read())"`,
+    `node -e "require('dotenv').config({path:'.env'})"`, `node --eval="require('fs').readFileSync('.env')"`,
+    'cmd //c "type .env"', 'cmd.exe //C "type .env"', 'powershell "Get-Content .env"', 'powershell -NoProfile "Get-Content .env"',
+    "ssh host 'cd /srv/app && cat .env'", "gcloud compute ssh vm --command='cat .env'",
+    `echo "require('fs').readFileSync('.env')" | node`, "bash -c -o pipefail 'cat .env'",
+  ], 2), []);
+  assert.deepEqual(miscounted(["ssh host 'ls'", 'powershell "Get-Date"', 'cmd //c "dir"', "bash -c -o pipefail 'ls'",
+    "rg -g '*.ts' KEY", 'node -e "console.log(\'utf8\')"'], 0), []);
+});
+
+test('a tool glob of any extension can name an excluded extension, and a dot reached through a wildcard names nothing', () => {
+  assert.equal(excludePathMatcher(['**/*.key']).glob('*.*', true), true);
+  assert.equal(excludePathMatcher(['**/.env.*']).glob('*.ts', true), false);
+});
+
+test('a script expanded from variables stays bounded and counts as reading an excluded path once too long', () => {
+  const command = `A=${'x'.repeat(40000)}; eval ${'$A'.repeat(20000)}`;
+  const started = Date.now();
+  assert.equal(linkedCommandCapsule(command), 2);
+  assert.ok(Date.now() - started < 5000, `took ${Date.now() - started} ms`);
+});
+
 test('a value next to brackets or inside a URL is redacted, and metadata of an omitted read is not a value', () => {
   const value = 'Xk9>mP2(vL8q';
   const capsule = excludedPathCapsule('claude', [
