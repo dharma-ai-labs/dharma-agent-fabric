@@ -926,7 +926,8 @@ function quotedStrings(text: string, backslashEscapes = true): string[] {
 // A Windows script is read both ways, since a backslash before a quote may or may not escape it there.
 const windowsQuotedStrings = (text: string) => [...quotedStrings(text), ...quotedStrings(text, false)];
 const DECLARATIONS = /^(?:export|declare|local|readonly|typeset)$/;
-const POWERSHELL_COMMAND = /^[-/](?:c|co|com|comm|comma|comman|command)$/i;
+// -Command and its short forms, and -CommandWithArgs (pwsh 7.4), whose script takes the later words as $args.
+const POWERSHELL_COMMAND = /^[-/](?:c|co|com|comm|comma|comman|command|commandwithargs|cwa)$/i;
 const POWERSHELL_ENCODED = /^[-/]e(?:c|n|nc|nco|ncod|ncode|ncoded|ncodedc|ncodedco|ncodedcom|ncodedcomm|ncodedcomma|ncodedcomman|ncodedcommand)?$/i;
 // A program's name: the last part of its path, quotes removed (a Windows path keeps its backslashes).
 const commandName = (word: string) => (word.replace(/["']/g, '').split(/[\\/]/).pop() ?? '').toLowerCase().replace(/\.exe$/, '');
