@@ -372,3 +372,14 @@ test('CLI pins evidence-reduction and task-runner published with the excluded-pa
   assert.equal(cli.dependencies[runner.name], runner.version);
   assert.equal(cli.dependencies[vault.name], vault.version);
 });
+
+test('CLI pins evidence-reduction published with the further excluded-path forms', async () => {
+  const manifest = async workspace => JSON.parse(await readFile(resolve(sourceRoot, 'packages', workspace, 'package.json'), 'utf8'));
+  const [cli, evidence, vault, lifecycle] = await Promise.all(['cli', 'evidence-reduction', 'local-vault', 'lifecycle-adapter'].map(manifest));
+  // evidence-reduction 0.2.53 is on npm without the PowerShell, cmd, interpreter, ssh and tool-glob forms of the
+  // excluded-path check. Every package that pins it moves.
+  assert.ok(evidence.version.localeCompare('0.2.54', undefined, {numeric: true}) >= 0,
+    `evidence-reduction ${evidence.version} lacks the further excluded-path forms`);
+  for (const consumer of [cli, vault, lifecycle]) assert.equal(consumer.dependencies[evidence.name], evidence.version);
+  assert.equal(cli.dependencies[vault.name], vault.version);
+});
