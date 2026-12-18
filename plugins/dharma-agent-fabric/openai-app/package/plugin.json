@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "dharma-agent-fabric",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Connect local coding agents to organization-wide trajectory evaluation, bounded task orchestration, A2A communication, and signed Skill remediation.",
   "author": {
     "name": "Dharma AI Labs",
@@ -29,8 +29,7 @@
         "category": "Developer Tools",
         "capabilities": [
           "Interactive",
-          "Read",
-          "Write"
+          "Read"
         ],
         "websiteURL": "https://www.dharma-ai.io",
         "supportURL": "https://www.dharma-ai.io/docs/agent-fabric-support",
