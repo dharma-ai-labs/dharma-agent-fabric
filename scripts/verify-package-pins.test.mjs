@@ -412,3 +412,24 @@ test('CLI release that pins the contained task class is newer than the published
   assert.equal(lock.packages['packages/cli'].dependencies[contracts.name], contracts.version);
   assert.equal(lock.packages['packages/cli'].dependencies[runner.name], runner.version);
 });
+
+test('CLI pins provider-adapters published with the Codex 0.179 profile readback', async () => {
+  const manifest = async workspace => JSON.parse(await readFile(resolve(sourceRoot, 'packages', workspace, 'package.json'), 'utf8'));
+  const [cli, provider, runner, evidence, vault, lifecycle] = await Promise.all(
+    ['cli', 'provider-adapters', 'task-runner', 'evidence-reduction', 'local-vault', 'lifecycle-adapter'].map(manifest));
+  const atLeast = (version, floor) => version.localeCompare(floor, undefined, {numeric: true}) >= 0;
+  // provider-adapters 0.1.50 is on npm with a restricted-profile check that rejects the null credentials and
+  // transparent_tcp keys Codex 0.179 serializes, so Linux named-Codex setup stops before browser approval.
+  // 0.1.51 accepts them only when null; every package that pins it moves, and the CLI ships as 0.2.249.
+  assert.ok(atLeast(provider.version, '0.1.51'), `provider-adapters ${provider.version} rejects Codex 0.179 profiles`);
+  assert.ok(atLeast(evidence.version, '0.2.55'), `evidence-reduction ${evidence.version} is published with the old pin`);
+  assert.ok(atLeast(runner.version, '0.1.56'), `task-runner ${runner.version} is published with the old pin`);
+  assert.ok(atLeast(vault.version, '0.1.53'), `local-vault ${vault.version} is published with the old pin`);
+  assert.ok(atLeast(cli.version, '0.2.249'), `CLI ${cli.version} is published with the old pins`);
+  for (const consumer of [cli, runner, evidence]) assert.equal(consumer.dependencies[provider.name], provider.version);
+  for (const consumer of [cli, vault, lifecycle]) assert.equal(consumer.dependencies[evidence.name], evidence.version);
+  assert.equal(cli.dependencies[runner.name], runner.version);
+  assert.equal(cli.dependencies[vault.name], vault.version);
+  const source = await readFile(resolve(sourceRoot, 'packages', 'cli', 'src', 'index.ts'), 'utf8');
+  assert.deepEqual([...source.matchAll(/^const VERSION = '([^']+)';$/gm)].map(match => match[1]), [cli.version]);
+});
