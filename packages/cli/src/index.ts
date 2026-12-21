@@ -4109,7 +4109,10 @@ async function bootstrap(flags: Map<string, string | boolean>, hostScope?: Boots
             if (Date.now() >= deadline) throw new SkillActivationError('setup_readiness_deadline', 'Setup readiness wait ended.');
           } }, operation))),
         takeCached: async () => takeCachedSkillUpdate({ workspaceId, provider, policyPath, fabric: await setupFabric() }),
-        prepare: async () => prepareSkillUpdate({ workspaceId, provider, policyPath, fabric: await setupFabric(), automatic: true }),
+        prepare: async deadline => prepareSkillUpdate({ workspaceId, provider, policyPath, fabric: await setupFabric(),
+          automatic: true, assertRunning: () => {
+            if (Date.now() >= deadline) throw new SkillActivationError('setup_readiness_deadline', 'Setup readiness wait ended.');
+          } }),
         activeBundleId: async () => {
           const current = (await registry()).find(item => item.workspaceId === workspaceId);
           return current ? (await activeSkillBundle(current, provider))?.bundleId ?? null : null;

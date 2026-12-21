@@ -82,7 +82,9 @@ test('setup pins its own activation pass: the relay locks, the relay cache first
   assert.match(pass, /withWorkspaceSkillActivationLock\(workspaceId, provider,\s+\(\) => withSkillPreparationTransaction\(/);
   assert.match(pass, /if \(Date\.now\(\) >= deadline\) throw new SkillActivationError\('setup_readiness_deadline'/);
   assert.ok(pass.indexOf('takeCached: async () => takeCachedSkillUpdate(') >= 0);
-  assert.ok(pass.indexOf('takeCached: async () => takeCachedSkillUpdate(') < pass.indexOf('prepare: async () => prepareSkillUpdate('));
+  assert.ok(pass.indexOf('takeCached: async () => takeCachedSkillUpdate(') < pass.indexOf('prepare: async deadline => prepareSkillUpdate('));
+  // The fresh preparation stops at the wait's end too.
+  assert.match(pass, /prepare: async deadline => prepareSkillUpdate\(\{[^}]*automatic: true, assertRunning: \(\) => \{\s+if \(Date\.now\(\) >= deadline\) throw/);
   assert.match(pass, /activate: prepared => activatePreparedSkillUpdate\(\{ prepared, workspaceId, provider, policyPath, flags: new Map\(\) \}\)/);
   // The relay discards a cached bundle that is already active, through the helper setup uses too.
   const relay = source.slice(source.indexOf('async function relayStart('), source.indexOf('export async function run('));
