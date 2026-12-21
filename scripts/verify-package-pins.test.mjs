@@ -383,3 +383,15 @@ test('CLI pins evidence-reduction published with the further excluded-path forms
   for (const consumer of [cli, vault, lifecycle]) assert.equal(consumer.dependencies[evidence.name], evidence.version);
   assert.equal(cli.dependencies[vault.name], vault.version);
 });
+
+test('CLI pins contracts and task-runner published with the contained task class', async () => {
+  const manifest = async workspace => JSON.parse(await readFile(resolve(sourceRoot, 'packages', workspace, 'package.json'), 'utf8'));
+  const [cli, contracts, runner, lifecycle] = await Promise.all(['cli', 'contracts', 'task-runner', 'lifecycle-adapter'].map(manifest));
+  // contracts 0.1.19 is on npm with a task envelope schema that rejects taskClass and contained_task_linux_v1, and
+  // task-runner 0.1.54 without the contained admission and its exports. Every package that pins them moves.
+  const atLeast = (version, floor) => version.localeCompare(floor, undefined, {numeric: true}) >= 0;
+  assert.ok(atLeast(contracts.version, '0.1.20'), `contracts ${contracts.version} is published without the contained class`);
+  assert.ok(atLeast(runner.version, '0.1.55'), `task-runner ${runner.version} is published without contained admission`);
+  for (const consumer of [cli, runner, lifecycle]) assert.equal(consumer.dependencies[contracts.name], contracts.version);
+  assert.equal(cli.dependencies[runner.name], runner.version);
+});

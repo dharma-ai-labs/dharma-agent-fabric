@@ -108,6 +108,8 @@ for (const [name, sandbox, overrides, reason] of [
   ['a write into Git metadata', USABLE_SANDBOX, { authority: { writePaths: ['.git/hooks/pre-commit'] } }, 'write_outside_task_copy'],
   ['a class without its capability', USABLE_SANDBOX, { envelope: { requiredCapabilities: undefined } }, 'class_capability_mismatch'],
   ['a capability without its class', USABLE_SANDBOX, { envelope: { taskClass: undefined } }, 'class_capability_mismatch'],
+  // Claude loads host ~/.claude settings, MCP servers and hooks, which can push or write outside the copy.
+  ['a Claude target', USABLE_SANDBOX, { envelope: { target: { deviceId: 'device', provider: 'claude' } } }, 'provider_not_contained'],
 ] as const) {
   test(`a contained task with ${name} is refused before the provider starts`, async (t) => {
     const f = await fixture(t);
@@ -131,7 +133,7 @@ test('the relay and the runner share one predicate for contained tasks', () => {
   assert.equal(isContained!({}), false);
 });
 
-test('a relay advertises the contained-task runner only for Codex and Claude on a usable Linux sandbox', async (t) => {
+test('a relay advertises the contained-task runner only for Codex on a usable Linux sandbox', async (t) => {
   const f = await fixture(t);
   const capability = Reflect.get(taskRunner, 'containedTaskRunnerCapability') as
     ((input: { provider: string; sandbox: unknown; policy: OrganizationPolicy; now: Date }) => Record<string, unknown> | null) | undefined;
@@ -141,8 +143,21 @@ test('a relay advertises the contained-task runner only for Codex and Claude on 
     protocol: 'contained_tasks_v1', protocolVersion: 1, state: 'available', host: 'linux', commandSandbox: 'bubblewrap',
     registeredCommandIds: ['test.unit'], selfTestedAt: now.toISOString(), freshUntil: '2026-12-20T01:00:00.000Z',
   });
-  assert.equal(capability!({ provider: 'claude', sandbox: USABLE_SANDBOX, policy: f.input.policy, now })?.state, 'available');
+  assert.equal(capability!({ provider: 'claude', sandbox: USABLE_SANDBOX, policy: f.input.policy, now }), null);
   assert.equal(capability!({ provider: 'agy', sandbox: USABLE_SANDBOX, policy: f.input.policy, now }), null);
   assert.equal(capability!({ provider: 'codex', sandbox: undefined, policy: f.input.policy, now }), null);
   assert.equal(capability!({ provider: 'codex', sandbox: { ...USABLE_SANDBOX, host: 'wsl2' }, policy: f.input.policy, now }), null);
+});
+
+test('a contained write into Git metadata is refused whatever its case or separator', () => {
+  const base = { taskClass: 'contained', requiredCapabilities: [CAPABILITY], target: { deviceId: 'device', provider: 'codex' } };
+  const authority = (writePaths: string[]) => ({ writePaths, network: 'deny', git: 'task_branch' });
+  type Admitted = Parameters<typeof taskRunner.assertContainedTaskAdmission>[0];
+  for (const path of ['.GIT/config', 'vendor\\.git\\config', 'a/.Git/x', '.git', 'src/.gIt/HEAD']) {
+    assert.throws(() => taskRunner.assertContainedTaskAdmission({ ...base, authority: authority([path]) } as Admitted, USABLE_SANDBOX),
+      assertContainedRefusal('write_outside_task_copy'), path);
+  }
+  for (const path of ['src/.gitignore', 'src/git/x', '.github/workflows/ci.yml', 'a/.gitkeep']) {
+    assert.doesNotThrow(() => taskRunner.assertContainedTaskAdmission({ ...base, authority: authority([path]) } as Admitted, USABLE_SANDBOX), path);
+  }
 });
