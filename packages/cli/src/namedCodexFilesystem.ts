@@ -1,6 +1,6 @@
 import { constants } from 'node:fs';
 import { access, readdir, readFile, realpath, stat } from 'node:fs/promises';
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 function contains(parent: string, child: string): boolean {
   const path = relative(parent, child);
@@ -37,7 +37,12 @@ export async function namedCodexFilesystem(input: {
   const codexHome = input.codexHome === undefined ? undefined : resolve(input.codexHome);
   if (codexHome) {
     // The workspace root is readable (and writable for work), so it must never hold the home itself.
-    const forms = async (path: string) => [resolve(path), await realpath(path).catch(() => resolve(path))];
+    // A missing path resolves through its nearest existing parent, so a symlinked parent cannot hide overlap.
+    const real = async (path: string): Promise<string> => realpath(path).catch(async (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT' || dirname(path) === path) throw error;
+      return join(await real(dirname(path)), basename(path));
+    });
+    const forms = async (path: string) => [resolve(path), await real(resolve(path))];
     const [workspaces, homes] = await Promise.all([forms(input.workspace), forms(codexHome)]);
     if (workspaces.some(workspace => homes.some(home => contains(workspace, home) || contains(home, workspace)))) {
       throw new Error('named_session_provider_home_scope_invalid');
