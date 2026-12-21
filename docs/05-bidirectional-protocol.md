@@ -10,22 +10,26 @@ a separate 4.5 MB hard ceiling to account for signed request metadata and JSON
 escaping. Larger raw evidence and artifacts never traverse the control channel
 and require the pre-authorized HTTPS upload flow.
 
-Every capsule the device builds states `skillVersionsState`, next to the
-`skillVersions` list of the signed skill bundles (`bundleId`, `version`, `hash`,
-`scope`) the device verified as active when the session started:
+Session segment capture, the path that checks, writes `skillVersionsState`
+next to the `skillVersions` list of the signed skill bundles (`bundleId`,
+`version`, `hash`, `scope`) the device verified as active when the session
+started:
 
 - `observed`: the list names them.
 - `none_installed`: no bundle was active; the list is empty.
 - `activated_after_start`: the active bundle was activated after the session
   started, so the session may have run with another one. No list.
-- `unverified`: the active bundle failed its hash or signature check. No list.
-- `unsupported_path`: this capture path does not check (for example plan mode,
-  signed task capsules, or a session an older CLI started). No list.
+- `unverified`: the device could not verify the active bundle (failed check, expired, or read error). No list.
+
+When both keys are absent, the path did not check: an older CLI, or a path
+that does not check (plan mode, signed task capsules, explicit imports, the
+one-shot capture command, or a session an older CLI started). Those capsules
+are byte-identical to what they were before this field existed.
 
 Segment capture reads the active bundle again at every segment, for the
 session's start. Once a segment finds it was activated after the start, that
 segment and the rest of the session say `activated_after_start`; an
-`unverified` check marks only its own segment. A rollback therefore shows up in
+`unverified` result marks only its own segment. A rollback therefore shows up in
 the next session as the older version. The list is reported exposure only; it
 does not make the capsule candidate evidence for that bundle.
 

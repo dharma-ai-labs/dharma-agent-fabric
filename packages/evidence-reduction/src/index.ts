@@ -178,14 +178,15 @@ export function sessionSkillVersions(value: unknown): SessionSkillVersion[] {
 }
 
 /**
- * Why a capsule's `skillVersions` is what it is. Only `observed` (a non-empty list) and
- * `none_installed` (an empty list) carry a list; the field is never left out silently.
+ * Why a capsule's `skillVersions` is what it is, written only by a capture path that checks.
+ * Only `observed` (a non-empty list) and `none_installed` (an empty list) carry a list.
+ * `unverified`: the device could not verify the active bundle (failed check, expired, or read error). A capsule without the key comes from a path that did
+ * not check (an older CLI or a non-checking path).
  */
-export type SessionSkillVersionsState =
-  | 'observed' | 'none_installed' | 'activated_after_start' | 'unverified' | 'unsupported_path';
+export type SessionSkillVersionsState = 'observed' | 'none_installed' | 'activated_after_start' | 'unverified';
 
 const SESSION_SKILL_VERSIONS_STATES: readonly SessionSkillVersionsState[] = [
-  'observed', 'none_installed', 'activated_after_start', 'unverified', 'unsupported_path',
+  'observed', 'none_installed', 'activated_after_start', 'unverified',
 ];
 
 /** Checks a state and its list belong together, and returns the capsule fields for them. */
@@ -227,7 +228,7 @@ export interface TrajectoryCapsule {
   coverage: { state: 'observed' | 'partial'; admittedSessions: number; excludedSessions: number; missingFields: string[] };
   repoState: Record<string, unknown>;
   skillState: Record<string, unknown>;
-  /** Optional only for capsules written before it existed; the builder always writes it. */
+  /** Written only by a capture path that checks; absent means the path did not check. */
   skillVersionsState?: SessionSkillVersionsState;
   /** Present only when `skillVersionsState` is `observed` or `none_installed`. */
   skillVersions?: SessionSkillVersion[];
@@ -1985,13 +1986,14 @@ export function buildTrajectoryCapsule(input: {
   segment?: { index: number };
   /** Digests (from `excludedValueDigests`) of values omitted from earlier capsules of the same session. */
   excludedValueDigests?: Iterable<string>;
-  /** What the device found about the skill bundles at session start; `unsupported_path` when it did not check. */
+  /** What a checking path found about the skill bundles at session start. Omit when the path does not check: no skill keys are written. */
   skillVersionsState?: SessionSkillVersionsState;
   /** The signed bundles the device verified as active at session start, for `observed` (and [] for `none_installed`). */
   skillVersions?: readonly SessionSkillVersion[] | null;
 }): TrajectoryCapsule {
   assertPolicy(input.policy);
-  const skill = sessionSkillVersionsRecord(input.skillVersionsState ?? 'unsupported_path',
+  if (input.skillVersionsState === undefined && input.skillVersions != null) throw new Error('Session skill versions are invalid.');
+  const skill = input.skillVersionsState === undefined ? {} : sessionSkillVersionsRecord(input.skillVersionsState,
     input.skillVersionsState === 'none_installed' && input.skillVersions == null ? [] : input.skillVersions);
   const captureProvenance = input.captureProvenance ?? {
     sourceClass: 'provider_discovery' as const,

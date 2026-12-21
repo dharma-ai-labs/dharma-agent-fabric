@@ -120,7 +120,7 @@ interface SegmentLedger {
 
 /** What the device found about the skill bundles a session started with. */
 export interface SessionSkillState {
-  state: Exclude<SessionSkillVersionsState, 'unverified' | 'unsupported_path'>;
+  state: Exclude<SessionSkillVersionsState, 'unverified'>;
   versions?: SessionSkillVersion[];
 }
 
@@ -477,7 +477,8 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
     }
 
     // Sizing builds capsules too; it uses the state of the last segment, and the slack covers the difference.
-    let skill: ReturnType<typeof sessionSkillVersionsRecord> = { skillVersionsState: 'unsupported_path' };
+    // Null: this run does not check, and the capsule carries no skill keys.
+    let skill: ReturnType<typeof sessionSkillVersionsRecord> | null = null;
     const build = (units: Unit[], index: number) => {
       const records = units.flatMap((unit) => unit.records);
       const coverage = units.every((unit) => unit.coverage === 'observed') ? 'observed' as const : 'partial' as const;
@@ -495,7 +496,7 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
           excludedValueDigests: ledger.excludedValueDigests ?? [],
           captureProvenance: { sourceClass: input.sourceClass ?? 'provider_discovery', collectedAt: range.endedAt, taskReceiptHash: null },
           segment: { index },
-          skillVersionsState: skill.skillVersionsState, skillVersions: skill.skillVersions ?? null,
+          ...(skill ? { skillVersionsState: skill.skillVersionsState, skillVersions: skill.skillVersions ?? null } : {}),
         });
         return { capsule, raw, rawContentId, bytes: Buffer.byteLength(canonicalize(capsule)) };
       } catch (error) {
@@ -530,10 +531,10 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
 
     // Each segment reads the active bundle again, for the session start. Only a run that records
     // segments reads it: plan mode never does, and a session an older CLI started stays untracked.
-    const segmentSkill = async (units: Unit[]): Promise<ReturnType<typeof sessionSkillVersionsRecord>> => {
-      if (!input.store || !input.sessionSkillVersions) return { skillVersionsState: 'unsupported_path' };
+    const segmentSkill = async (units: Unit[]): Promise<ReturnType<typeof sessionSkillVersionsRecord> | null> => {
+      if (!input.store || !input.sessionSkillVersions) return null;
       if (ledger.skillSessionStartedAt === undefined) {
-        if (ledger.nextIndex !== 0) return { skillVersionsState: 'unsupported_path' };
+        if (ledger.nextIndex !== 0) return null;
         ledger.skillSessionStartedAt = recordTimeRange(units.flatMap((unit) => unit.records), ledger.previousEnd, source.mtime).startedAt;
       }
       if (ledger.skillActivatedAfterStart) return { skillVersionsState: 'activated_after_start' };
@@ -543,7 +544,8 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
         if (record.skillVersionsState === 'activated_after_start') ledger.skillActivatedAfterStart = true;
         return record;
       } catch {
-        // A failed check marks this segment only, and is never a reason to stop capture.
+        // The device could not verify the active bundle (failed check, expired, or read error).
+        // That marks this segment only, and is never a reason to stop capture.
         return { skillVersionsState: 'unverified' };
       }
     };
