@@ -59,6 +59,8 @@ async function fixture(options: {host?: boolean; sourceClaim?: boolean; noRelay?
     relayAutostartStatus: async () => options.noStartup ? {state: 'disabled', backend: null} : options.wslHost
       ? {state: 'enabled', backend: 'systemd-user', restartCoverage: 'wsl-host-logon', hostLifecycle: hostRunning ? 'running' : 'registered'}
       : {backend: 'container-entrypoint'},
+    // Setup wakes an already running relay; the wake file itself is covered by the supervisor tests.
+    wakeRepositoryRelays: async () => {},
     startRelayAutostart: async () => {
       if (options.host !== false && !enabled) throw new Error('autostart_conflict: enabled owned startup required');
       effects.push('start'); running = true; hostRunning = true;
