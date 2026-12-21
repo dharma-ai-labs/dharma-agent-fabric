@@ -176,11 +176,12 @@ A local user may always:
 - disable a workspace;
 - inspect what is pending upload;
 - narrow evidence policy;
-- reject a high-risk task that requires local confirmation;
 - revoke the device;
 - preserve or delete local data according to organization and legal policy.
 
 A local user may not silently broaden organization policy or grant the server new write, network, merge, or deployment authority.
+
+In 0.2.x there is no local confirmation step. The policy field `tasks.requireLocalConfirmationFor` is reserved and not enforced: no code reads it, and the default policy does not set it. Fabric's checks apply only to tasks Fabric dispatches. A Claude or Codex session you run yourself is not protected by Fabric: its push, merge and deploy do not ask first through Fabric until an approval guard ships.
 
 `relay start` polls for one signed evidence request before task delivery. The explicit
 `evidence run-request` command runs the same verifier once for operator proof. In both

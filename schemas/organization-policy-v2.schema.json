@@ -140,8 +140,7 @@
         "defaultNetwork",
         "defaultGit",
         "allowedCommands",
-        "writePaths",
-        "requireLocalConfirmationFor"
+        "writePaths"
       ],
       "properties": {
         "defaultNetwork": {
@@ -172,6 +171,7 @@
           }
         },
         "requireLocalConfirmationFor": {
+          "description": "Reserved and not enforced in 0.2.x: no code reads this field, so listing an action here does not make it ask for confirmation. Accepted so existing policies keep validating.",
           "type": "array",
           "items": {
             "type": "string"

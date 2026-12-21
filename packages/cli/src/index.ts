@@ -1356,7 +1356,6 @@ export async function materializeWorkspacePolicy(input: {
         defaultGit: 'task_branch',
         allowedCommands,
         writePaths,
-        requireLocalConfirmationFor: ['network.allowlisted_domains', 'git.push', 'merge', 'deploy'],
       },
       skills: { automaticInstall: true, automaticPromotionMaxRisk: 'R2', canaryPercent: 10 },
       retention: { rawLocalDays: 30, capsuleServerDays: 90 },
