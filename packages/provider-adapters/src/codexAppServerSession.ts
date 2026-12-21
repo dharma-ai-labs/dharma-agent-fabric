@@ -87,10 +87,10 @@ async function assertRestrictedProfile(transport: CodexAppServerTransport, works
   const network = object(profile.network);
   const disabledNetworkOptions = ['domains', 'unix_sockets', 'proxy_url', 'socks_url', 'enable_socks5',
     'enable_socks5_udp', 'allow_upstream_proxy', 'dangerously_allow_non_loopback_proxy',
-    'dangerously_allow_all_unix_sockets', 'mode', 'allow_local_binding', 'mitm'];
-  if (Object.keys(profile).some(key => !['description', 'extends', 'workspace_roots', 'filesystem', 'network'].includes(key))
+    'dangerously_allow_all_unix_sockets', 'mode', 'allow_local_binding', 'mitm', 'transparent_tcp'];
+  if (Object.keys(profile).some(key => !['description', 'extends', 'workspace_roots', 'filesystem', 'network', 'credentials'].includes(key))
     || (profile.description != null && (typeof profile.description !== 'string' || profile.description.length > 1000))
-    || profile.extends != null || profile.workspace_roots != null
+    || profile.extends != null || profile.workspace_roots != null || profile.credentials != null
     || filesystem[':minimal'] !== 'read'
     || Object.keys(filesystem).some(key => !['glob_scan_max_depth', ':minimal', ':workspace_roots'].includes(key)
       && !Object.hasOwn(additionalFilesystemRules, key))
