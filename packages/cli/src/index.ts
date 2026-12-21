@@ -157,6 +157,7 @@ import { codexQueueWatcherView, writeSessionWatchRecord } from './sessionWatchSt
 import { codexQueueWatchPlan, relayVerifiedCodexPath, startCodexQueueWatcherProcess, superviseCodexQueueWatchers,
   type CodexQueueWatchPlan } from './codexQueueWatchers.js';
 import { claudeHookCommand, readHookStdin } from './claudeSessionHook.js';
+import { approvalCommandExitCode, openDeviceApprovalClient, parseApprovalCommand, runApprovalCommand } from './approvalGuardCheck.js';
 import { openCodexAppServerTransport } from '@dharma-ai-labs/agent-fabric-provider-adapters/experimental/codex-transport';
 import { readCodexPublicContext } from '@dharma-ai-labs/agent-fabric-provider-adapters/experimental/codex-session';
 import { createNamedSessionTrust, isNamedSessionOwnerReceipt, isNamedSessionReconnectReceipt, renewNamedSessionLifetime } from './namedSessionTrust.js';
@@ -307,6 +308,8 @@ export function formatCommandOutput(value:unknown):string{
 
 export function commandExitCode(argv: string[], value: Output): number {
   const { positional, flags } = parseCliOptions(argv);
+  // An approval answer: 0 only for a verified allowed check or a verified spend, 1 for every refusal.
+  if (positional[0] === 'approvals' && !flags.has('help') && !flags.has('version')) return approvalCommandExitCode(value);
   // A refused command sandbox is an answer, not an error: exit 1 with the typed reason printed.
   if (positional[0] === 'relay' && positional[1] === 'sandbox' && positional[2] === 'status') return relaySandboxStatusExitCode(value);
   if(positional[0]==='relay'&&positional[1]==='upgrade'
@@ -10852,6 +10855,13 @@ export async function run(argv: string[], captureContext?: AssignedCaptureComman
   }
   if (flags.has('help') || command === 'help') return USAGE;
   if (flags.has('version') || command === 'version') return { version: VERSION };
+  if (command === 'approvals') {
+    // The local approval guard's call: signed with this device's identity, fail closed (approvalGuardCheck.ts).
+    const parsed = parseApprovalCommand(positional, flags, repeated,
+      flags.get('target-stdin') === true ? await readHookStdin(process.stdin) : undefined);
+    return runApprovalCommand(parsed, { relayVersion: VERSION,
+      openClient: () => openDeviceApprovalClient({ configPath: configPath(), statePath: protocolStatePath() }) });
+  }
   if(command==='signing-recovery'){
     if(positional.length!==1||[...repeated.values()].some(values=>values.length!==1)
       ||[...flags.keys()].some(key=>!['name','workspace-id','operation-id','apply','json'].includes(key))
@@ -11295,7 +11305,7 @@ if (isDirectExecution(process.argv[1], import.meta.url)) {
     print(value);
     process.exitCode = commandExitCode(argv, value);
     // A hook ends once its output is written: a pending relay socket (up to 90 s) must not keep it alive.
-    if (argv[0] === 'hook') process.stdout.write('', () => process.exit());
+    if (argv[0] === 'hook' || argv[0] === 'approvals') process.stdout.write('', () => process.exit());
   }).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
     process.stderr.write(`${message}\n`);
