@@ -3551,11 +3551,11 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
   try {
     const origin = normalizeHqUrl(required(flags, 'portal-url'));
     const organizationId = required(flags, 'organization-id'), setupReference = required(flags, 'setup-reference');
-    // A dry run changes nothing on this host, so it plans without the host checks.
+    // A dry run keeps the secure-store check it always ran and plans without the newer host checks.
     const hostChecks = process.platform === 'linux' && !flags.has('dry-run');
     // The device key lives in the system secure store. Check it before any input, portal request or provider.
     // The relay unit uses the systemd user manager's bus, so a private session bus would only fail the next check.
-    if (hostChecks && !await preflightCodexSetupSecureStore()) {
+    if (process.platform === 'linux' && !await preflightCodexSetupSecureStore()) {
       return {ok: false, stage: 'setup_secure_store_unavailable', code: 'setup_secure_store_unavailable',
         effects: false, fix: 'Install libsecret-tools (secret-tool) and run an unlocked Secret Service keyring, such as'
           + ' gnome-keyring, on the systemd user bus: run `loginctl enable-linger $USER`, start the keyring under the systemd'

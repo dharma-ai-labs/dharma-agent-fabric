@@ -526,6 +526,9 @@ export async function systemdUserBusSecureStoreUnavailable(options: RelayAutosta
       return split > 0 ? [[line.slice(0, split), line.slice(split + 1)] as [string, string]] : [];
     }));
   } catch { return false; } // No user manager: its own preflight reports that.
+  // show-environment shell-quotes some values ('...', "..." or $'...'). A quoted value is not an address this check
+  // can use, so it fails open rather than block a working machine.
+  if (['DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR'].some(name => /^(?:'|"|\$')/.test(manager.get(name) ?? ''))) return false;
   const source = options.env ?? process.env;
   const bus = manager.get('DBUS_SESSION_BUS_ADDRESS') || `unix:path=/run/user/${uid}/bus`;
   // The caller's own preflight already probed this bus.
