@@ -91,3 +91,21 @@ test('a failing setup pass is recorded with its code and reported when the wait 
   assert.deepEqual(w.state.records.at(-1), { outcome: 'failed', rolloutId: 'rollout-1', bundleId: 'bundle-1',
     errorCode: 'install_failed:rolled_back' });
 });
+
+test('setup reports whether its pass ran, maps a busy activation lock and stops preparing at the deadline', async () => {
+  const module = await load(), w = world();
+  const deadlines: unknown[] = [];
+  const advance = module.setupSkillActivationAdvance({ ...w.steps, provider: 'codex',
+    prepare: async (deadline: unknown) => { deadlines.push(deadline); return w.bundle(); },
+    withLocks: async (_deadline: number, operation: () => Promise<unknown>) => operation(),
+    record: async (result: Result) => { w.state.records.push(result); } }) as unknown as
+    (observed: RepositoryReadinessObservation, context: { deadline: number }) => Promise<unknown>;
+  assert.equal(await advance({ state: 'processing', ready: false, candidateId: 'c' }, { deadline: 300_000 }), false);
+  assert.equal(await advance({ state: 'published', ready: false, candidateId: 'c' }, { deadline: 300_000 }), true);
+  assert.deepEqual(deadlines, [300_000], 'the fresh preparation is bounded by the wait deadline');
+  const busy = module.setupSkillActivationAdvance({ ...w.steps, provider: 'codex',
+    withLocks: async () => { throw new Error('Timed out waiting for the workspace skill activation lock.'); },
+    record: async () => {} }) as unknown as (observed: RepositoryReadinessObservation, context: { deadline: number }) => Promise<unknown>;
+  await assert.rejects(busy({ state: 'published', ready: false, candidateId: 'c' }, { deadline: 300_000 }),
+    (error: { code?: string; retryAfterMs?: number }) => error.code === 'skill_activation_lock_busy' && error.retryAfterMs === 15_000);
+});

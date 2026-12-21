@@ -138,3 +138,35 @@ test('a failing advance runs at most once a minute and its code is the timeout d
   assert.ok(deadlines.every(deadline => deadline === 300_000), 'each attempt is bounded by the wait deadline');
   assert.equal(result.code, 'install_failed:rolled_back');
 });
+
+// The production advance interval: an observation that runs no pass must not use up the minute.
+type Loose = Parameters<typeof waitForRepositoryReadiness>[1];
+async function productionWait(state: (at: number) => RepositoryReadinessObservation['state'],
+  advance: (observed: RepositoryReadinessObservation, at: number) => Promise<boolean>) {
+  let clock = 0;
+  const result = await waitForRepositoryReadiness(async () => observation(state(clock)), {
+    maximumWaitMs: 300_000, intervalMs: 5_000, now: () => clock, wait: async delayMs => { clock += delayMs; },
+    advance: async (observed: RepositoryReadinessObservation) => advance(observed, clock) } as unknown as Loose);
+  return result;
+}
+
+test('a package published shortly before the deadline still gets its activation pass', async () => {
+  const passes: number[] = [];
+  await productionWait(at => at < 250_000 ? 'processing' : 'published', async (observed, at) => {
+    if (observed.state !== 'published') return false;
+    passes.push(at); return true;
+  });
+  assert.equal(passes[0], 250_000, `passes: ${passes.join(', ')}`);
+});
+
+test('a pass that found the activation lock busy retries once after about 15 s, then once a minute', async () => {
+  const passes: number[] = [];
+  const result = await productionWait(() => 'published', async (_observed, at) => {
+    passes.push(at);
+    throw Object.assign(new Error('private-placeholder'), { code: 'skill_activation_lock_busy', retryAfterMs: 15_000 });
+  });
+  assert.deepEqual(passes.slice(0, 3), [0, 15_000, 75_000]);
+  assert.ok(passes.length <= 6, `attempts in 300 s: ${passes.length}`);
+  assert.ok(passes.slice(2).every((at, index) => at - passes[index + 1]! >= 60_000), 'one early retry only');
+  assert.equal(result.code, 'skill_activation_lock_busy');
+});
