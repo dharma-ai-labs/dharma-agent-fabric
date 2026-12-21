@@ -395,3 +395,20 @@ test('CLI pins contracts and task-runner published with the contained task class
   for (const consumer of [cli, runner, lifecycle]) assert.equal(consumer.dependencies[contracts.name], contracts.version);
   assert.equal(cli.dependencies[runner.name], runner.version);
 });
+
+test('CLI release that pins the contained task class is newer than the published 0.2.247', async () => {
+  const manifest = async workspace => JSON.parse(await readFile(resolve(sourceRoot, 'packages', workspace, 'package.json'), 'utf8'));
+  const [cli, contracts, runner] = await Promise.all(['cli', 'contracts', 'task-runner'].map(manifest));
+  // CLI 0.2.247 is on npm pinned to contracts 0.1.19 and task-runner 0.1.54. The pins to contracts 0.1.20 and
+  // task-runner 0.1.55 reach users only in a new CLI version, and the publish job skips a version already on npm.
+  assert.ok(cli.version.localeCompare('0.2.248', undefined, {numeric: true}) >= 0,
+    `CLI ${cli.version} is already published with the old contracts and task-runner pins`);
+  const source = await readFile(resolve(sourceRoot, 'packages', 'cli', 'src', 'index.ts'), 'utf8');
+  assert.deepEqual([...source.matchAll(/^const VERSION = '([^']+)';$/gm)].map(match => match[1]), [cli.version]);
+  const lock = JSON.parse(await readFile(resolve(sourceRoot, 'package-lock.json'), 'utf8'));
+  for (const [workspace, current] of [['cli', cli], ['contracts', contracts], ['task-runner', runner]]) {
+    assert.equal(lock.packages[`packages/${workspace}`].version, current.version);
+  }
+  assert.equal(lock.packages['packages/cli'].dependencies[contracts.name], contracts.version);
+  assert.equal(lock.packages['packages/cli'].dependencies[runner.name], runner.version);
+});
