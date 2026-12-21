@@ -49,7 +49,7 @@ async function readiness(module: Module, w: ReturnType<typeof world>) {
   let clock = 0;
   return waitForRepositoryReadiness(async () => ({ state: 'published', ready: w.state.active === 'bundle-1', candidateId: 'c' }),
     { maximumWaitMs: 300_000, intervalMs: 5_000, now: () => clock, wait: async delayMs => { clock += delayMs; },
-      advance: setupAdvance(module, w) });
+      advance: setupAdvance(module, w) as unknown as (observed: RepositoryReadinessObservation) => Promise<void> });
 }
 
 test('a cached bundle that is already active is discarded, not installed again', async () => {

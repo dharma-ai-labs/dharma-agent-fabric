@@ -130,7 +130,9 @@ test('a failing advance runs at most once a minute and its code is the timeout d
       deadlines.push(context.deadline);
       throw Object.assign(new Error('private-placeholder'), { code: 'install_failed:rolled_back' });
     } };
-  const result = await waitForRepositoryReadiness(async () => observation('published'), options);
+  // Loose so the test builds against a waiter whose advance does not take a context yet.
+  const result = await waitForRepositoryReadiness(async () => observation('published'),
+    options as unknown as Parameters<typeof waitForRepositoryReadiness>[1]);
   assert.equal(result.outcome, 'pending');
   assert.ok(deadlines.length >= 1 && deadlines.length <= 5, `attempts in 300 s: ${deadlines.length}`);
   assert.ok(deadlines.every(deadline => deadline === 300_000), 'each attempt is bounded by the wait deadline');
