@@ -69,7 +69,7 @@ import { currentRepositoryRelayFailure, repositoryRelayObservationReady, runRegi
   selectRepositoryRelayRegistrations, serializeRelayWork, waitForRelayRefresh,
   repositoryRelayFailureReceipt, repositoryRelayTimestampMs, retrySigningControlBusy, withRepositoryRelayStage,
   appendRepositoryRelayFailureHistory, currentRepositoryRelayFailureHistory, recentRepositoryRelayFailure,
-  isolateRelayEvidenceStage, REPOSITORY_RELAY_FAILURE_CODES, repositoryRelayFailureRemedy,
+  isolateRelayEvidenceStage, REPOSITORY_RELAY_FAILURE_CODES, repositoryRelayFailureRemedy, relayCredentialEpoch, wakeRepositoryRelays,
   type RepositoryRelayFailureHistory, type RepositoryRelayObservation } from './repositoryRelaySupervisor.js';
 import { relayOpenFailureRemedyForHost } from './relayOpenFailure.js';
 import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, discardUnfinishedRelayStartup, enableRelayAutostart, inspectOwnedRelayAutostart, relayAutostartStatus, relayAutostartTelemetry, startRelayAutostart, startupPreflightFailure, stopRelayAutostart, type RelayAutostartState } from './relayAutostart.js';
@@ -2552,6 +2552,8 @@ async function startRelayDaemon(policyPath: string) {
     if (attempt < 79) await new Promise((resolveWait) => setTimeout(resolveWait, 250));
   }
   if (!supervisorReady) throw new Error('The relay supervisor did not become ready after bootstrap.');
+  // A relay that was already running may sit in its credential retry after this setup changed the enrollment.
+  if (alreadyRunning) await step(() => wakeRepositoryRelays(dharmaHome()));
   const readiness = await waitForRelayReadiness({ expectedVersion: VERSION, attempts: 120, delayMs: 1000, processState: async () => {
     await hostScope?.assert();
     if (await relayProcessState() !== 'running') return 'stopped';
@@ -10216,7 +10218,8 @@ async function relayStart(flags: Map<string, string | boolean>,
       await writer(() => recordRepositoryRelayFailure(event, { organizationId: config.organizationId,
         deviceId: config.deviceId, pid: process.pid, ...pidState }));
     };
-    await runRegisteredRepositoryRelays({ signal: controller.signal, list: async () => {
+    await runRegisteredRepositoryRelays({ signal: controller.signal,
+      credentialEpoch: () => relayCredentialEpoch(dharmaHome()), list: async () => {
       const currentConfig = await readDeviceConfig();
       if (currentConfig?.organizationId !== config.organizationId || currentConfig.deviceId !== config.deviceId) {
         throw new Error('Relay enrollment changed.');
