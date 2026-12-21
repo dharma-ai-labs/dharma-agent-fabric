@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { access, readFile, realpath, stat } from 'node:fs/promises';
+import { access, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 function contains(parent: string, child: string): boolean {
@@ -7,15 +7,34 @@ function contains(parent: string, child: string): boolean {
   return path === '' || (path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path));
 }
 
+// Codex 0.179 execs its sandbox launcher from CODEX_HOME/tmp inside the sandbox, and a
+// nested read cannot reopen a denied directory. Deny every other top-level entry instead.
+// Entries are listed, never followed: a symlink is denied as a path.
+async function codexHomeDenials(home: string): Promise<string[]> {
+  const denials = new Set([join(home, 'auth.json')]);
+  let entries;
+  try { entries = await readdir(home, { withFileTypes: true }); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [...denials];
+    throw error;
+  }
+  for (const entry of entries) {
+    if (entry.name !== 'tmp' || !entry.isDirectory()) denials.add(join(home, entry.name));
+  }
+  return [...denials].sort();
+}
+
 // Sandbox children need the installed public provider code, never its private home.
 export async function namedCodexFilesystem(input: {
   environment: NodeJS.ProcessEnv; workspace: string; privateRoots: string[]; writeRoots: string[];
-  nodeExecutable?: string;
+  codexHome?: string; nodeExecutable?: string;
 }): Promise<{ peer: string; work: string; runtimeRoots: string[]; environment: NodeJS.ProcessEnv; providerExecutable: string;
   additionalFilesystemRules: Readonly<Record<string, 'read' | 'deny'>> }> {
   // A child denial is already covered by its parent. Materializing both can
   // require creating a socket placeholder under a read-only denied directory.
-  const privateRoots = [...new Set(input.privateRoots.map(root => resolve(root)))];
+  const codexHome = input.codexHome === undefined ? undefined : resolve(input.codexHome);
+  const privateRoots = [...new Set([...input.privateRoots, ...(codexHome ? await codexHomeDenials(codexHome) : [])]
+    .map(root => resolve(root)))];
   const denied = privateRoots.filter(root => !privateRoots.some(parent => parent !== root && contains(parent, root)));
   const runtimeRoots: string[] = [];
   const environment = { ...input.environment };
@@ -75,8 +94,9 @@ export async function namedCodexFilesystem(input: {
     environment.PATH = [dirname(node), ...(environment.PATH || '').split(delimiter)
       .filter(root => root !== dirname(node))].join(delimiter);
   }
+  const protectedRoots = codexHome ? [...denied, codexHome] : denied;
   for (const root of runtimeRoots) {
-    if (contains(input.workspace, root) || denied.some(privateRoot => contains(root, privateRoot) || contains(privateRoot, root))) {
+    if (contains(input.workspace, root) || protectedRoots.some(privateRoot => contains(root, privateRoot) || contains(privateRoot, root))) {
       throw new Error('named_session_provider_runtime_scope_invalid');
     }
   }
