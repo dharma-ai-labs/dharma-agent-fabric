@@ -786,14 +786,13 @@ test('every segment states why it has no skill versions, and capture goes on', a
   let calls = 0;
   await captureSessionSegments(input(flaky, { store: flakyStore.store, now: later, sessionSkillVersions: async () => {
     calls += 1;
-    if (calls === 2) throw new Error('transient');
+    if (calls === 1) throw new Error('transient');
     return observed([LESSONS_V2]);
   } }));
   const states = flakyStore.committed.map((capsule) => capsule.skillVersionsState);
-  assert.ok(states.length >= 3, `expected several segments, got ${states.length}`);
-  assert.equal(states[0], 'observed');
-  assert.ok(states.includes('unverified'));
-  assert.equal(states.at(-1), 'observed');
+  assert.ok(states.length >= 2, `expected several segments, got ${states.length}`);
+  assert.equal(states[0], 'unverified');
+  assert.deepEqual(new Set(states.slice(1)), new Set(['observed']));
 
   // A session first captured before the device recorded versions is never stamped later.
   const base = await fixture('dharma-segments-skill-legacy-', 30, { outputBytes: 2_000 });
