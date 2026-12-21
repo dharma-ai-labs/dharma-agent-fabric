@@ -55,6 +55,26 @@ test('relay permits only signed POSTs to the exact provider-session operations',
   }
 });
 
+test('relay permits only the device approval check and spend; creating, listing and revoking stay with a signed-in person', () => {
+  const base = '/api/v1/orgs/org_customer/agent-fabric/approvals';
+  const id = '6f1d2c3b-4a5e-4f60-8172-93a4b5c6d7e8';
+  for (const pathname of [`${base}/check`, `${base}/${id}/consume`]) {
+    const parsed = parseRelayRequest({ ...request, pathname });
+    assert.equal(parsed.pathname, pathname);
+    assert.equal(parsed.headers.authorization, undefined);
+    assert.equal(parsed.headers.cookie, undefined);
+    assert.throws(() => parseRelayRequest({ ...request, pathname, method: 'GET', body: '' }), /route_not_allowed/);
+    assert.throws(() => parseRelayRequest({ ...request, pathname, headers: {} }), /signed_headers_required/);
+    for (const suffix of ['/all', '?admin=true']) {
+      assert.throws(() => parseRelayRequest({ ...request, pathname: `${pathname}${suffix}` }), /route_not_allowed/);
+    }
+  }
+  for (const pathname of [base, `${base}/${id}/revoke`, `${base}/${id}`, `${base}/not-an-id/consume/x`]) {
+    assert.throws(() => parseRelayRequest({ ...request, pathname }), /route_not_allowed/);
+    assert.throws(() => parseRelayRequest({ ...request, pathname, method: 'GET', body: '' }), /route_not_allowed/);
+  }
+});
+
 test('relay permits only the exact session-messaging routes, each with its own method', () => {
   const base = '/api/v1/orgs/org_customer/agent-fabric';
   const id = 'd327bcce-2314-4c92-a6b7-13ec5570c1ee';

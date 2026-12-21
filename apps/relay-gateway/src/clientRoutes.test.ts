@@ -38,6 +38,7 @@ const EXAMPLES: Record<string, (string | number)[]> = {
   requestId: ['d2a7f4c9-1e56-4b83-9f20-6c3e8a5b7d14'],
   taskId: ['5e8c2a1f-4b97-4d30-8a6c-7f1e9b2d0c43'],
   decisionId: ['9f3a6b0d-8c25-4e71-b4d9-3a7c5e1f2b68'],
+  approvalId: ['6f1d2c3b-4a5e-4f60-8172-93a4b5c6d7e8'],
   bundleId: ['c6d1e8f3-0a74-4b29-9c5e-8b2f4a7d1e90'],
   sessionId: ['e7b4d2a9-3c61-4f58-a0d7-4b8e6c1f9a25'],
   id: ['1a5f9c3e-6d82-4a07-8e4b-5c9d2f7a3b16'],
