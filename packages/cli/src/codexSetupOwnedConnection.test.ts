@@ -7,6 +7,7 @@ import ts from 'typescript';
 import {prepareCodexBootstrapHost} from './bootstrapHostScope.js';
 import {captureCodexSetupUserPrompt, captureCodexSetupPromptBinding} from './codexSetupUserPrompt.js';
 import {sourceRepositoryFingerprint} from './index.js';
+import {classifyCodexSetupFailure} from './codexSetupDiagnostic.js';
 
 // Actual declarations with explicitly synthetic provider/filesystem boundaries.
 async function declaration(file: string, name: string, dependencies: Record<string, unknown>) {
@@ -24,6 +25,7 @@ async function declaration(file: string, name: string, dependencies: Record<stri
 async function connectionFixture() {
   const signal = new AbortController(); let allowed = true, account = 'synthetic@example.test';
   let launches = 0, closes = 0, profileFails = false, filesystemFails = false;
+  let sessionBus: string | undefined;
   let launch: any, filesystem: any;
   const transport = {signal: new AbortController().signal,
     async request(method: string, params: unknown) {
@@ -33,7 +35,8 @@ async function connectionFixture() {
   const open = await declaration('codexSetupOwnedConnection.ts', 'openCodexSetupOwnedConnection', {
     process: {platform: 'linux', env: {SYNTHETIC_SECRET: 'must-not-be-forwarded'}}, resolve,
     homedir: () => resolve('synthetic-provider-parent'),
-    namedCodexEnvironment: () => ({PATH: '/synthetic/public/bin', CODEX_HOME: resolve('synthetic-provider-private')}),
+    namedCodexEnvironment: () => ({PATH: '/synthetic/public/bin', CODEX_HOME: resolve('synthetic-provider-private'),
+      ...(sessionBus ? {DBUS_SESSION_BUS_ADDRESS: sessionBus} : {})}),
     namedCodexFilesystem: async (input: unknown) => {
       filesystem = input; if (filesystemFails) throw new Error('synthetic filesystem failure');
       return {peer: 'synthetic-readonly-profile', additionalFilesystemRules: {synthetic: 'deny'}, providerExecutable: '/synthetic/verified-provider/codex',
@@ -47,7 +50,7 @@ async function connectionFixture() {
   const input = {workspace: resolve('synthetic-source'), deviceHome: resolve('synthetic-device-private'),
     expectedAccountEmail: 'synthetic@example.test', signal: signal.signal, current: async () => allowed};
   return {open, input, signal, transport, setAllowed(value: boolean) {allowed = value;},
-    setAccount(value: string) {account = value;}, failProfile() {profileFails = true;}, failFilesystem() {filesystemFails = true;},
+    setAccount(value: string) {account = value;}, setSessionBus(value: string) {sessionBus = value;}, failProfile() {profileFails = true;}, failFilesystem() {filesystemFails = true;},
     get counts() {return {launches, closes};}, get launch() {return launch;}, get filesystem() {return filesystem;}};
 }
 
@@ -66,6 +69,13 @@ test('owning connection uses fixed official readonly launch and denies private r
   assert.equal(await connection.current(), true);
   f.setAccount('foreign@example.test'); assert.equal(await connection.current(), false);
   await connection.close(); await connection.close(); assert.equal(f.counts.closes, 1);
+});
+test('owning connection denies the session bus socket path, not its address parameters', async () => {
+  const f = await connectionFixture(); f.setSessionBus(`unix:path=/run/user/1000/bus,guid=${'0123456789abcdef'.repeat(2)}`);
+  const connection = await f.open(f.input);
+  assert.ok(f.filesystem.privateRoots.includes('/run/user/1000/bus'));
+  assert.ok(!f.filesystem.privateRoots.some((root: string) => root.includes(',')));
+  await connection.close();
 });
 for (const cause of ['withdrawn', 'cancelled', 'filesystem'] as const) {
   test(`owning connection stops ${cause} before spawning`, async () => {
@@ -107,20 +117,21 @@ test('current-account selection never accepts a conflicting empty exact-account 
 async function controllerFixture() {
   const now = Date.now(), id = (n: number) => `${String(n).padStart(8, '0')}-1111-4111-8111-111111111111`;
   let allowed = true, connections = 0, starts = 0, connectionCloses = 0, hostCloses = 0;
+  let startFailure: Error | undefined;
   let started: any, settle!: () => void, failStart = false, withdrawAfterStart = false, sourceMatches = true, contractMatches = true;
   const settled = new Promise<void>(done => {settle = done;});
   const connection = {transport: {original: true}, additionalFilesystemRules: {private: 'deny'},
     current: async () => allowed, close: async () => {connectionCloses++;}};
   const open = await declaration('index.ts', 'openCodexBootstrapNativeHost', {prepareCodexBootstrapHost,
     captureCodexSetupUserPrompt, captureCodexSetupPromptBinding, sourceRepositoryFingerprint,
-    currentBootstrapHostScope: () => undefined,
+    currentBootstrapHostScope: () => undefined, classifyCodexSetupFailure,
     preflightBootstrapWorkspaceIdentity: async () => ({fingerprint: sourceMatches
       ? sourceRepositoryFingerprint('https://example.test/source.git').fingerprint : `sha256:${'e'.repeat(64)}`}),
     loadAgentFabricOnboardingContract: async () => ({sha256: (contractMatches ? 'c' : 'e').repeat(64)}),
     dharmaHome: () => resolve('synthetic-device-private'),
     openCodexSetupOwnedConnection: async () => {connections++; return connection;},
     startCodexBootstrapNativeHost: async (input: unknown) => {
-      starts++; started = input; if (failStart) throw new Error('secret provider details');
+      starts++; started = input; if (startFailure) throw startFailure; if (failStart) throw new Error('secret provider details');
       if (withdrawAfterStart) allowed = false;
       return {threadId: 'fixture-thread', turnId: 'fixture-turn', settled, close: async () => {hostCloses++; settle();}};
     }});
@@ -134,7 +145,7 @@ async function controllerFixture() {
       issuedAt: new Date(now - 1000).toISOString(), expiresAt: new Date(now + 60_000).toISOString()}};
   return {open, input, connection, settle, get started() {return started;},
     setAllowed(value: boolean) {allowed = value;}, failStart() {failStart = true;}, withdrawAfterStart() {withdrawAfterStart = true;},
-    failSource() {sourceMatches = false;}, failContract() {contractMatches = false;},
+    failStartWith(error: Error) {startFailure = error;}, failSource() {sourceMatches = false;}, failContract() {contractMatches = false;},
     get counts() {return {connections, starts, connectionCloses, hostCloses};}};
 }
 test('official controller carries only its owned connection and original budget into native composition', async () => {
@@ -237,4 +248,22 @@ test('controller drains both captured owners when authority withdraws during sta
   const f = await controllerFixture(); f.withdrawAfterStart();
   await assert.rejects(f.open(f.input), /^Error: codex_setup_owned_start_unqualified$/);
   assert.equal(f.counts.connectionCloses, 1); assert.equal(f.counts.hostCloses, 1);
+});
+
+test('controller keeps the fixed cause code of a native startup failure without its private detail', async () => {
+  const f = await controllerFixture();
+  f.failStartWith(new Error('codex_setup_native_start_failed', {cause: new Error('setup_secure_store_unavailable',
+    {cause: new Error('spawn secret-tool ENOENT')})}));
+  const error = await f.open(f.input).then(() => assert.fail('controller start succeeded'), (caught: unknown) => caught);
+  assert.equal((error as Error).message, 'codex_setup_owned_start_unqualified');
+  assert.equal(classifyCodexSetupFailure(error, 'bootstrap').category, 'setup_secure_store_unavailable');
+  let cause: unknown = error;
+  for (let depth = 0; depth < 6 && cause instanceof Error; depth++, cause = cause.cause) {
+    assert.doesNotMatch(cause.message, /secret-tool|ENOENT/);
+  }
+  assert.equal(f.counts.connectionCloses, 1);
+  const unclassified = await controllerFixture(); unclassified.failStart();
+  const hidden = await unclassified.open(unclassified.input).then(() => assert.fail('controller start succeeded'), (caught: unknown) => caught);
+  assert.equal(classifyCodexSetupFailure(hidden, 'bootstrap').category, 'setup_runtime_unclassified');
+  assert.equal((hidden as Error).cause, undefined);
 });

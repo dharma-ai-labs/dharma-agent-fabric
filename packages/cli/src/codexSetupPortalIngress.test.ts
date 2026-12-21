@@ -46,6 +46,7 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
   let reconcile: (() => Promise<unknown>) | undefined;
   let hostDiagnostics: Readonly<CodexSetupFailureDiagnostic>[] = [];
   let hostFailure: Error | undefined;
+  let secureStoreReady = true, storeChecks = 0, accountFailure: Error | undefined;
   let completion: any = {operationId: prepared.intent.operationId, setupReference: reference,
     readinessReceiptId: '44444444-4444-4444-8444-444444444444'};
   let result: any = {ok: true, stage: 'complete', sharedRepositoryReady: true}, launched: any, resumed: Map<string, any> | undefined;
@@ -55,6 +56,7 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
     currentBootstrapHostScope: () => undefined,
     process: process_, normalizeHqUrl: (value: string) => new URL(value).origin,
     required: (flags: Map<string, any>, key: string) => {if (!flags.get(key)) throw new Error('missing'); return flags.get(key);},
+    preflightCodexSetupSecureStore: async () => {storeChecks++; return secureStoreReady;},
     readCodexSetupPublicStdin: async () => {counts.inputs++; return prepared.initialUserPrompt;},
     requestCodexSetupHostPreparation: async (input: any) => {
       counts.preparations++;
@@ -76,7 +78,7 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
     preflightBootstrapWorkspaceIdentity: async () => ({fingerprint: sourceMatches ? prepared.intent.repositoryFingerprint : 'foreign'}),
     readBootstrapSourceIdentityForRequalification: async () => ({fingerprint: sourceMatches ? prepared.intent.repositoryFingerprint : 'foreign'}),
     detectBootstrapProvider: async () => harness,
-    openCodexSetupOwnedConnection: async () => {counts.accounts++; return {accountEmail: 'provider@example.test', close: async () => {
+    openCodexSetupOwnedConnection: async () => {counts.accounts++; if (accountFailure) throw accountFailure; return {accountEmail: 'provider@example.test', close: async () => {
       counts.accountCloses++; if (changeOnAccountClose) changed = true;
     }};},
     openCodexBootstrapFromPortalCommand: async (input: any) => {
@@ -120,6 +122,8 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
     setReconcile: (operation: () => Promise<unknown>) => {reconcile = operation;},
     setHostDiagnostics: (value: Readonly<CodexSetupFailureDiagnostic>[]) => {hostDiagnostics = value;},
     failHost: (value: Error) => {hostFailure = value;},
+    secureStoreUnavailable: () => {secureStoreReady = false;}, get storeChecks() {return storeChecks;},
+    failAccount: (value: Error) => {accountFailure = value;},
     get launched() {return launched;}, get resumed() {return resumed;}};
 }
 
@@ -206,6 +210,40 @@ test('public dry-run prepares binding but launches no provider, reserves nothing
   assert.equal(result.ok, true); assert.equal(result.effects, false); assert.equal(result.enrollmentChanged, false);
   assert.deepEqual(f.counts, {inputs: 1, preparations: 1, accounts: 0, accountCloses: 0, hosts: 0, closes: 0, reserves: 0, resumes: 0});
   assert.equal(f.process.listenerCount('SIGINT'), 0); assert.equal(f.process.listenerCount('SIGTERM'), 0);
+});
+
+test('an unusable Linux secure store stops setup before public input, any portal request or provider', async () => {
+  for (const mode of ['stdin', 'portal'] as const) {
+    const f = await fixture(mode); f.secureStoreUnavailable();
+    const result = await f.ingress(f.flags);
+    assert.equal(result.ok, false); assert.equal(result.stage, 'setup_secure_store_unavailable');
+    assert.equal(result.code, 'setup_secure_store_unavailable'); assert.equal(result.effects, false);
+    assert.match(result.fix, /libsecret-tools/); assert.match(result.fix, /D-Bus session/); assert.match(result.fix, /unlocked Secret Service/);
+    assert.equal(f.storeChecks, 1);
+    assert.deepEqual(f.counts, {inputs: 0, preparations: 0, accounts: 0, accountCloses: 0, hosts: 0, closes: 0, reserves: 0, resumes: 0});
+    assert.equal(f.process.listenerCount('SIGINT'), 0); assert.equal(f.process.listenerCount('SIGTERM'), 0);
+  }
+});
+
+test('a usable Linux secure store is checked once before setup proceeds', async () => {
+  const f = await fixture('portal'); const result = await f.ingress(f.flags);
+  assert.equal(result.ok, true); assert.equal(f.storeChecks, 1);
+});
+
+test('an unqualified owned account connection keeps its fixed code', async () => {
+  const f = await fixture('portal'); f.failAccount(new Error('codex_setup_owned_connection_unqualified'));
+  const result = await f.ingress(f.flags);
+  assert.equal(result.ok, false); assert.equal(result.code, 'codex_setup_owned_connection_unqualified');
+  assert.equal(f.counts.hosts, 0);
+});
+
+test('an unconfinable session bus surfaces its own code and fix instead of the catch-all', async () => {
+  const f = await fixture('portal'); f.failAccount(new Error('named_session_os_transport_invalid'));
+  const result = await f.ingress(f.flags);
+  assert.equal(result.ok, false); assert.equal(result.code, 'named_session_os_transport_invalid');
+  assert.equal(result.diagnostics.at(-1).category, 'named_session_os_transport_invalid');
+  assert.match(result.fix, /unix:path session bus \(DBUS_SESSION_BUS_ADDRESS=unix:path=/);
+  assert.equal(f.counts.hosts, 0);
 });
 
 test('missing provider-cost value is rejected before public input or any admission', async () => {

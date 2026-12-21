@@ -38,3 +38,17 @@ test('proxy settings cannot transmit credentials or broaden the qualified networ
     }
   }
 });
+
+test('the standard session bus address with its server guid is accepted unchanged', () => {
+  const address = `unix:path=/run/user/1000/bus,guid=${'0123456789abcdef'.repeat(2)}`;
+  assert.equal(namedCodexEnvironment({ DBUS_SESSION_BUS_ADDRESS: address }).DBUS_SESSION_BUS_ADDRESS, address);
+});
+
+test('abstract, guid-only and malformed guid session bus addresses are still refused', () => {
+  const guid = '0123456789abcdef'.repeat(2);
+  for (const value of [`unix:abstract=/tmp/dbus-x,guid=${guid}`, 'unix:abstract=/tmp/dbus-x', `unix:guid=${guid}`,
+    'unix:path=/run/user/1000/bus,guid=XYZ', `unix:path=/run/user/1000/bus,guid=${guid},tcp:host=foreign`,
+    `unix:path=/run/user/1000/bus,guid=${guid}0`, `unix:path=/run/user/1000/bus,guid=${guid.toUpperCase()}`]) {
+    assert.throws(() => namedCodexEnvironment({ DBUS_SESSION_BUS_ADDRESS: value }), /named_session_os_transport_invalid/);
+  }
+});
