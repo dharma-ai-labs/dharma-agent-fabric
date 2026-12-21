@@ -97,7 +97,8 @@
         "setup_vault_unavailable",
         "named_session_os_transport_invalid",
         "codex_setup_intent_expired",
-        "setup_systemd_user_unavailable"
+        "setup_systemd_user_unavailable",
+        "setup_relay_identity_store_unavailable"
         ]}
       ]
     }

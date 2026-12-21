@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { assertContainerStartupOwnership, containerEntrypointAvailable, containerStartupControl, containerStartupState, ownsContainerStartup,
   containerStartupPaused,writeContainerRegistration, readContainerRegistration, type ContainerRuntime, type ContainerRelayRegistration } from './containerRelayLifecycle.js';
 import { currentBootstrapHostScope } from './bootstrapHostScope.js';
+import { preflightCodexSetupSecureStore } from './codexSetupSecureStore.js';
 import {assertWslHostPreflight,assertWslRelayHostPaused,pauseWslRelayHost, disableWslRelayHost, enableWslRelayHost, startWslRelayHost,
   wslRelayHostStatus, type WslHostOptions} from './wslRelayHost.js';
 
@@ -502,6 +503,23 @@ async function assertSystemdUserManager(run: Runner) {
     throw new Error('systemd_user_unavailable: the systemd user manager did not answer; no startup entry was written.',
       {cause: new Error('setup_systemd_user_unavailable', {cause: new Error('setup_runtime_startup_unconfirmed')})});
   }
+}
+
+/** Setup preflight: the relay unit reads the device key on the systemd user bus, which need not be the caller's.
+ * True when that bus differs from the caller's and a secure-store round trip there fails (a locked keyring fails it). */
+export async function systemdUserBusSecureStoreUnavailable(options: RelayAutostartOptions & {
+  env?: NodeJS.ProcessEnv; probe?: (env: NodeJS.ProcessEnv) => Promise<boolean>;
+}): Promise<boolean> {
+  if ((options.platform || process.platform) !== 'linux' || await containerEntrypointAvailable(options)) return false;
+  const uid = options.uid ?? process.getuid?.();
+  if (uid === undefined) return false;
+  const source = options.env ?? process.env;
+  const runtime = `/run/user/${uid}`, bus = `unix:path=${runtime}/bus`;
+  const current = source.DBUS_SESSION_BUS_ADDRESS;
+  // The caller's own preflight already probed this bus.
+  if (current === bus || current?.startsWith(`${bus},`)) return false;
+  const probe = options.probe ?? (env => preflightCodexSetupSecureStore({env}));
+  return !await probe({...source, XDG_RUNTIME_DIR: runtime, DBUS_SESSION_BUS_ADDRESS: bus});
 }
 
 /** Setup preflight: true only where Linux setup will register with a systemd user manager that does not answer. */

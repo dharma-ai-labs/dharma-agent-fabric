@@ -51,6 +51,12 @@ export function relayOpenFailureCode(error: unknown): RelayOpenFailureCode | und
   return undefined;
 }
 
+/** Setup cause for a relay that cannot read the device key, so setup can name the fix. */
+export function setupRelayIdentityStoreCause(code: unknown): 'setup_relay_identity_store_unavailable' | undefined {
+  return code === 'connection_identity_store_busy' || code === 'connection_identity_store_unavailable'
+    ? 'setup_relay_identity_store_unavailable' : undefined;
+}
+
 /** The code for a workspace policy check failure, at relay start or at the policy_verification stage. */
 export function policyVerificationFailureCode(error: unknown): PolicyVerificationFailureCode | undefined {
   // The policy check is the first read of the credential store and the enrollment lock, so their
