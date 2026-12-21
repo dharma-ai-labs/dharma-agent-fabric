@@ -157,7 +157,7 @@ test('reduced trajectory events retain only the active skill bundle UUID as prov
 
 test('a capsule names the signed skill bundle versions the device attested, inside its hash', () => {
   const session = {
-    provider: 'claude', sessionId: 'session_skill_versions', sourcePath: '/private/session.jsonl', workspace: '/repo',
+    provider: 'claude' as const, sessionId: 'session_skill_versions', sourcePath: '/private/session.jsonl', workspace: '/repo',
     coverage: 'observed' as const, startedAt: '2026-12-21T01:00:00.000Z', endedAt: '2026-12-21T01:00:01.000Z',
     records: [{ native: { type: 'agent_message', text: 'private' }, sourcePath: '/private/session.jsonl', line: 1, workspace: '/repo', timestamp: '2026-12-21T01:00:01.000Z', kind: 'agent_message' }],
   };

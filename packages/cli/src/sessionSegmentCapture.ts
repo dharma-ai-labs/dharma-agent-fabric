@@ -6,6 +6,8 @@ import {
   TRAJECTORY_SEGMENT_TOO_LARGE,
   buildTrajectoryCapsule,
   excludedValueDigests,
+  sessionSkillVersions,
+  type SessionSkillVersion,
   type TrajectoryCapsule,
 } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import type { OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
@@ -56,6 +58,12 @@ export interface SessionSegmentCaptureInput {
   now?: () => Date;
   /** Absent: plan only. Nothing is written, uploaded or recorded in the ledger. */
   store?: SessionSegmentStore;
+  /**
+   * The signed skill bundles the device verifies as active for a session that started at `startedAt`.
+   * Asked once per session, at its first segment; every segment of the session then carries the answer.
+   * Null, or a failure: the device cannot say, and the session's segments carry no versions.
+   */
+  sessionSkillVersions?: (session: { startedAt: string }) => Promise<SessionSkillVersion[] | null>;
   validate?: (capsule: TrajectoryCapsule) => Promise<void>;
 }
 
@@ -99,6 +107,11 @@ interface SegmentLedger {
   excludedValueDigests?: string[];
   /** Set when values were collected for an older ledger, until the first segment after it is checked. */
   acceptEarlierHead?: boolean;
+  /**
+   * The skill versions read at the session's first segment. Null: the device could not attest them.
+   * Absent: not read (a ledger an older CLI started is never stamped later).
+   */
+  skillVersions?: SessionSkillVersion[] | null;
 }
 
 const MAXIMUM_EXCLUDED_VALUE_DIGESTS = 20_000;
@@ -165,10 +178,37 @@ async function readLedger(path: string, expected: Pick<SegmentLedger, 'workspace
     || (value.excludedValueDigests !== undefined && (!Array.isArray(value.excludedValueDigests)
       || value.excludedValueDigests.length > MAXIMUM_EXCLUDED_VALUE_DIGESTS
       || value.excludedValueDigests.some((digest) => typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest))))
-    || (value.acceptEarlierHead !== undefined && value.acceptEarlierHead !== true)) {
+    || (value.acceptEarlierHead !== undefined && value.acceptEarlierHead !== true)
+    || !validLedgerSkillVersions(value.skillVersions)) {
     throw new Error('session_segment_ledger_invalid');
   }
   return value;
+}
+
+function validLedgerSkillVersions(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  try {
+    sessionSkillVersions(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What a session that started at `startedAt` ran with, from the device's verified active bundle:
+ * none when no bundle is installed, and unknown (null) when the active bundle was activated after
+ * the session started, since the session may have loaded an earlier one.
+ */
+export function sessionSkillVersionsAtStart(
+  active: { bundleId: string; bundleHash: string; version: string; scope: SessionSkillVersion['scope']; activatedAt: string } | null,
+  startedAt: string,
+): SessionSkillVersion[] | null {
+  if (!active) return [];
+  const activated = Date.parse(active.activatedAt);
+  const started = Date.parse(startedAt);
+  if (!Number.isFinite(activated) || !Number.isFinite(started) || activated > started) return null;
+  return [{ bundleId: active.bundleId, version: active.version, hash: active.bundleHash, scope: active.scope }];
 }
 
 function validResume(resume: unknown, nextOffset: number): boolean {
@@ -419,6 +459,7 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
           excludedValueDigests: ledger.excludedValueDigests ?? [],
           captureProvenance: { sourceClass: input.sourceClass ?? 'provider_discovery', collectedAt: range.endedAt, taskReceiptHash: null },
           segment: { index },
+          skillVersions: ledger.skillVersions ?? null,
         });
         return { capsule, raw, rawContentId, bytes: Buffer.byteLength(canonicalize(capsule)) };
       } catch (error) {
@@ -452,6 +493,16 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
       || next.endOffset - units[0]!.startOffset > MAXIMUM_SEGMENT_SOURCE_BYTES;
 
     const emit = async (units: Unit[]): Promise<void> => {
+      // The session's first segment reads what it started with; later segments repeat it.
+      if (ledger.nextIndex === 0 && ledger.skillVersions === undefined && input.sessionSkillVersions) {
+        const { startedAt } = recordTimeRange(units.flatMap((unit) => unit.records), ledger.previousEnd, source.mtime);
+        try {
+          const versions = await input.sessionSkillVersions({ startedAt });
+          ledger.skillVersions = versions === null ? null : sessionSkillVersions(versions);
+        } catch {
+          // Unknown: this session's segments carry no versions. Never a reason to stop capture.
+        }
+      }
       let built = build(units, ledger.nextIndex);
       while (!built && units.length > 1) {
         // The estimate is conservative; this only guards against a wrong bound.

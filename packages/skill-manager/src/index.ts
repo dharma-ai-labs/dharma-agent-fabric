@@ -68,8 +68,26 @@ export type ProviderActivationCheck = {
 export interface ActiveSkillBundleAuthorization {
   bundleId: string;
   bundleHash: string;
+  /** The signed bundle's release version. */
+  version: string;
+  /** Who the signed release targets; see `skillBundleScope`. */
+  scope: SkillBundleScope;
   activatedAt: string;
   expiresAt: string | null;
+}
+
+export type SkillBundleScope = 'organization' | 'project' | 'endpoint';
+
+/**
+ * The scope a signed release targets: `endpoint` when it names devices or workspaces,
+ * `project` when it names repository agents only, otherwise the whole `organization`.
+ */
+export function skillBundleScope(selectors: {
+  organizationAgentIds: readonly string[]; deviceIds: readonly string[]; workspaceIds: readonly string[];
+  providers?: readonly string[];
+}): SkillBundleScope {
+  if (selectors.deviceIds.length || selectors.workspaceIds.length) return 'endpoint';
+  return selectors.organizationAgentIds.length ? 'project' : 'organization';
 }
 
 function assertContained(root: string, candidate: string): string {
@@ -375,6 +393,8 @@ async function getExpiredSkillBundleAuthorizationForReplacementInScope(input: {
   return {
     bundleId,
     bundleHash: bundle.bundleHash,
+    version: bundle.version,
+    scope: skillBundleScope(bundle.targetSelectors),
     activatedAt: receipt.completedAt,
     expiresAt: bundle.expiresAt ?? null,
   };
@@ -616,6 +636,8 @@ async function getActiveSkillBundleAuthorizationInScope(input: {
   return {
     bundleId,
     bundleHash: bundle.bundleHash,
+    version: bundle.version,
+    scope: skillBundleScope(bundle.targetSelectors),
     activatedAt: receipt.completedAt,
     expiresAt: bundle.expiresAt ?? null,
   };

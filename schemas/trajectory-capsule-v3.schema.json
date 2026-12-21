@@ -185,6 +185,22 @@
     "skillState": {
       "type": "object"
     },
+    "skillVersions": {
+      "description": "Written by the device from the signed skill bundles it verified as active when the session started. Absent: the device did not or could not attest it. Empty: no bundle was active. Reported exposure only, not candidate-evidence attribution.",
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["bundleId", "version", "hash", "scope"],
+        "properties": {
+          "bundleId": {"type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"},
+          "version": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$"},
+          "hash": {"type": "string", "pattern": "^(sha256|blake3):[A-Fa-f0-9]{32,128}$"},
+          "scope": {"enum": ["organization", "project", "endpoint"]}
+        }
+      }
+    },
     "events": {
       "type": "array",
       "items": {

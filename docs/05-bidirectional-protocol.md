@@ -10,6 +10,15 @@ a separate 4.5 MB hard ceiling to account for signed request metadata and JSON
 escaping. Larger raw evidence and artifacts never traverse the control channel
 and require the pre-authorized HTTPS upload flow.
 
+A capsule may carry `skillVersions`: the signed skill bundles
+(`bundleId`, `version`, `hash`, `scope`) the device verified as active when the
+session started. Segment capture reads it once, at the session's first segment,
+and every segment of that session repeats it, so a rollback shows up in the next
+session as the older version. The field is absent when the device could not
+attest it (for example, the active bundle was activated after the session
+started) and empty when no bundle was active. It is reported exposure only; it
+does not make the capsule candidate evidence for that bundle.
+
 ```text
 wss://relay.dharma-ai.io/v1/connect
 https://api.dharma-ai.io/v1/agent-fabric/...
