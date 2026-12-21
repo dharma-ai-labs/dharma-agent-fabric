@@ -1,0 +1,148 @@
+import assert from 'node:assert/strict';
+import { test, type TestContext } from 'node:test';
+import { generateKeyPairSync, randomUUID } from 'node:crypto';
+import { access, mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { signCanonicalObject, validateTaskEnvelopeContract } from '@dharma-ai-labs/agent-fabric-contracts';
+import type { OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
+import * as taskRunner from './index.js';
+import { executeTask, FileTaskReceiptStore, type TaskEnvelope } from './index.js';
+
+// A contained task (taskClass "contained", capability contained_task_linux_v1) is dispatched without an
+// action decision because every effect stays in its own task copy. The runner therefore admits it only on
+// a Linux host with a usable command sandbox, network denied, Git limited to the local task branch and no
+// write into Git metadata. Anything else is refused before a worktree, provider or command starts.
+
+const REFUSAL_CODE = 'contained_task_refused';
+const CAPABILITY = 'contained_task_linux_v1';
+
+const USABLE_SANDBOX = {
+  usable: true as const, host: 'linux' as const, bwrapPath: '/usr/bin/bwrap', bwrapVersion: '0.9.0',
+  bwrapSha256: `sha256:${'a'.repeat(64)}`, policy: 'bwrap-policy/2',
+  layout: { bin: 'symlink', sbin: 'symlink', lib: 'symlink', lib32: 'absent', lib64: 'symlink', libx32: 'absent' } as const,
+  nodePrefix: '/usr', bindNodePrefix: false, nodeMounts: [], disableUserns: true,
+  probe: { checks: ['network_denied'], probedAt: '2026-11-28T00:00:00.000Z' },
+};
+
+async function fixture(t: TestContext) {
+  const root = await mkdtemp(resolve(tmpdir(), 'dharma-contained-task-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = resolve(root, 'workspace');
+  await mkdir(workspace);
+  for (const argv of [['init', '-q'], ['config', 'user.email', 'contained-fixture'],
+    ['config', 'user.name', 'Contained Fixture'], ['commit', '--allow-empty', '-qm', 'initial']]) {
+    assert.equal(spawnSync('git', argv, { cwd: workspace, windowsHide: true }).status, 0);
+  }
+  const policy: OrganizationPolicy = {
+    schema: 'dharma.organization-policy/v1', organizationId: 'org_test', revision: '1',
+    evidence: { defaultMode: 'deep', registeredWorkspaceOnly: true, excludePaths: [], maximumCapsuleBytes: 1,
+      maximumDailyUploadBytes: 1, maximumExpansionBytes: 1 },
+    tasks: {
+      defaultNetwork: 'deny', defaultGit: 'task_branch', writePaths: ['src/**', '.git/**'], requireLocalConfirmationFor: [],
+      allowedCommands: { 'test.unit': { argv: [process.execPath, '-e', '0'], timeoutSeconds: 5 } },
+    },
+    skills: { automaticInstall: true, automaticPromotionMaxRisk: 'R2', canaryPercent: 10 }, retention: {}, budgets: {},
+  };
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const signed = (overrides: { authority?: Record<string, unknown>; envelope?: Record<string, unknown> } = {}) => {
+    const unsigned = {
+      schema: 'dharma.task/v1' as const, taskId: randomUUID(), organizationId: 'org_test', workspaceId: 'workspace',
+      taskType: 'external_request' as const, taskClass: 'contained', target: { deviceId: 'device', provider: 'codex' },
+      requiredCapabilities: [CAPABILITY],
+      skillBundle: null, instructions: 'Fix the parser.', requiredSkills: [],
+      authority: { readPaths: ['.'], writePaths: ['src/**'], commands: [], network: 'deny', git: 'task_branch',
+        ...overrides.authority },
+      execution: { isolation: 'git_worktree' as const, timeoutSeconds: 10, leaseSeconds: 20, maximumConcurrentAgents: 1 },
+      acceptance: { commands: [], requiredArtifacts: [] },
+      budget: { mode: 'byok_local' as const, maximumDharmaCostCents: 0 },
+      createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString(), nonce: randomUUID(),
+      ...overrides.envelope,
+    };
+    for (const [key, value] of Object.entries(unsigned)) if (value === undefined) delete (unsigned as Record<string, unknown>)[key];
+    return { ...unsigned, signature: signCanonicalObject(unsigned, privateKey) } as unknown as TaskEnvelope;
+  };
+  const relayStateDirectory = resolve(root, 'state');
+  const receiptStore = new FileTaskReceiptStore(resolve(root, 'receipts'));
+  return { signed, relayStateDirectory, receiptStore,
+    input: { policy, workspace, relayStateDirectory, serverPublicKey: publicKey, receiptStore } };
+}
+
+const completed = async () => ({
+  provider: 'codex' as const, exitCode: 0, signal: null, timedOut: false, stdout: 'done', stderr: '',
+  stdoutSha256: `sha256:${'1'.repeat(64)}`, stderrSha256: `sha256:${'0'.repeat(64)}`,
+});
+
+const assertContainedRefusal = (reason: string) => (error: unknown) => {
+  const RefusalError = Reflect.get(taskRunner, 'ContainedTaskRefusedError') as (new (...args: never[]) => Error) | undefined;
+  assert.equal(typeof RefusalError, 'function', 'task-runner exports ContainedTaskRefusedError');
+  assert.ok(error instanceof RefusalError!);
+  assert.equal(Reflect.get(error, 'code'), REFUSAL_CODE);
+  assert.equal(Reflect.get(error, 'reason'), reason);
+  return true;
+};
+
+test('the task envelope contract accepts the contained class and its Linux capability', async (t) => {
+  const f = await fixture(t);
+  const unsigned = { ...(f.signed() as unknown as Record<string, unknown>) };
+  delete unsigned.signature;
+  assert.deepEqual(validateTaskEnvelopeContract(unsigned), { ok: true });
+  assert.equal(validateTaskEnvelopeContract({ ...unsigned, taskClass: 'consequential' }).ok, false);
+});
+
+test('a contained task runs on a Linux host with a usable sandbox and its receipt names the class', async (t) => {
+  const f = await fixture(t);
+  const task = f.signed();
+  const receipt = await executeTask({ ...f.input, task, registeredCommandSandbox: USABLE_SANDBOX, providerExecutor: completed });
+  assert.equal(receipt.status, 'completed');
+  assert.equal(Reflect.get(receipt, 'taskClass'), 'contained');
+});
+
+for (const [name, sandbox, overrides, reason] of [
+  ['no sandbox (Windows or macOS relay)', undefined, {}, 'linux_sandbox_unavailable'],
+  ['an unusable sandbox', { usable: false, reason: 'platform_unsupported', detail: 'd', fix: 'f' }, {}, 'linux_sandbox_unavailable'],
+  ['a WSL2 sandbox', { ...USABLE_SANDBOX, host: 'wsl2' }, {}, 'linux_sandbox_unavailable'],
+  ['network beyond deny', USABLE_SANDBOX, { authority: { network: 'package_registry_only' } }, 'network_not_denied'],
+  ['allowlisted domains', USABLE_SANDBOX, { authority: { allowlistedDomains: ['example.com'] } }, 'network_not_denied'],
+  ['a write into Git metadata', USABLE_SANDBOX, { authority: { writePaths: ['.git/hooks/pre-commit'] } }, 'write_outside_task_copy'],
+  ['a class without its capability', USABLE_SANDBOX, { envelope: { requiredCapabilities: undefined } }, 'class_capability_mismatch'],
+  ['a capability without its class', USABLE_SANDBOX, { envelope: { taskClass: undefined } }, 'class_capability_mismatch'],
+] as const) {
+  test(`a contained task with ${name} is refused before the provider starts`, async (t) => {
+    const f = await fixture(t);
+    const task = f.signed(overrides as never);
+    let providerCalls = 0;
+    await assert.rejects(executeTask({ ...f.input, task, registeredCommandSandbox: sandbox as never,
+      providerExecutor: async () => { providerCalls++; throw new Error('provider must not start'); } }),
+    assertContainedRefusal(reason));
+    assert.equal(providerCalls, 0);
+    assert.equal(await access(resolve(f.relayStateDirectory, 'worktrees', task.taskId)).then(() => true, () => false), false);
+    assert.equal(await f.receiptStore.get(task.taskId), null);
+  });
+}
+
+test('the relay and the runner share one predicate for contained tasks', () => {
+  const isContained = Reflect.get(taskRunner, 'isContainedTaskEnvelope') as ((task: unknown) => boolean) | undefined;
+  assert.equal(typeof isContained, 'function', 'task-runner exports isContainedTaskEnvelope');
+  assert.equal(isContained!({ taskClass: 'contained' }), true);
+  assert.equal(isContained!({ requiredCapabilities: [CAPABILITY] }), true);
+  assert.equal(isContained!({ requiredCapabilities: ['action_decision_receipts_v1'] }), false);
+  assert.equal(isContained!({}), false);
+});
+
+test('a relay advertises the contained-task runner only for Codex and Claude on a usable Linux sandbox', async (t) => {
+  const f = await fixture(t);
+  const capability = Reflect.get(taskRunner, 'containedTaskRunnerCapability') as
+    ((input: { provider: string; sandbox: unknown; policy: OrganizationPolicy; now: Date }) => Record<string, unknown> | null) | undefined;
+  assert.equal(typeof capability, 'function', 'task-runner exports containedTaskRunnerCapability');
+  const now = new Date('2026-12-20T00:00:00.000Z');
+  assert.deepEqual(capability!({ provider: 'codex', sandbox: USABLE_SANDBOX, policy: f.input.policy, now }), {
+    protocol: 'contained_tasks_v1', protocolVersion: 1, state: 'available', host: 'linux', commandSandbox: 'bubblewrap',
+    registeredCommandIds: ['test.unit'], selfTestedAt: now.toISOString(), freshUntil: '2026-12-20T01:00:00.000Z',
+  });
+  assert.equal(capability!({ provider: 'claude', sandbox: USABLE_SANDBOX, policy: f.input.policy, now })?.state, 'available');
+  assert.equal(capability!({ provider: 'agy', sandbox: USABLE_SANDBOX, policy: f.input.policy, now }), null);
+  assert.equal(capability!({ provider: 'codex', sandbox: undefined, policy: f.input.policy, now }), null);
+  assert.equal(capability!({ provider: 'codex', sandbox: { ...USABLE_SANDBOX, host: 'wsl2' }, policy: f.input.policy, now }), null);
+});
