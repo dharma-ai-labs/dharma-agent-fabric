@@ -565,11 +565,14 @@ test('no task reaches a skill smoke check', async () => {
   assert.deepEqual(skillCalls.map(({ file, callee, caller }) => `${file}:${caller}->${callee}`).sort(), [
     'demoPackage.ts:installActiveDemoPackage->installSkillBundle',
     'index.ts:activatePreparedSkillUpdate->installSkillBundle',
+    'index.ts:bootstrap->activatePreparedSkillUpdate',
     'index.ts:relayWorkspaceLoop->activatePreparedSkillUpdate',
     'index.ts:skillSync->activatePreparedSkillUpdate',
   ].sort());
   assert.match(skillCalls.find(({ caller }) => caller === 'relayWorkspaceLoop')!.call, /flags: new Map\(\)/,
     'the relay activates skills with no flags, so with no smoke command');
+  assert.match(skillCalls.find(({ caller }) => caller === 'bootstrap')!.call, /flags: new Map\(\)/,
+    'setup runs the relay activation pass with no flags, so with no smoke command');
   assert.doesNotMatch(skillCalls.find(({ file }) => file === 'demoPackage.ts')!.call, /smoke/i);
   assert.ok(callers.some(({ callee, caller }) => callee === 'executeOneTask' && caller === 'relayWorkspaceLoop'),
     'the relay runs tasks through executeOneTask');

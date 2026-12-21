@@ -69,7 +69,7 @@ import { currentRepositoryRelayFailure, repositoryRelayObservationReady, runRegi
   selectRepositoryRelayRegistrations, serializeRelayWork, waitForRelayRefresh,
   repositoryRelayFailureReceipt, repositoryRelayTimestampMs, retrySigningControlBusy, withRepositoryRelayStage,
   appendRepositoryRelayFailureHistory, currentRepositoryRelayFailureHistory, recentRepositoryRelayFailure,
-  isolateRelayEvidenceStage, REPOSITORY_RELAY_FAILURE_CODES, repositoryRelayFailureRemedy,
+  isolateRelayEvidenceStage, REPOSITORY_RELAY_FAILURE_CODES, repositoryRelayFailureRemedy, relayCredentialEpoch, wakeRepositoryRelays,
   type RepositoryRelayFailureHistory, type RepositoryRelayObservation } from './repositoryRelaySupervisor.js';
 import { relayOpenFailureRemedyForHost, setupRelayIdentityStoreCause, setupRelayIdentityStoreFixForHost } from './relayOpenFailure.js';
 import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, discardUnfinishedRelayStartup, enableRelayAutostart, inspectOwnedRelayAutostart, relayAutostartStatus, relayAutostartTelemetry, startRelayAutostart, startupPreflightFailure, stopRelayAutostart, systemdUserBusSecureStoreUnavailable, systemdUserManagerUnavailable, type RelayAutostartState } from './relayAutostart.js';
@@ -113,6 +113,7 @@ import { activateRepositorySourceResolution, readActiveRepositorySourceResolutio
 import { prepareProvidersIndependently, startSkillPreparationPump } from './skillPreparationPump.js';
 import { serializeSkillPreparationRecord } from './skillPreparationRecord.js';
 import { skillPreparationScopeRoot, withSkillPreparationTransaction } from './skillPreparationTransaction.js';
+import { setupSkillActivationAdvance, withoutActiveSkillUpdate } from './setupSkillActivation.js';
 import { publishSkillPreparationCache, takeSkillPreparationCache } from './skillPreparationCache.js';
 import { adoptRepositoryCandidate, checkpointRepositoryRestorationCandidate, checkpointRepositoryRestorationFence, checkpointRepositoryRestorationRegistry,
   fenceRepositoryRestorationUpload, readRepositoryRestorationAttempt, pollRepositoryCandidate, recoverRepositoryRestorationCandidate, synchronizeRepositoryCandidate,
@@ -2552,6 +2553,11 @@ async function startRelayDaemon(policyPath: string) {
     if (attempt < 79) await new Promise((resolveWait) => setTimeout(resolveWait, 250));
   }
   if (!supervisorReady) throw new Error('The relay supervisor did not become ready after bootstrap.');
+  // A relay that was already running may sit in its credential retry after this setup changed the enrollment.
+  // A wake that cannot be written (a rename refused on Windows) only delays the relay; it never fails setup.
+  if (alreadyRunning) await step(() => wakeRepositoryRelays(dharmaHome())).catch(() => {
+    process.stderr.write('The running relay could not be woken; it retries on its own schedule.\n');
+  });
   const readiness = await waitForRelayReadiness({ expectedVersion: VERSION, attempts: 120, delayMs: 1000, processState: async () => {
     await hostScope?.assert();
     if (await relayProcessState() !== 'running') return 'stopped';
@@ -4131,6 +4137,9 @@ async function bootstrap(flags: Map<string, string | boolean>, hostScope?: Boots
     const workspaceId = String(onboarded.workspaceId || '');
     const resumeCommand = `dharma onboard --resume --organization-id ${organizationId} --workspace . --policy-revision ${policyRevision} --provider ${provider}`;
     const waitStartedAt = Date.now();
+    // One device session for setup's activation passes, opened on first use.
+    let setupFabricClient: Promise<AgentFabricClient> | undefined;
+    const setupFabric = () => (setupFabricClient ??= client());
     repositoryReadiness = await step(() => withOnboardingStage('readiness', workspaceId, resumeCommand,
       () => waitForRepositoryReadiness(async () => {
         const current = (await step(() => registry())).find(item => item.workspaceId === workspaceId
@@ -4141,7 +4150,26 @@ async function bootstrap(flags: Map<string, string | boolean>, hostScope?: Boots
           ready: await setupProviderSharedReady(current, provider),
           candidateId: current.repositoryPackage?.candidateId || null,
         };
-      }, { onProgress: progress => {
+      }, { advance: setupSkillActivationAdvance<PreparedSkillUpdate>({
+        // The relay may make no repository progress while this setup runs, so setup runs the relay's own
+        // activation pass itself: the same locks, the relay's cache first, and its outcome in the relay's record.
+        withLocks: (deadline, operation) => step(() => withWorkspaceSkillActivationLock(workspaceId, provider,
+          () => withSkillPreparationTransaction({ home: dharmaHome(), workspaceId, provider, assertCurrent: () => {
+            if (Date.now() >= deadline) throw new SkillActivationError('setup_readiness_deadline', 'Setup readiness wait ended.');
+          } }, operation))),
+        takeCached: async () => takeCachedSkillUpdate({ workspaceId, provider, policyPath, fabric: await setupFabric() }),
+        prepare: async deadline => prepareSkillUpdate({ workspaceId, provider, policyPath, fabric: await setupFabric(),
+          automatic: true, assertRunning: () => {
+            if (Date.now() >= deadline) throw new SkillActivationError('setup_readiness_deadline', 'Setup readiness wait ended.');
+          } }),
+        activeBundleId: async () => {
+          const current = (await registry()).find(item => item.workspaceId === workspaceId);
+          return current ? (await activeSkillBundle(current, provider))?.bundleId ?? null : null;
+        },
+        discard: stale => rm(stale.sourceRoot, { recursive: true, force: true }),
+        activate: prepared => activatePreparedSkillUpdate({ prepared, workspaceId, provider, policyPath, flags: new Map() }),
+        record: result => recordSetupSkillActivation(workspaceId, provider, result),
+      }), onProgress: progress => {
         if (progress.attempts % 6 !== 1) return;
         process.stderr.write(`Waiting for the shared repository package to install on this device (package ${progress.state}, `
           + `${Math.round(progress.elapsedMs / 1000)} s of ${Math.round(progress.maximumWaitMs / 1000)} s).\n`);
@@ -10113,6 +10141,23 @@ async function installedRepositoryKnowledge(workspace: WorkspaceRecord, selected
     } });
 }
 
+// A fresh preparation or the relay's cached one: both install through activatePreparedSkillUpdate.
+type PreparedSkillUpdate = NonNullable<Awaited<ReturnType<typeof prepareSkillUpdate>>>
+  | NonNullable<Awaited<ReturnType<typeof takeCachedSkillUpdate>>>;
+
+/** Setup's own activation result, in the record the relay keeps, so `dharma status` and the wait read it. */
+async function recordSetupSkillActivation(workspaceId: string, provider: ProviderId,
+  result: Omit<SkillActivationResult, 'at'>) {
+  const previous = await readRelaySkillActivationState(dharmaHome(), workspaceId);
+  const at = new Date().toISOString();
+  await writeJsonAtomic(relaySkillActivationPath(dharmaHome(), workspaceId), {
+    schema: 'dharma.relay-skill-activation/v1', workspaceId, updatedAt: at,
+    counters: previous?.counters ?? { preparationsCompleted: 0, preparationFailures: 0, activationsCompleted: 0, activationFailures: 0 },
+    providers: { ...previous?.providers,
+      [provider]: nextSkillActivationResult(previous?.providers[provider], { at, ...result }) },
+  });
+}
+
 async function takeCachedSkillUpdate(input: {
   workspaceId: string;
   provider: ProviderId;
@@ -10265,7 +10310,8 @@ async function relayStart(flags: Map<string, string | boolean>,
       await writer(() => recordRepositoryRelayFailure(event, { organizationId: config.organizationId,
         deviceId: config.deviceId, pid: process.pid, ...pidState }));
     };
-    await runRegisteredRepositoryRelays({ signal: controller.signal, list: async () => {
+    await runRegisteredRepositoryRelays({ signal: controller.signal,
+      credentialEpoch: () => relayCredentialEpoch(dharmaHome()), list: async () => {
       const currentConfig = await readDeviceConfig();
       if (currentConfig?.organizationId !== config.organizationId || currentConfig.deviceId !== config.deviceId) {
         throw new Error('Relay enrollment changed.');
@@ -10700,7 +10746,11 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
               await withSkillPreparationTransaction({ home: dharmaHome(), workspaceId: canonicalWorkspace.workspaceId,
                 provider, assertCurrent: () => { if (stopping) throw new Error('Relay is stopping.'); } }, async () => {
                 const cached = await takeCachedSkillUpdate({ workspaceId: canonicalWorkspace.workspaceId,
-                  provider, policyPath, fabric });
+                  provider, policyPath, fabric })
+                  // A cached bundle that setup already activated is discarded, not installed again.
+                  .then(entry => withoutActiveSkillUpdate(entry, {
+                    activeBundleId: async () => (await activeSkillBundle(canonicalWorkspace, provider))?.bundleId ?? null,
+                    discard: stale => rm(stale.sourceRoot, { recursive: true, force: true }) }));
                 const prepared = cached || await prepareSkillUpdate({ workspaceId: canonicalWorkspace.workspaceId,
                   provider, policyPath, fabric, automatic: true });
                 if (!prepared) return;

@@ -58,6 +58,8 @@ async function fixture(t: {after(fn: () => Promise<void>): void}) {
       if (withdrawInBackend) prepared.scope.close();
       return {backend: container ? 'container-entrypoint' : startupRegistered ? 'systemd-user' : null};
     },
+    // Setup wakes an already running relay; the wake file itself is covered by the supervisor tests.
+    wakeRepositoryRelays: async () => {},
     startRelayAutostart: async () => {
       if (serviceUnavailable) throw new Error('autostart_conflict: owned service unavailable');
       effects.push(container ? 'container_start' : 'user_service_start'); running = true;

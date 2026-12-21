@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { rename, stat, writeFile } from 'node:fs/promises';
 import { isAbsolute, resolve, win32 } from 'node:path';
 import { withDeviceSigningLineSignal } from '@dharma-ai-labs/agent-fabric-relay-client';
 import { selectDeviceWorkspace, type OnboardingWorkspaceRecord } from './onboardingWorkspace.js';
@@ -327,8 +329,26 @@ export async function waitForRelayRefresh(ms: number, signal: AbortSignal) {
 
 // One device relay owns multiple independently authorized repository loops.
 // The caller authenticates every registration and serializes task execution.
+const RELAY_WAKE = ['relay', 'wake'] as const;
+
+/** File identity of device.json and of the relay wake file; it changes when either is replaced. No contents are read. */
+export async function relayCredentialEpoch(home: string): Promise<string> {
+  const identity = (path: string) => stat(path, { bigint: true })
+    .then(value => `${value.dev}:${value.ino}:${value.size}:${value.mtimeNs}:${value.ctimeNs}`, () => 'absent');
+  return (await Promise.all([identity(resolve(home, 'device.json')), identity(resolve(home, ...RELAY_WAKE))])).join('|');
+}
+
+/** Asks a running relay to retry its repositories at once, for example after setup changed the enrollment. */
+export async function wakeRepositoryRelays(home: string): Promise<void> {
+  const path = resolve(home, ...RELAY_WAKE), next = `${path}.${randomUUID()}`;
+  await writeFile(next, `${new Date().toISOString()}\n`, { mode: 0o600, flag: 'wx' });
+  await rename(next, path);
+}
+
 export async function runRegisteredRepositoryRelays(input: {
   signal: AbortSignal;
+  /** Changes when the enrollment changes or setup wakes the relay; a change ends the credential retry. */
+  credentialEpoch?: () => Promise<string>;
   list: () => Promise<readonly RepositoryRelayRegistration[]>;
   run: (registration: RepositoryRelayRegistration, signal: AbortSignal) => Promise<unknown>;
   observe?: (observation: RepositoryRelayObservation) => void | Promise<void>;
@@ -348,8 +368,15 @@ export async function runRegisteredRepositoryRelays(input: {
   };
   const abort = () => { for (const worker of workers.values()) worker.controller.abort(); };
   input.signal.addEventListener('abort', abort, { once: true });
+  let epoch: string | undefined;
   try {
     while (!input.signal.aborted) {
+      const current = await input.credentialEpoch?.().catch(() => undefined);
+      if (current !== undefined) {
+        // A new enrollment or a wake: retry every repository now and count credential failures again.
+        if (epoch !== undefined && current !== epoch) failures.clear();
+        epoch = current;
+      }
       let rows: RepositoryRelayRegistration[];
       try { rows = registrations(await input.list()); }
       catch {

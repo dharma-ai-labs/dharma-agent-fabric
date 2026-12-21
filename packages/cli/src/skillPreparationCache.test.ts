@@ -16,6 +16,7 @@ import { prepareProvidersIndependently } from './skillPreparationPump.js';
 import { isolateRelayEvidenceStage, retrySigningControlBusy, withRepositoryRelayStage } from './repositoryRelaySupervisor.js';
 import { relaySessionCaptureSettings } from './sessionSegmentCapture.js';
 import { currentBootstrapHostScope } from './bootstrapHostScope.js';
+import { withoutActiveSkillUpdate } from './setupSkillActivation.js';
 import { nextSkillActivationResult, relaySkillActivationPath, requireActiveSkillInstall, skillActivationErrorCode }
   from './skillActivationResult.js';
 
@@ -212,7 +213,9 @@ async function runPolicyRefreshActivation(f: Awaited<ReturnType<typeof fixture>>
         activations++;
         return { ok: true, status: options.installStatus ?? 'active' };
       },
-      requireActiveSkillInstall,
+      requireActiveSkillInstall, withoutActiveSkillUpdate,
+      // No bundle is active, so the relay's cache entry is never discarded as already installed.
+      activeSkillBundle: async () => null,
       createPublicKey: () => { throw new Error('unexpected stale cache signature path'); },
       rm: () => { throw new Error('unexpected stale cache cleanup'); },
   };
