@@ -504,10 +504,14 @@ test('on WSL an absent systemd user manager names the wsl.conf fix, not lingerin
   }
 });
 
-test('a dry run plans without the host checks', async () => {
+test('a dry run keeps the secure-store check and skips only the new host checks', async () => {
   const f = await fixture(); f.flags.set('dry-run', true);
-  f.secureStoreUnavailable(); f.systemdUserManagerUnavailable(); f.unitBusStoreUnavailable();
+  f.systemdUserManagerUnavailable(); f.unitBusStoreUnavailable();
   const result = await f.ingress(f.flags);
   assert.equal(result.ok, true); assert.equal(result.stage, 'setup_host_plan');
-  assert.equal(f.storeChecks, 0); assert.equal(f.systemdChecks, 0); assert.equal(f.unitBusChecks, 0);
+  assert.equal(f.storeChecks, 1); assert.equal(f.systemdChecks, 0); assert.equal(f.unitBusChecks, 0);
+  const locked = await fixture(); locked.flags.set('dry-run', true); locked.secureStoreUnavailable();
+  const stopped = await locked.ingress(locked.flags);
+  assert.equal(stopped.ok, false); assert.equal(stopped.code, 'setup_secure_store_unavailable');
+  assert.equal(locked.storeChecks, 1); assert.equal(locked.counts.preparations, 0);
 });

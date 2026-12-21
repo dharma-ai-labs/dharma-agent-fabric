@@ -1410,6 +1410,14 @@ test('the setup preflight probes the secure store on the user manager bus only w
   assert.equal(await preflight(options({manager: []})), true);
   assert.deepEqual(probed.at(-1), {PATH: '/usr/bin', XDG_RUNTIME_DIR: '/run/user/1000',
     DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus'});
+  // show-environment shell-quotes some values; a quoted value is not an address, so the check fails open.
+  const before = probed.length;
+  for (const manager of [[`DBUS_SESSION_BUS_ADDRESS='${imported};unix:path=/tmp/dbus-other'`],
+    [`DBUS_SESSION_BUS_ADDRESS=$'${imported};unix:path=/tmp/dbus-other'`], [`DBUS_SESSION_BUS_ADDRESS="${imported}"`],
+    [`DBUS_SESSION_BUS_ADDRESS=${imported}`, `XDG_RUNTIME_DIR='/run/user/1000'`]]) {
+    assert.equal(await preflight(options({caller: 'unix:path=/tmp/dbus-private', manager})), false, manager.join(' '));
+  }
+  assert.equal(probed.length, before, 'a quoted manager value is never probed');
   // No manager: the manager preflight reports it; macOS and Windows are not asked.
   assert.equal(await preflight(options({caller: 'unix:path=/tmp/dbus-private', manager: null})), false);
   for (const platform of ['darwin', 'win32'] as const) assert.equal(await preflight(options({manager: [], platform})), false);
