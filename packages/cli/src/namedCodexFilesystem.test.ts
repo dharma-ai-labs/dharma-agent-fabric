@@ -311,3 +311,17 @@ test('provider home state files are denied before Codex creates them', { skip: p
         'history.jsonl', 'log', 'sessions'].map(name => [join(home, name), 'deny'])) });
   } finally { await rm(f.root, { recursive: true, force: true }); }
 });
+
+test('a missing provider home under a symlink into the workspace is refused', { skip: process.platform !== 'linux' }, async () => {
+  const f = await fixture();
+  try {
+    const workspace = join(f.root, 'work', 'repo');
+    await mkdir(workspace, { recursive: true });
+    await symlink(workspace, join(f.root, 'link'));
+    for (const codexHome of [join(f.root, 'link', 'codex'), join(f.root, 'link', 'missing', 'codex')]) {
+      const request = { environment: { PATH: f.bin }, workspace, privateRoots: [], codexHome, writeRoots: ['src'],
+        nodeExecutable: f.node };
+      await assert.rejects(namedCodexFilesystem(request), /named_session_provider_home_scope_invalid/);
+    }
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
