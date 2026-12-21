@@ -1350,3 +1350,27 @@ test('the setup preflight asks the systemd user manager only where Linux setup w
   for (const platform of ['darwin', 'win32'] as const) assert.equal(await preflight(options(false, platform)), false);
   assert.equal(calls.length, 2, 'other platforms do not ask a systemd manager');
 });
+
+// Codex's long-lived app-server keeps the environment it started with, often without XDG_RUNTIME_DIR.
+test('systemctl --user calls get the user runtime directory only when it is unset and safely owned', async () => {
+  const environment = (startup as unknown as Record<string, unknown>).systemdUserEnvironment as
+    (source: NodeJS.ProcessEnv, uid: number | undefined, inspect?: (path: string) => Promise<unknown>) => Promise<NodeJS.ProcessEnv | undefined>;
+  assert.equal(typeof environment, 'function', 'the systemd user environment helper is absent');
+  const directory = (change: Record<string, unknown> = {}) => async (path: string) => {
+    assert.equal(path, '/run/user/1000');
+    return {isDirectory: () => true, isSymbolicLink: () => false, uid: 1000, mode: 0o40700, ...change};
+  };
+  const source = {PATH: '/usr/bin', HOME: '/home/member'};
+  assert.deepEqual(await environment(source, 1000, directory()), {...source, XDG_RUNTIME_DIR: '/run/user/1000'});
+  assert.deepEqual(source, {PATH: '/usr/bin', HOME: '/home/member'}, 'the caller environment is not changed');
+  for (const change of [{uid: 1001}, {mode: 0o40755}, {mode: 0o40770}, {isDirectory: () => false},
+    {isSymbolicLink: () => true}]) {
+    assert.equal(await environment(source, 1000, directory(change)), undefined);
+  }
+  assert.equal(await environment(source, 1000, async () => {throw Object.assign(new Error('missing'), {code: 'ENOENT'});}), undefined);
+  assert.equal(await environment(source, undefined, directory()), undefined);
+  let inspected = false;
+  assert.equal(await environment({...source, XDG_RUNTIME_DIR: '/run/user/elsewhere'}, 1000,
+    async () => {inspected = true; return {};}), undefined, 'a set value is kept');
+  assert.equal(inspected, false);
+});

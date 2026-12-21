@@ -429,7 +429,7 @@ test('an unexpired context failure during setup keeps its code', async () => {
   assert.equal(result.fix, undefined); assert.equal(f.counts.resumes, 0);
 });
 
-const systemdFix = /the relay needs a systemd user manager: run `loginctl enable-linger \$USER` \(or start Codex inside a login session\) and export XDG_RUNTIME_DIR=\/run\/user\/\$\(id -u\)/;
+const systemdFix = /the relay needs a systemd user manager: run `loginctl enable-linger \$USER` \(or start Codex inside a login session\) and export XDG_RUNTIME_DIR=\/run\/user\/\$\(id -u\).*restart Codex fully, including its background app-server, after enabling linger/;
 
 test('a setup turn stopped at autostart by an absent systemd user manager reports its own code and fix', async () => {
   const f = await fixture('portal');
