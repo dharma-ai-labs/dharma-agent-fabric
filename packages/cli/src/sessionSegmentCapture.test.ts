@@ -763,7 +763,7 @@ test('every segment states why it has no skill versions, and capture goes on', a
     { resolver: async () => ({ state: 'none_installed' as const, versions: [] }), state: 'none_installed', versions: [] },
     { resolver: async () => ({ state: 'activated_after_start' as const }), state: 'activated_after_start' },
     { resolver: async () => { throw new Error('private authorization detail'); }, state: 'unverified' },
-    { resolver: undefined, state: 'unsupported_path' },
+    { resolver: undefined, state: undefined },
   ];
   for (const item of cases) {
     const base = await fixture('dharma-segments-skill-state-', 3);
@@ -773,7 +773,8 @@ test('every segment states why it has no skill versions, and capture goes on', a
     assert.equal(report.sessions[0]!.failure, null);
     assert.ok(committed.length >= 1);
     for (const capsule of committed) {
-      assert.equal(capsule.skillVersionsState, item.state);
+      if (item.state) assert.equal(capsule.skillVersionsState, item.state);
+      else assert.equal('skillVersionsState' in capsule, false, 'a run that does not check writes no state');
       if (item.versions) assert.deepEqual(capsule.skillVersions, item.versions);
       else assert.equal('skillVersions' in capsule, false);
       assert.equal(JSON.stringify(capsule).includes('private authorization detail'), false);
@@ -804,7 +805,10 @@ test('every segment states why it has no skill versions, and capture goes on', a
   await captureSessionSegments(input(base, { store, now: later, sessionSkillVersions: async () => { asked += 1; return observed([LESSONS_V2]); } }));
   assert.ok(committed.length > first);
   assert.equal(asked, 0);
-  for (const capsule of committed) assert.equal(capsule.skillVersionsState, 'unsupported_path');
+  for (const capsule of committed) {
+    assert.equal('skillVersionsState' in capsule, false);
+    assert.equal('skillVersions' in capsule, false);
+  }
 
   // Plan mode never reads the active bundle, so it writes nothing.
   const planned = await fixture('dharma-segments-skill-plan-', 3);
