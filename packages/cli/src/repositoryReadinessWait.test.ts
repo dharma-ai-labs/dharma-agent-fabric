@@ -145,7 +145,7 @@ async function productionWait(state: (at: number) => RepositoryReadinessObservat
   advance: (observed: RepositoryReadinessObservation, at: number) => Promise<boolean>) {
   let clock = 0;
   const result = await waitForRepositoryReadiness(async () => observation(state(clock)), {
-    maximumWaitMs: 300_000, intervalMs: 5_000, now: () => clock, wait: async delayMs => { clock += delayMs; },
+    maximumWaitMs: 300_000, intervalMs: 5_000, now: () => clock, wait: async (delayMs: number) => { clock += delayMs; },
     advance: async (observed: RepositoryReadinessObservation) => advance(observed, clock) } as unknown as Loose);
   return result;
 }
