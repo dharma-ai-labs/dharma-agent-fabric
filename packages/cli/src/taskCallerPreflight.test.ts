@@ -98,6 +98,10 @@ function fixture() {
     REGISTERED_COMMANDS_REFUSED: taskRunner.REGISTERED_COMMANDS_REFUSED,
     taskNamesRegisteredCommands: taskRunner.taskNamesRegisteredCommands,
     registeredCommandAdmission: taskRunner.registeredCommandAdmission,
+    // The real contained-task predicate and admission, shared with the runner.
+    isContainedTaskEnvelope: taskRunner.isContainedTaskEnvelope,
+    assertContainedTaskAdmission: taskRunner.assertContainedTaskAdmission,
+    ContainedTaskRefusedError: taskRunner.ContainedTaskRefusedError,
     // The real snapshot of the commands a task may run, taken once at admission.
     snapshotRegisteredCommandPolicy: Reflect.get(taskRunner, 'snapshotRegisteredCommandPolicy'),
     // The live probe is a port here; task-runner tests cover its real behaviour.
@@ -357,6 +361,51 @@ test('a polled task with registered commands and a network grant is refused with
   assert.deepEqual(JSON.parse(JSON.stringify(f.events)), [{ taskId: f.task.taskId, event: 'failed',
     payload: { phase: 'preflight', code, reason: 'network_not_denied' } }]);
   assert.deepEqual(f.calls, ['poll', 'registry', 'event:failed']);
+});
+
+// A contained task (dispatched without an action decision) runs only on a Linux host with a usable
+// sandbox. The relay probes for it even when it names no command, and refuses it otherwise with one
+// terminal failed preflight event before any policy sync, lock, started event or execution.
+const markContained = (task: ReturnType<typeof fixture>['task']) => {
+  Object.assign(task, { taskClass: 'contained', requiredCapabilities: ['contained_task_linux_v1'] });
+  (task.authority.writePaths as string[]).push('src/**');
+  Object.assign(task.authority, { git: 'task_branch' });
+};
+
+for (const reason of ['platform_unsupported', 'wsl2_unqualified', 'bubblewrap_missing'] as const) {
+  test(`a polled contained task on a host whose sandbox is ${reason} gets one terminal failed preflight event`, async () => {
+    const f = fixture(); markContained(f.task);
+    f.setSandbox({ usable: false, reason, detail: 'synthetic detail', fix: 'synthetic fix' });
+    const { executed } = registeredCommandPorts(f);
+    const result = await (await taskCaller(f.dependencies))(f.fabric, 30);
+    const code = taskRunner.CONTAINED_TASK_REFUSED;
+    assert.deepEqual({ ...result }, { ok: false, taskId: f.task.taskId, code, reason: 'linux_sandbox_unavailable' });
+    assert.deepEqual(JSON.parse(JSON.stringify(f.events)), [{ taskId: f.task.taskId, event: 'failed',
+      payload: { phase: 'preflight', code, reason: 'linux_sandbox_unavailable' } }]);
+    assert.deepEqual(f.calls, ['poll', 'registry', 'sandbox-probe', 'event:failed']);
+    assert.deepEqual(executed, []);
+  });
+}
+
+test('a polled contained task with a network grant is refused without a probe', async () => {
+  const f = fixture(); markContained(f.task);
+  f.task.authority.network = 'package_registry_only';
+  f.setSandbox(USABLE_SANDBOX);
+  registeredCommandPorts(f);
+  const result = await (await taskCaller(f.dependencies))(f.fabric, 30);
+  assert.deepEqual({ ...result }, { ok: false, taskId: f.task.taskId, code: taskRunner.CONTAINED_TASK_REFUSED,
+    reason: 'linux_sandbox_unavailable' });
+  assert.deepEqual(f.calls, ['poll', 'registry', 'event:failed']);
+});
+
+test('an admitted contained task without commands reaches the runner with the probed sandbox', async () => {
+  const f = fixture(); markContained(f.task);
+  f.setSandbox(USABLE_SANDBOX);
+  const { executed } = registeredCommandPorts(f);
+  const result = await (await taskCaller(f.dependencies))(f.fabric, 30);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.deepEqual(executed, [USABLE_SANDBOX]);
+  assert.deepEqual(f.events.map(event => event.event), ['started']);
 });
 
 test('an admitted task with registered commands reaches the runner with the probed sandbox', async () => {

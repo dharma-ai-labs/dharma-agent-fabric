@@ -6402,7 +6402,7 @@ async function providerCapabilitiesForWorkspacePolicy(providerIds: ProviderId[] 
   const providers = await receiptAwareProviderCapabilities(
     await Promise.all(selectedProviderAdapters(providerIds).map(async (adapter) => (await relayProviderCapability(adapter)).capability)),
   );
-  return withContainedTaskRunnerCapability(providers, workspaceId);
+  return containedTaskRunnerForWorkspacePolicy(providers, workspaceId);
 }
 
 /**
@@ -6410,13 +6410,14 @@ async function providerCapabilitiesForWorkspacePolicy(providerIds: ProviderId[] 
  * each provider that can run contained tasks here. Without a usable Linux sandbox, or without a
  * verified local policy for the workspace, nothing is added and the server keeps gating writes.
  */
-async function withContainedTaskRunnerCapability(providers: ProviderCapability[], workspaceId?: string) {
+async function containedTaskRunnerForWorkspacePolicy(providers: ProviderCapability[], workspaceId?: string) {
   if (!workspaceId || process.platform !== 'linux') return providers;
   try {
+    const sandbox = await detectRegisteredCommandSandbox({ relayStateDirectory: resolve(dharmaHome(), 'relay') });
+    if (!sandbox.usable || sandbox.host !== 'linux') return providers;
     const item = (await registry()).find((candidate) => candidate.workspaceId === workspaceId);
     if (!item) return providers;
     const policy = await loadVerifiedWorkspacePolicy(resolve(item.path, '.dharma', 'approved-policy.json'), workspaceId);
-    const sandbox = await detectRegisteredCommandSandbox({ relayStateDirectory: resolve(dharmaHome(), 'relay') });
     return providers.map((provider) => {
       const containedTaskRunner = provider.taskExecution === 'available'
         ? containedTaskRunnerCapability({ provider: provider.provider, sandbox, policy })
