@@ -41,6 +41,7 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
   let changed = false, denyBudget = false, failClose = false, failPreparation = false, foreignConfig = false;
   let expireDuringHost = false, changeDuringHost = false;
   let systemdUnavailable = false, systemdChecks = 0;
+  let unitBusStoreUnavailable = false, unitBusChecks = 0;
   let changeOnAccountClose = false, harness = 'codex', sourceMatches = true;
   let revokeBeforeTurn = false, dispatched = 0;
   let cancelOnConfigRead = false, resumeSignalListeners: number[] | undefined;
@@ -60,6 +61,7 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
     required: (flags: Map<string, any>, key: string) => {if (!flags.get(key)) throw new Error('missing'); return flags.get(key);},
     preflightCodexSetupSecureStore: async () => {storeChecks++; return secureStoreReady;},
     systemdUserManagerUnavailable: async () => {systemdChecks++; return systemdUnavailable;},
+    systemdUserBusSecureStoreUnavailable: async () => {unitBusChecks++; return unitBusStoreUnavailable;},
     readCodexSetupPublicStdin: async () => {counts.inputs++; return prepared.initialUserPrompt;},
     requestCodexSetupHostPreparation: async (input: any) => {
       counts.preparations++;
@@ -118,6 +120,7 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
   }
   return {ingress, flags, counts, prepared, process: process_,
     systemdUserManagerUnavailable: () => {systemdUnavailable = true;}, get systemdChecks() {return systemdChecks;},
+    unitBusStoreUnavailable: () => {unitBusStoreUnavailable = true;}, get unitBusChecks() {return unitBusChecks;},
     expireDuringHost: () => {expireDuringHost = true;}, changeDuringHost: () => {changeDuringHost = true;},
     changeRuntime: () => {changed = true;}, denyBudget: () => {denyBudget = true;}, failClose: () => {failClose = true;},
     failPreparation: () => {failPreparation = true;}, foreignConfig: () => {foreignConfig = true;}, setResult: (value: any) => {result = value;},
@@ -455,4 +458,28 @@ test('an absent systemd user manager stops Linux setup before any portal request
 test('an answering systemd user manager is checked once before setup proceeds', async () => {
   const f = await fixture('portal'); const result = await f.ingress(f.flags);
   assert.equal(result.ok, true); assert.equal(f.systemdChecks, 1);
+});
+
+test('a secure store the relay unit cannot reach on the systemd user bus stops setup before any portal request', async () => {
+  const f = await fixture('portal'); f.unitBusStoreUnavailable();
+  const result = await f.ingress(f.flags);
+  assert.equal(result.ok, false); assert.equal(result.code, 'setup_secure_store_unavailable');
+  assert.equal(result.stage, 'setup_secure_store_unavailable'); assert.equal(result.effects, false);
+  assert.match(result.fix, /unlocked Secret Service keyring on the systemd user bus/);
+  assert.equal(f.unitBusChecks, 1);
+  assert.deepEqual(f.counts, {inputs: 0, preparations: 0, accounts: 0, accountCloses: 0, hosts: 0, closes: 0, reserves: 0, resumes: 0});
+  const healthy = await fixture('portal'); assert.equal((await healthy.ingress(healthy.flags)).ok, true);
+  assert.equal(healthy.unitBusChecks, 1);
+});
+
+test('a relay that cannot read the device key after approval reports its own code and fix', async () => {
+  const f = await fixture('portal');
+  const relay = classifyCodexSetupFailure(new Error('agent_fabric_onboarding_relay_start: private-placeholder',
+    {cause: new Error('private-placeholder', {cause: new Error('setup_relay_identity_store_unavailable')})}), 'bootstrap');
+  f.setCompletion(undefined); f.setHostDiagnostics([relay]);
+  const result = await f.ingress(f.flags);
+  assert.equal(result.ok, false); assert.equal(result.code, 'setup_relay_identity_store_unavailable');
+  assert.match(result.fix, /relay service could not read the device key.*unlocked Secret Service keyring on the systemd user bus/);
+  assert.match(result.fix, /keeps retrying/);
+  assert.deepEqual(result.diagnostics, [relay]); assert.equal(f.counts.resumes, 0);
 });

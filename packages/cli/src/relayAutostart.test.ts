@@ -1374,3 +1374,25 @@ test('systemctl --user calls get the user runtime directory only when it is unse
     async () => {inspected = true; return {};}), undefined, 'a set value is kept');
   assert.equal(inspected, false);
 });
+
+// The relay unit reads the device key on the systemd user bus, which need not be the caller's bus.
+test('the setup preflight probes the secure store on the systemd user bus only when the caller uses another bus', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dharma-unit-bus-preflight-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const preflight = (startup as unknown as Record<string, unknown>).systemdUserBusSecureStoreUnavailable as
+    (options: RelayAutostartOptions & {env?: NodeJS.ProcessEnv; probe?: (env: NodeJS.ProcessEnv) => Promise<boolean>}) => Promise<boolean>;
+  assert.equal(typeof preflight, 'function', 'the systemd user bus secure-store preflight is absent');
+  const probed: NodeJS.ProcessEnv[] = [];
+  const options = (bus: string | undefined, healthy: boolean, platform: NodeJS.Platform = 'linux') => ({platform, uid: 1000,
+    home: join(root, 'dharma'), userHome: root, env: {PATH: '/usr/bin', ...(bus === undefined ? {} : {DBUS_SESSION_BUS_ADDRESS: bus})},
+    probe: async (env: NodeJS.ProcessEnv) => {probed.push(env); return healthy;}});
+  const unit = {PATH: '/usr/bin', XDG_RUNTIME_DIR: '/run/user/1000', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus'};
+  assert.equal(await preflight(options('unix:path=/tmp/dbus-private', false)), true);
+  assert.equal(await preflight(options(undefined, true)), false);
+  assert.deepEqual(probed, [unit, unit]);
+  for (const bus of ['unix:path=/run/user/1000/bus', `unix:path=/run/user/1000/bus,guid=${'a'.repeat(32)}`]) {
+    assert.equal(await preflight(options(bus, false)), false, 'the caller preflight already probed this bus');
+  }
+  for (const platform of ['darwin', 'win32'] as const) assert.equal(await preflight(options(undefined, false, platform)), false);
+  assert.equal(probed.length, 2);
+});

@@ -109,3 +109,15 @@ test('the lock remedy never opens the credential store', async () => {
   for (const code of LOCK_STOP_CODES) assert.equal(await forHost(code, windowsStore), LOCK_RECONCILIATION_REMEDY, code);
   assert.equal(opened, 0, 'the lock remedy never opens the credential store');
 });
+
+test('a relay that cannot read the device key gives setup its own cause', async () => {
+  const module = await import('./relayOpenFailure.js') as unknown as Record<string, unknown>;
+  const cause = module.setupRelayIdentityStoreCause as (code: unknown) => string | undefined;
+  assert.equal(typeof cause, 'function', 'the setup cause for a relay store failure is absent');
+  for (const code of ['connection_identity_store_busy', 'connection_identity_store_unavailable']) {
+    assert.equal(cause(code), 'setup_relay_identity_store_unavailable');
+  }
+  for (const code of ['connection_trust_requires_recovery', 'connection_anchor_lock_unavailable', undefined, 'private-placeholder']) {
+    assert.equal(cause(code), undefined);
+  }
+});

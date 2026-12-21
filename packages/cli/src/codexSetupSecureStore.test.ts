@@ -97,3 +97,14 @@ test('other secure-store backends are not probed', async () => {
       run: async () => {throw new Error('unexpected probe');}}), true);
   }
 });
+
+test('a probe for another bus passes that environment to every secret-tool call', async () => {
+  const {preflightCodexSetupSecureStore} = await load(), k = keyring(), seen: unknown[] = [];
+  const env = {PATH: '/usr/bin', XDG_RUNTIME_DIR: '/run/user/1000', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus'};
+  const run = (async (command: string, argv: string[], input?: string, environment?: unknown) => {
+    seen.push(environment); return k.run(command, argv, input);
+  }) as Runner;
+  const preflight = preflightCodexSetupSecureStore as (options: {backend?: () => Promise<string>; run?: Runner; env?: NodeJS.ProcessEnv}) => Promise<boolean>;
+  assert.equal(await preflight({backend: linux, run, env}), true);
+  assert.deepEqual(seen, [env, env, env]);
+});
