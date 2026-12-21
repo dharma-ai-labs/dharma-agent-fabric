@@ -90,3 +90,32 @@ test('a failed reason lookup leaves the pending result unchanged', async () => {
   });
   assert.deepEqual(result, { ...observation('absent'), outcome: 'pending', attempts: 1 });
 });
+
+// Setup must not wait passively on a relay it cannot see: it runs the activation pass itself while the package is published.
+test('a published package that is not installed yet is advanced by the waiter itself', async () => {
+  let clock = 0, installed = false;
+  const advanced: string[] = [];
+  const options = { maximumWaitMs: 60_000, intervalMs: 5_000, now: () => clock,
+    wait: async (delayMs: number) => { clock += delayMs; },
+    advance: async (observed: RepositoryReadinessObservation) => { advanced.push(observed.state); if (observed.state === 'published') installed = true; } };
+  const states = [observation('processing'), observation('published')];
+  const result = await waitForRepositoryReadiness(async () => installed ? observation('published', true) : states.shift() ?? observation('published'),
+    options);
+  assert.equal(result.outcome, 'ready');
+  assert.deepEqual(advanced, ['processing', 'published']);
+  assert.equal(clock, 10_000, 'the installed package is seen on the next observation');
+});
+
+test('an advance never runs once ready or blocked, and its failure does not change the wait', async () => {
+  let clock = 0, calls = 0;
+  const failing = { maximumWaitMs: 10_000, intervalMs: 5_000, now: () => clock,
+    wait: async (delayMs: number) => { clock += delayMs; },
+    advance: async () => { calls += 1; throw new Error('private-placeholder'); } };
+  const pending = await waitForRepositoryReadiness(async () => observation('published'), failing);
+  assert.equal(pending.outcome, 'pending'); assert.equal(calls, 2);
+  calls = 0;
+  for (const value of [observation('published', true), observation('blocked')]) {
+    await waitForRepositoryReadiness(async () => value, failing);
+  }
+  assert.equal(calls, 0);
+});
