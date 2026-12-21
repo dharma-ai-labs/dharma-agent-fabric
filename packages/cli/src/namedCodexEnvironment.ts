@@ -6,7 +6,8 @@ export function namedCodexEnvironment(source: NodeJS.ProcessEnv): NodeJS.Process
   const environment = providerProcessEnvironment(source);
   if (source.DBUS_SESSION_BUS_ADDRESS !== undefined) {
     const address = source.DBUS_SESSION_BUS_ADDRESS;
-    const match = /^unix:path=(\/[A-Za-z0-9_.\/-]+)$(?![\s\S])/.exec(address);
+    // The standard session bus also names its server guid. Only a path can be confined.
+    const match = /^unix:path=(\/[A-Za-z0-9_.\/-]+)(?:,guid=[0-9a-f]{32})?$(?![\s\S])/.exec(address);
     if (!match || posix.resolve(match[1]!) !== match[1]) throw new Error('named_session_os_transport_invalid');
     environment.DBUS_SESSION_BUS_ADDRESS = address;
   }
