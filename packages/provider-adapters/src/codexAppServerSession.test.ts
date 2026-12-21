@@ -43,6 +43,7 @@ function fixture(options: { active?: boolean; wrongResume?: boolean; failTurn?: 
   unknownNetworkKey?: boolean; activeAfterResume?: boolean; wrongWorkspace?: boolean;
   loadedEmpty?: boolean; unknownAfterResume?: boolean; wireDefaults?: boolean;
   socketExpansion?: boolean; oversizedAnswer?: boolean; answer?: string;
+  codex0179Defaults?: boolean; credentialsSet?: boolean; transparentTcpSet?: boolean;
   streamedFinal?: boolean; streamedForeignThread?: boolean; streamedForeignTurn?: boolean;
   streamedCommentary?: boolean; streamedConflict?: boolean;
   filesystemRules?: Record<string, string> } = {}) {
@@ -59,6 +60,8 @@ function fixture(options: { active?: boolean; wrongResume?: boolean; failTurn?: 
         extends: null, workspace_roots: null,
         ...(options.wireDefaults ? { description: null } : {}),
         ...(options.unknownProfileKey ? { unrestricted: true } : {}),
+        ...(options.codex0179Defaults ? { credentials: null } : {}),
+        ...(options.credentialsSet ? { credentials: { github: 'inherit' } } : {}),
         filesystem: { glob_scan_max_depth: null, ':minimal': 'read', ...options.filesystemRules, ':workspace_roots': {
           '.': 'read', ...(options.expandedProfile ? { '..': 'read' } : {}),
         } },
@@ -67,6 +70,8 @@ function fixture(options: { active?: boolean; wrongResume?: boolean; failTurn?: 
             allow_upstream_proxy: null, dangerously_allow_non_loopback_proxy: null,
             dangerously_allow_all_unix_sockets: null, mode: null, allow_local_binding: null, mitm: null } : {}),
           ...(options.socketExpansion ? { dangerously_allow_all_unix_sockets: true } : {}),
+          ...(options.codex0179Defaults ? { transparent_tcp: null } : {}),
+          ...(options.transparentTcpSet ? { transparent_tcp: true } : {}),
           ...(options.unknownNetworkKey ? { fallbackAccess: true } : {}) },
       } } } };
       if (method === 'thread/read') return { thread: { id: threadId,
@@ -399,7 +404,8 @@ test('bridge rejects a missing exclusive lease before touching the provider', as
 
 test('bridge denies absent or expanded permission profiles before a model turn', async () => {
   for (const options of [{ profileDenied: true }, { expandedProfile: true },
-    { unknownProfileKey: true }, { unknownNetworkKey: true }, { socketExpansion: true }]) {
+    { unknownProfileKey: true }, { unknownNetworkKey: true }, { socketExpansion: true },
+    { credentialsSet: true }, { transparentTcpSet: true }]) {
     const f = fixture(options);
     await assert.rejects(runCodexBridgeQuestion({ transport: f.transport, binding, question: question(),
       verifier: f.verifier, exclusiveLease, budget, now, timeoutMs: 1_000 }),
@@ -410,6 +416,13 @@ test('bridge denies absent or expanded permission profiles before a model turn',
 
 test('restricted profile accepts serialized null defaults without allowing network expansion', async () => {
   const f = fixture({ wireDefaults: true });
+  const result = await runCodexBridgeQuestion({ transport: f.transport, binding, question: question(),
+    verifier: f.verifier, exclusiveLease, budget, now });
+  assert.equal(result.answer, 'Use signed catalog generation 13.');
+});
+
+test('restricted profile accepts Codex 0.179 null credentials and transparent_tcp defaults', async () => {
+  const f = fixture({ wireDefaults: true, codex0179Defaults: true });
   const result = await runCodexBridgeQuestion({ transport: f.transport, binding, question: question(),
     verifier: f.verifier, exclusiveLease, budget, now });
   assert.equal(result.answer, 'Use signed catalog generation 13.');
