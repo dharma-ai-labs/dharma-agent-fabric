@@ -455,3 +455,18 @@ test('policy revoked during independent readiness verification cannot disclose c
   assert.equal(JSON.stringify(result).includes('readinessReceiptId'), false);
   owner.close(); await owner.settled;
 });
+
+// Codex 0.179 DynamicToolCallParams adds an optional supportedResultFormat.
+test('setup admission accepts the Codex 0.179 result-format field only with its known values', async () => {
+  for (const supportedResultFormat of ['structuredContent', null]) {
+    const f = fixture(); const owner = createCodexSetupAdmission(f.input);
+    const result = await owner.handler({...f.params, supportedResultFormat}, {signal: f.signal.signal});
+    assert.equal(result.success, true); assert.equal(f.calls, 1);
+    assert.equal(result.contentItems[0]!.type, 'inputText');
+  }
+  for (const variation of [{supportedResultFormat: 'text'}, {supportedResultFormat: {}}, {resultFormat: 'structuredContent'}]) {
+    const f = fixture(); const owner = createCodexSetupAdmission(f.input);
+    const result = await owner.handler({...f.params, ...variation}, {signal: f.signal.signal});
+    assert.equal(result.success, false); assert.equal(f.calls, 0); assert.equal(f.claims, 0);
+  }
+});

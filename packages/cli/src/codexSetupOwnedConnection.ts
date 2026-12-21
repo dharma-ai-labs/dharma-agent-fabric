@@ -31,7 +31,7 @@ export async function openCodexSetupOwnedConnection(input: {
   const codexHome = resolve(environment.CODEX_HOME || resolve(homedir(), '.codex'));
   const privateRoots = [input.deviceHome];
   if (environment.XDG_RUNTIME_DIR) privateRoots.push(environment.XDG_RUNTIME_DIR);
-  if (environment.DBUS_SESSION_BUS_ADDRESS) privateRoots.push(environment.DBUS_SESSION_BUS_ADDRESS.slice('unix:path='.length));
+  if (environment.DBUS_SESSION_BUS_ADDRESS) privateRoots.push(environment.DBUS_SESSION_BUS_ADDRESS.slice('unix:path='.length).split(',')[0]!);
   const filesystem = await namedCodexFilesystem({environment, workspace: input.workspace, privateRoots, codexHome,
     writeRoots: []});
   await assert();

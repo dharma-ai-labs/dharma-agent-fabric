@@ -26,7 +26,8 @@ const categories = new Set(['codex_setup_host_scope_unavailable', 'codex_setup_h
   'named_session_startup_child_spawn_failed', 'named_session_startup_child_exited', 'named_session_startup_child_failed',
   'shared_repository_pending', 'shared_repository_blocked', 'named_session_pending',
   'first_learning_pending', 'role_registration_pending', 'synchronization_pending',
-  'autostart_pending', 'repository_source_authorization_required', 'approve_device']);
+  'autostart_pending', 'repository_source_authorization_required', 'approve_device',
+  'setup_secure_store_unavailable', 'setup_vault_unavailable', 'named_session_os_transport_invalid']);
 
 export interface CodexSetupFailureDiagnostic {
   readonly schema: 'dharma.codex-setup-failure-diagnostic/v1';

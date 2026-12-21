@@ -119,3 +119,20 @@ test('a reply completed after admission expires remains uncertain, never a succe
   assert.equal((await createCodexPeerToolHandler(f.input)(read, { signal: admission.signal })).success, false);
   assert.equal(f.calls.length, 1);
 });
+
+// Codex 0.179 DynamicToolCallParams adds an optional supportedResultFormat.
+test('peer tools accept the Codex 0.179 result-format field only with its known values', async () => {
+  for (const supportedResultFormat of ['structuredContent', null]) {
+    const f = fixture(), handler = createCodexPeerToolHandler(f.input);
+    const queued = await handler({ ...ask, supportedResultFormat });
+    assert.equal(queued.success, true); assert.equal(JSON.parse(queued.contentItems[0]!.text).state, 'queued');
+    assert.equal((await handler({ ...read, supportedResultFormat })).success, true);
+    assert.equal(f.calls.length, 2);
+  }
+  const f = fixture(), handler = createCodexPeerToolHandler(f.input);
+  for (const call of [{ ...ask, supportedResultFormat: 'text' }, { ...ask, supportedResultFormat: {} },
+    { ...ask, resultFormat: 'structuredContent' }]) {
+    assert.equal((await handler(call)).success, false);
+  }
+  assert.equal(f.calls.length, 0);
+});

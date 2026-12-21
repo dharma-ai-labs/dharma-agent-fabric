@@ -12,6 +12,7 @@ import {captureBootstrapHostChild, runCodexBootstrapHostScope} from './bootstrap
 import {EventEmitter} from 'node:events';
 import type {ChildProcess} from 'node:child_process';
 import * as native from './codexSetupNativeHost.js';
+import {classifyCodexSetupFailure} from './codexSetupDiagnostic.js';
 
 const id = (n: number) => `${String(n).padStart(8, '0')}-1111-4111-8111-111111111111`;
 const workspace = resolve('synthetic-source');
@@ -482,4 +483,19 @@ test('native child cleanup failure stays sanitized while protected storage still
   await assert.rejects(host.close(), {message: 'codex_setup_native_child_stop_unconfirmed'});
   assert.equal(kills, 2); assert.equal(closes, 1); assert.equal(f.counts.handler, false);
   child.emit('exit', null, 'SIGTERM');
+});
+
+test('a vault failure during native start keeps a bounded cause code, never its private detail', async () => {
+  const missingTool = Object.assign(new Error('spawn secret-tool ENOENT'), {code: 'ENOENT', syscall: 'spawn secret-tool'});
+  for (const [failure, category] of [[missingTool, 'setup_secure_store_unavailable'],
+    [new Error('Linux Secret Service failed: Cannot autolaunch D-Bus without X11 $DISPLAY'), 'setup_secure_store_unavailable'],
+    [new Error('Stored vault master key is corrupt.'), 'setup_vault_unavailable']] as const) {
+    const f = fixture();
+    f.input.openJournal = async () => {throw failure;};
+    const error = await open(f.input).then(() => assert.fail('native start succeeded'), (caught: unknown) => caught);
+    assert.equal((error as Error).message, 'codex_setup_native_start_failed');
+    assert.equal(classifyCodexSetupFailure(error, 'bootstrap').category, category);
+    assert.doesNotMatch(JSON.stringify(classifyCodexSetupFailure(error, 'bootstrap')), /secret-tool|D-Bus|corrupt/);
+    assert.equal(f.calls.some(call => call.method === 'turn/start'), false);
+  }
 });

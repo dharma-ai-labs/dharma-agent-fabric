@@ -152,7 +152,10 @@ export function createCodexSetupAdmission(input: Input) {
   const handler: CodexToolHandler = async (rawParams, context) => {
     const params = record(rawParams); if (!params) return deny('codex_setup_not_authorized');
     const args = record(params.arguments);
-    if (Object.keys(params).some(key => !['threadId', 'turnId', 'callId', 'namespace', 'tool', 'arguments'].includes(key))
+    // Codex 0.179 may add supportedResultFormat; the handler still returns contentItems text.
+    if (Object.keys(params).some(key => !['threadId', 'turnId', 'callId', 'namespace', 'tool', 'arguments',
+      'supportedResultFormat'].includes(key))
+      || ![undefined, null, 'structuredContent'].includes(params.supportedResultFormat as string | null | undefined)
       || params.tool !== 'dharma_setup_reference' || params.namespace != null
       || params.threadId !== binding.threadId || params.turnId !== binding.turnId
       || typeof params.callId !== 'string' || !nativeId.test(params.callId) || calls.has(params.callId)

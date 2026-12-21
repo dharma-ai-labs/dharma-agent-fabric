@@ -5,6 +5,7 @@ import {verifyCodexSetupReadOnlyProfile, type CodexToolHandler, type CodexToolRe
 import {drainBootstrapHostChildren, prepareCodexBootstrapHost, type BootstrapHostScope} from './bootstrapHostScope.js';
 import {createCodexSetupAdmission, type CodexSetupIntent, type CodexSetupJournal} from './codexSetupAdmission.js';
 import {startNamedCodexSetupThread} from './namedCodexThread.js';
+import {codexSetupVaultFailureCode} from './codexSetupSecureStore.js';
 import {captureCodexSetupUserPrompt, type CodexSetupPromptBinding} from './codexSetupUserPrompt.js';
 
 type Admission = Parameters<typeof createCodexSetupAdmission>[0];
@@ -65,6 +66,7 @@ export async function startCodexSetupNativeHost(input: Input) {
   let admission: ReturnType<typeof createCodexSetupAdmission> | undefined;
   let journal: (CodexSetupJournal & {close(): void | Promise<void>}) | undefined;
   let journalClosing: Promise<void> | undefined;
+  let failureCause: ReturnType<typeof codexSetupVaultFailureCode> | undefined;
   const closeJournal = () => {
     if (!journal) return Promise.resolve();
     const owned = journal;
@@ -109,7 +111,10 @@ export async function startCodexSetupNativeHost(input: Input) {
       catch {await scope.assert(); throw new Error('codex_setup_native_profile_unavailable');}
     };
     await verifyProfile();
-    await scope.step(async () => {journal = await openJournal(scope);});
+    await scope.step(async () => {
+      try {journal = await openJournal(scope);}
+      catch (error) {failureCause = codexSetupVaultFailureCode(error); throw error;}
+    });
     threadId = await startNamedCodexSetupThread(transport, workspace, name, scope, initialUserPrompt !== undefined);
     unsubscribe = transport.onNotification(value => {
       const event = record(value), params = record(event?.params), turn = record(params?.turn);
@@ -174,6 +179,8 @@ export async function startCodexSetupNativeHost(input: Input) {
     await close();
     const safe = new Set(['codex_setup_native_input_invalid', 'codex_setup_native_profile_unavailable',
       'codex_setup_native_budget_unavailable', 'codex_setup_host_scope_invalid', 'codex_setup_host_scope_unavailable']);
-    throw new Error(error instanceof Error && safe.has(error.message) ? error.message : 'codex_setup_native_start_failed');
+    if (error instanceof Error && safe.has(error.message)) throw new Error(error.message);
+    // Only a fixed cause code leaves this host: never the vault or secure-store message.
+    throw new Error('codex_setup_native_start_failed', failureCause ? {cause: new Error(failureCause)} : undefined);
   }
 }

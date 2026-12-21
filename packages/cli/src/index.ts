@@ -180,6 +180,7 @@ import {startCodexSetupNativeHost} from './codexSetupNativeHost.js';
 import {openCodexSetupOwnedConnection} from './codexSetupOwnedConnection.js';
 import {captureCodexSetupUserPrompt, captureCodexSetupPromptBinding, type CodexSetupPromptBinding} from './codexSetupUserPrompt.js';
 import {requestCodexSetupHostPreparation} from './codexSetupPortalPreparation.js';
+import {preflightCodexSetupSecureStore} from './codexSetupSecureStore.js';
 import {readCodexSetupPublicStdin} from './codexSetupPublicStdin.js';
 import {reserveCodexSetupLaunch} from './codexSetupLaunchReservation.js';
 export {startCodexSetupNativeHost} from './codexSetupNativeHost.js';
@@ -3352,12 +3353,15 @@ export async function openCodexBootstrapNativeHost(input: Omit<Parameters<typeof
       initialUserPromptSha256: host.initialUserPromptSha256,
       get verifiedCompletion() {return ownedHost.verifiedCompletion;},
       get diagnostics() {return ownedHost.diagnostics;}});
-  } catch {
+  } catch (error) {
     let cleanupFailed = false;
     try {await host?.close();} catch {cleanupFailed = true;}
     try {await connection?.close();} catch {cleanupFailed = true;}
     if (cleanupFailed) throw new Error('codex_setup_owned_close_unconfirmed');
-    throw new Error('codex_setup_owned_start_unqualified');
+    // Pass on only a fixed classification, never the private failure itself.
+    const {category} = classifyCodexSetupFailure(error, 'bootstrap');
+    throw new Error('codex_setup_owned_start_unqualified',
+      category === 'setup_runtime_unclassified' ? undefined : {cause: new Error(category)});
   } finally {prepared.scope.close();}
 }
 
@@ -3521,6 +3525,12 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
   try {
     const origin = normalizeHqUrl(required(flags, 'portal-url'));
     const organizationId = required(flags, 'organization-id'), setupReference = required(flags, 'setup-reference');
+    // The device key lives in the system secure store. Check it before any input, portal request or provider.
+    if (process.platform === 'linux' && !await preflightCodexSetupSecureStore()) {
+      return {ok: false, stage: 'setup_secure_store_unavailable', code: 'setup_secure_store_unavailable',
+        effects: false, fix: 'Install libsecret-tools (secret-tool) and run setup inside a D-Bus session'
+          + ' with an unlocked Secret Service keyring, such as gnome-keyring.'};
+    }
     const inputPrompt = portalMode ? undefined : await readCodexSetupPublicStdin(process.stdin, controller.signal);
     const prepared = await requestCodexSetupHostPreparation({origin, organizationId, setupReference,
       cliVersion: VERSION, signal: controller.signal,
@@ -3637,9 +3647,11 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
     const known = new Set(['codex_setup_ingress_options_invalid', 'codex_setup_public_input_unavailable',
       'codex_setup_public_prompt_invalid', 'codex_setup_portal_preparation_unavailable',
       'codex_setup_ingress_context_unqualified', 'codex_setup_owned_start_unqualified',
-      'codex_setup_owned_close_unconfirmed', 'codex_setup_owned_completion_unconfirmed']);
-    return {ok: false, stage: 'setup_host_unconfirmed',
-      code: error instanceof Error && known.has(error.message) ? error.message : 'codex_setup_ingress_unconfirmed',
+      'codex_setup_owned_close_unconfirmed', 'codex_setup_owned_completion_unconfirmed',
+      'codex_setup_owned_connection_unqualified', 'named_session_os_transport_invalid']);
+    const code = error instanceof Error && known.has(error.message) ? error.message : 'codex_setup_ingress_unconfirmed';
+    return {ok: false, stage: 'setup_host_unconfirmed', code,
+      ...(code === 'named_session_os_transport_invalid' ? {fix: 'Start Codex with a unix:path session bus (DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus).'} : {}),
       requiresSupportedRecovery: true,
       diagnostics: [...(host?.diagnostics ?? []).slice(0, 15), classifyCodexSetupFailure(error, 'bootstrap')]};
   } finally {
@@ -6134,7 +6146,7 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
     const codexHome = resolve(environment.CODEX_HOME || resolve(homedir(), '.codex'));
     const privateRoots = [dharmaHome()];
     if (environment.XDG_RUNTIME_DIR) privateRoots.push(environment.XDG_RUNTIME_DIR);
-    if (environment.DBUS_SESSION_BUS_ADDRESS) privateRoots.push(environment.DBUS_SESSION_BUS_ADDRESS.slice('unix:path='.length));
+    if (environment.DBUS_SESSION_BUS_ADDRESS) privateRoots.push(environment.DBUS_SESSION_BUS_ADDRESS.slice('unix:path='.length).split(',')[0]!);
     startupPhase = 'filesystem';
     const filesystem = await startupStep(() => namedCodexFilesystem({ environment, workspace: item.path, privateRoots, codexHome,
       writeRoots }));
