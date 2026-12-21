@@ -14,6 +14,7 @@ import { assertBootstrapHostSource, currentBootstrapHostScope, runCodexBootstrap
 import {parseNamedCodexSkillObservation} from './namedCodexSkillDiscovery.js';
 import { parseSelectedProviderIds, repositoryAfterReadiness, setupProviderSharedReady } from './index.js';
 import { onboardingResumeCommand } from './onboardingWorkspace.js';
+import { setupSkillActivationAdvance } from './setupSkillActivation.js';
 import * as startup from './relayAutostart.js';
 import type { RelayAutostartOptions } from './relayAutostart.js';
 
@@ -109,6 +110,8 @@ function bootstrapDependencies(onboarding: Onboarding) {
     startRelayDaemon: async () => { await record('relay'); return { started: true, state: 'running', probe: { ok: true } }; },
     withOnboardingStage: async (_stage: string, _workspaceId: string, _resume: string,
       operation: () => Promise<unknown>) => operation(),
+    // The real setup pass builder; its pass runs only inside the readiness wait, which these fixtures replace.
+    setupSkillActivationAdvance,
     waitForRepositoryReadiness: async () => {
       await record('repository_readiness_wait');
       return { outcome: 'pending', state: 'accepted', ready: false, candidateId: 'candidate_fixture', attempts: 1 };

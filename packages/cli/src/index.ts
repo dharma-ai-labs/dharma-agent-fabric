@@ -113,7 +113,7 @@ import { activateRepositorySourceResolution, readActiveRepositorySourceResolutio
 import { prepareProvidersIndependently, startSkillPreparationPump } from './skillPreparationPump.js';
 import { serializeSkillPreparationRecord } from './skillPreparationRecord.js';
 import { skillPreparationScopeRoot, withSkillPreparationTransaction } from './skillPreparationTransaction.js';
-import { setupSkillActivationAdvance, takeOrPrepareSkillUpdate } from './setupSkillActivation.js';
+import { setupSkillActivationAdvance, withoutActiveSkillUpdate } from './setupSkillActivation.js';
 import { publishSkillPreparationCache, takeSkillPreparationCache } from './skillPreparationCache.js';
 import { adoptRepositoryCandidate, checkpointRepositoryRestorationCandidate, checkpointRepositoryRestorationFence, checkpointRepositoryRestorationRegistry,
   fenceRepositoryRestorationUpload, readRepositoryRestorationAttempt, pollRepositoryCandidate, recoverRepositoryRestorationCandidate, synchronizeRepositoryCandidate,
@@ -10693,14 +10693,14 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
             await withWorkspaceSkillActivationLock(canonicalWorkspace.workspaceId, provider, async () => {
               await withSkillPreparationTransaction({ home: dharmaHome(), workspaceId: canonicalWorkspace.workspaceId,
                 provider, assertCurrent: () => { if (stopping) throw new Error('Relay is stopping.'); } }, async () => {
-                // A cached bundle that setup already activated is discarded, not installed again.
-                const { prepared, cached } = await takeOrPrepareSkillUpdate<PreparedSkillUpdate>({
-                  takeCached: () => takeCachedSkillUpdate({ workspaceId: canonicalWorkspace.workspaceId,
-                    provider, policyPath, fabric }),
-                  prepare: () => prepareSkillUpdate({ workspaceId: canonicalWorkspace.workspaceId,
-                    provider, policyPath, fabric, automatic: true }),
-                  activeBundleId: async () => (await activeSkillBundle(canonicalWorkspace, provider))?.bundleId ?? null,
-                  discard: stale => rm(stale.sourceRoot, { recursive: true, force: true }) });
+                const cached = await takeCachedSkillUpdate({ workspaceId: canonicalWorkspace.workspaceId,
+                  provider, policyPath, fabric })
+                  // A cached bundle that setup already activated is discarded, not installed again.
+                  .then(entry => withoutActiveSkillUpdate(entry, {
+                    activeBundleId: async () => (await activeSkillBundle(canonicalWorkspace, provider))?.bundleId ?? null,
+                    discard: stale => rm(stale.sourceRoot, { recursive: true, force: true }) }));
+                const prepared = cached || await prepareSkillUpdate({ workspaceId: canonicalWorkspace.workspaceId,
+                  provider, policyPath, fabric, automatic: true });
                 if (!prepared) return;
                 if (!cached) skillPreparationsCompleted += 1;
                 activating = prepared;

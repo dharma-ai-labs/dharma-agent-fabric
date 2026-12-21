@@ -5,6 +5,16 @@ import { requireActiveSkillInstall, SkillActivationError, skillActivationErrorCo
 type Prepared = { bundle: { bundleId: string }; rollout: { id: string }; sourceRoot: string };
 const CODE = /^[a-z][a-z0-9_]{0,63}(?::[a-z0-9_]{1,32})?$/;
 
+/** A cached preparation, or null once it is discarded because its bundle is already active (setup or the relay
+ * activated it first): installing it again would post a second receipt. Shared by the relay and setup. */
+export async function withoutActiveSkillUpdate<P extends Prepared>(entry: P | null, input: {
+  activeBundleId: () => Promise<string | null>; discard: (prepared: P) => Promise<void>;
+}): Promise<P | null> {
+  if (!entry || entry.bundle.bundleId !== await input.activeBundleId()) return entry;
+  await input.discard(entry);
+  return null;
+}
+
 /** The relay's order, for the relay and for setup: its preparation cache first, then a fresh preparation.
  * A cached bundle that is already active is discarded, never installed again with a second receipt. */
 export async function takeOrPrepareSkillUpdate<P extends Prepared>(input: {
@@ -13,12 +23,8 @@ export async function takeOrPrepareSkillUpdate<P extends Prepared>(input: {
   activeBundleId: () => Promise<string | null>;
   discard: (prepared: P) => Promise<void>;
 }): Promise<{ prepared: P | null; cached: boolean }> {
-  const cached = await input.takeCached();
-  if (cached) {
-    if (cached.bundle.bundleId !== await input.activeBundleId()) return { prepared: cached, cached: true };
-    await input.discard(cached);
-  }
-  return { prepared: await input.prepare(), cached: false };
+  const cached = await withoutActiveSkillUpdate(await input.takeCached(), input);
+  return cached ? { prepared: cached, cached: true } : { prepared: await input.prepare(), cached: false };
 }
 
 /** Setup's own activation pass for its repository readiness wait. It runs under the relay's locks, takes the

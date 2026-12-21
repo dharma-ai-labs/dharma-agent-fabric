@@ -72,3 +72,20 @@ test('relay receipt attributes activation failures to a provider without raw err
   assert.match(relay, /skillActivationFailuresByProvider,/);
   assert.doesNotMatch(relay, /skillActivationFailureMessage/);
 });
+
+test('setup pins its own activation pass: the relay locks, the relay cache first, then a fresh preparation', async () => {
+  const source = await readFile(new URL('../src/index.ts', import.meta.url), 'utf8');
+  const setup = source.slice(source.indexOf('async function bootstrap('), source.indexOf('async function relayStart('));
+  const pass = setup.slice(setup.indexOf('advance: setupSkillActivationAdvance<PreparedSkillUpdate>({'),
+    setup.indexOf('record: result => recordSetupSkillActivation(workspaceId, provider, result),'));
+  assert.ok(pass.length > 0, 'setup readiness wait must build its pass with setupSkillActivationAdvance');
+  assert.match(pass, /withWorkspaceSkillActivationLock\(workspaceId, provider,\s+\(\) => withSkillPreparationTransaction\(/);
+  assert.match(pass, /if \(Date\.now\(\) >= deadline\) throw new SkillActivationError\('setup_readiness_deadline'/);
+  assert.ok(pass.indexOf('takeCached: async () => takeCachedSkillUpdate(') >= 0);
+  assert.ok(pass.indexOf('takeCached: async () => takeCachedSkillUpdate(') < pass.indexOf('prepare: async () => prepareSkillUpdate('));
+  assert.match(pass, /activate: prepared => activatePreparedSkillUpdate\(\{ prepared, workspaceId, provider, policyPath, flags: new Map\(\) \}\)/);
+  // The relay discards a cached bundle that is already active, through the helper setup uses too.
+  const relay = source.slice(source.indexOf('async function relayStart('), source.indexOf('export async function run('));
+  assert.ok(relay.indexOf('await takeCachedSkillUpdate(') < relay.indexOf('.then(entry => withoutActiveSkillUpdate(entry, {'));
+  assert.ok(relay.indexOf('.then(entry => withoutActiveSkillUpdate(entry, {') < relay.indexOf('const prepared = cached || await prepareSkillUpdate('));
+});
