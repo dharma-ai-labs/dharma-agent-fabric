@@ -6131,11 +6131,13 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
     }
     startupPhase = 'environment';
     const environment = namedCodexEnvironment(process.env);
-    const privateRoots = [dharmaHome(), resolve(environment.CODEX_HOME || resolve(homedir(), '.codex'))];
+    const codexHome = resolve(environment.CODEX_HOME || resolve(homedir(), '.codex'));
+    const privateRoots = [dharmaHome()];
     if (environment.XDG_RUNTIME_DIR) privateRoots.push(environment.XDG_RUNTIME_DIR);
     if (environment.DBUS_SESSION_BUS_ADDRESS) privateRoots.push(environment.DBUS_SESSION_BUS_ADDRESS.slice('unix:path='.length));
     startupPhase = 'filesystem';
-    const filesystem = await startupStep(() => namedCodexFilesystem({ environment, workspace: item.path, privateRoots, writeRoots }));
+    const filesystem = await startupStep(() => namedCodexFilesystem({ environment, workspace: item.path, privateRoots, codexHome,
+      writeRoots }));
     startupPhase = 'transport';
     await startupStep(async () => {
     const expectedOwner = registration ?? pending!;

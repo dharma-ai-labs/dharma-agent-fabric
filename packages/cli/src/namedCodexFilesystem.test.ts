@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import test from 'node:test';
+import { verifyCodexSetupReadOnlyProfile } from '@dharma-ai-labs/agent-fabric-provider-adapters/experimental/codex-session';
 import { namedCodexFilesystem } from './namedCodexFilesystem.js';
 
 async function fixture(packageDirectory = 'node_modules') {
@@ -188,5 +189,139 @@ test('provider runtime cannot overlap the checkout or a protected credential roo
     await assert.rejects(namedCodexFilesystem({ environment: { PATH: 'relative' }, workspace: join(f.root, 'checkout'), privateRoots: [], writeRoots: [] }), /named_session_provider_runtime_missing/);
     await writeFile(join(f.native, 'package.json'), JSON.stringify({ name: '@openai/codex', version: 'wrong-alias' }));
     await assert.rejects(namedCodexFilesystem({ environment: { PATH: f.bin }, workspace: join(f.root, 'checkout'), privateRoots: [], writeRoots: [] }), /named_session_provider_runtime_invalid/);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+async function codexHomeFixture(root: string) {
+  const home = join(root, 'codex-home');
+  await mkdir(join(home, 'sessions'), { recursive: true });
+  await mkdir(join(home, 'tmp', 'arg0-linux', 'launcher'), { recursive: true });
+  await writeFile(join(home, 'state_5.sqlite'), '');
+  await mkdir(join(root, 'outside'), { recursive: true });
+  await symlink(join(root, 'outside'), join(home, 'linked'));
+  return home;
+}
+
+// Codex 0.179 execs its sandbox launcher from CODEX_HOME/tmp inside the sandbox.
+test('provider home denies each private entry but leaves its launcher tmp reachable', { skip: process.platform !== 'linux' }, async () => {
+  const f = await fixture();
+  try {
+    const home = await codexHomeFixture(f.root);
+    await writeFile(join(home, 'auth.json'), '{}');
+    const request = { environment: { PATH: f.bin }, workspace: join(f.root, 'checkout'),
+      privateRoots: [join(f.root, 'device')], codexHome: home, writeRoots: [], nodeExecutable: f.node };
+    const result = await namedCodexFilesystem(request);
+    assert.deepEqual(result.additionalFilesystemRules, { [f.code]: 'read', [f.native]: 'read', [f.node]: 'read',
+      [join(f.root, 'device')]: 'deny', ...Object.fromEntries(['.credentials.json', 'AGENTS.md', 'archived_sessions',
+        'auth.json', 'config.toml', 'history.jsonl', 'linked', 'log', 'sessions', 'state_5.sqlite']
+        .map(name => [join(home, name), 'deny'])) });
+    assert.ok(!result.peer.includes(`${JSON.stringify(home)}=`));
+    assert.ok(!result.peer.includes(`${JSON.stringify(join(home, 'tmp'))}=`));
+    assert.ok(!result.peer.includes(JSON.stringify(join(f.root, 'outside'))));
+    for (const path of ['auth.json', 'linked', 'sessions', 'state_5.sqlite']) {
+      assert.ok(result.peer.includes(`${JSON.stringify(join(home, path))}="deny"`));
+      assert.ok(result.work.includes(`${JSON.stringify(join(home, path))}="deny"`));
+    }
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test('provider credentials stay denied before the first login writes them', { skip: process.platform !== 'linux' }, async () => {
+  const f = await fixture();
+  try {
+    const home = await codexHomeFixture(f.root);
+    const request = { environment: { PATH: f.bin }, workspace: join(f.root, 'checkout'),
+      privateRoots: [], codexHome: home, writeRoots: [], nodeExecutable: f.node };
+    const result = await namedCodexFilesystem(request);
+    assert.equal(result.additionalFilesystemRules[join(home, 'auth.json')], 'deny');
+    assert.equal(result.additionalFilesystemRules[join(home, '.credentials.json')], 'deny');
+    assert.equal(result.additionalFilesystemRules[join(home, 'tmp')], undefined);
+    assert.equal(result.additionalFilesystemRules[home], undefined);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+// The written inline table must read back as exactly the rules the readback expects.
+function writtenProfile(peer: string) {
+  const filesystem = JSON.parse(peer.replace(/"=(?=["{])/g, '":')) as Record<string, unknown>;
+  return { permissions: { dharma_bridge: { filesystem, network: { enabled: false } } } };
+}
+
+function readbackTransport(config: unknown) {
+  return { onNotification: () => () => {}, async request(method: string) {
+    if (method === 'permissionProfile/list') return { data: [{ id: 'dharma_bridge', allowed: true }] };
+    if (method === 'config/read') return { config };
+    throw new Error(`unexpected ${method}`);
+  } };
+}
+
+test('profile readback accepts exactly the written provider-home profile', { skip: process.platform !== 'linux' }, async () => {
+  const f = await fixture();
+  try {
+    const home = await codexHomeFixture(f.root);
+    await writeFile(join(home, 'auth.json'), '{}');
+    const request = { environment: { PATH: f.bin }, workspace: join(f.root, 'checkout'),
+      privateRoots: [join(f.root, 'device')], codexHome: home, writeRoots: [], nodeExecutable: f.node };
+    const result = await namedCodexFilesystem(request);
+    assert.equal(result.additionalFilesystemRules[join(home, 'sessions')], 'deny');
+    const step = { step: <T>(operation: () => Promise<T>) => operation() };
+    const config = writtenProfile(result.peer);
+    await verifyCodexSetupReadOnlyProfile(readbackTransport(config) as never, request.workspace, step,
+      result.additionalFilesystemRules);
+    const written = config.permissions.dharma_bridge.filesystem;
+    for (const changed of [{ ...written, [home]: 'deny' }, { ...written, [join(home, 'tmp')]: 'deny' },
+      Object.fromEntries(Object.entries(written).filter(([key]) => key !== join(home, 'auth.json'))),
+      Object.fromEntries(Object.entries(written).filter(([key]) => key !== join(home, '.credentials.json')))]) {
+      const mismatch = { permissions: { dharma_bridge: { filesystem: changed, network: { enabled: false } } } };
+      await assert.rejects(verifyCodexSetupReadOnlyProfile(readbackTransport(mismatch) as never, request.workspace, step,
+        result.additionalFilesystemRules), /codex_session_profile_unavailable/);
+    }
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+// Without a whole-home deny, a workspace root would expose the home itself for reads and writes.
+test('a workspace overlapping the provider home is refused, including through a symlink', { skip: process.platform !== 'linux' }, async () => {
+  const f = await fixture();
+  try {
+    const user = join(f.root, 'user'), home = join(user, '.codex');
+    await mkdir(join(home, 'sessions'), { recursive: true });
+    await symlink(home, join(f.root, 'home-alias'));
+    await symlink(user, join(f.root, 'user-alias'));
+    for (const [workspace, codexHome] of [[home, home], [user, home], [join(home, 'sessions'), home],
+      [join(f.root, 'home-alias'), home], [join(f.root, 'user-alias'), home], [user, join(f.root, 'home-alias')]] as Array<[string, string]>) {
+      const request = { environment: { PATH: f.bin }, workspace, privateRoots: [], codexHome, writeRoots: ['src'],
+        nodeExecutable: f.node };
+      await assert.rejects(namedCodexFilesystem(request), /named_session_provider_home_scope_invalid/);
+    }
+    const request = { environment: { PATH: f.bin }, workspace: join(f.root, 'checkout'), privateRoots: [],
+      codexHome: home, writeRoots: ['src'], nodeExecutable: f.node };
+    assert.equal((await namedCodexFilesystem(request)).additionalFilesystemRules[join(home, 'sessions')], 'deny');
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+// Codex creates these after the profile is built, for example archived_sessions on the first thread/archive.
+test('provider home state files are denied before Codex creates them', { skip: process.platform !== 'linux' }, async () => {
+  const f = await fixture();
+  try {
+    const home = join(f.root, 'codex-home');
+    await mkdir(join(home, 'tmp'), { recursive: true });
+    const request = { environment: { PATH: f.bin }, workspace: join(f.root, 'checkout'),
+      privateRoots: [], codexHome: home, writeRoots: [], nodeExecutable: f.node };
+    const result = await namedCodexFilesystem(request);
+    assert.deepEqual(result.additionalFilesystemRules, { [f.code]: 'read', [f.native]: 'read', [f.node]: 'read',
+      ...Object.fromEntries(['.credentials.json', 'AGENTS.md', 'archived_sessions', 'auth.json', 'config.toml',
+        'history.jsonl', 'log', 'sessions'].map(name => [join(home, name), 'deny'])) });
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test('a missing provider home under a symlink into the workspace is refused', { skip: process.platform !== 'linux' }, async () => {
+  const f = await fixture();
+  try {
+    const workspace = join(f.root, 'work', 'repo');
+    await mkdir(workspace, { recursive: true });
+    await symlink(workspace, join(f.root, 'link'));
+    for (const codexHome of [join(f.root, 'link', 'codex'), join(f.root, 'link', 'missing', 'codex')]) {
+      const request = { environment: { PATH: f.bin }, workspace, privateRoots: [], codexHome, writeRoots: ['src'],
+        nodeExecutable: f.node };
+      await assert.rejects(namedCodexFilesystem(request), /named_session_provider_home_scope_invalid/);
+    }
   } finally { await rm(f.root, { recursive: true, force: true }); }
 });

@@ -28,10 +28,12 @@ export async function openCodexSetupOwnedConnection(input: {
   };
   await assert();
   const environment = namedCodexEnvironment(process.env);
-  const privateRoots = [input.deviceHome, resolve(environment.CODEX_HOME || resolve(homedir(), '.codex'))];
+  const codexHome = resolve(environment.CODEX_HOME || resolve(homedir(), '.codex'));
+  const privateRoots = [input.deviceHome];
   if (environment.XDG_RUNTIME_DIR) privateRoots.push(environment.XDG_RUNTIME_DIR);
   if (environment.DBUS_SESSION_BUS_ADDRESS) privateRoots.push(environment.DBUS_SESSION_BUS_ADDRESS.slice('unix:path='.length));
-  const filesystem = await namedCodexFilesystem({environment, workspace: input.workspace, privateRoots, writeRoots: []});
+  const filesystem = await namedCodexFilesystem({environment, workspace: input.workspace, privateRoots, codexHome,
+    writeRoots: []});
   await assert();
   const transport = await openCodexAppServerTransport({command: filesystem.providerExecutable, cwd: input.workspace,
     environment: filesystem.environment, experimentalApi: true, toolCallTimeoutMs: 60_000, setupApprovalTimeoutMs: 900_000,

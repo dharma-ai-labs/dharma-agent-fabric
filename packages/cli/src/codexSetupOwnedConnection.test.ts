@@ -57,6 +57,9 @@ test('owning connection uses fixed official readonly launch and denies private r
   assert.equal(f.launch.environment.SYNTHETIC_SECRET, undefined);
   assert.equal(f.launch.environment.PATH, '/synthetic/verified-node/bin:/synthetic/public/bin');
   assert.deepEqual(f.filesystem.writeRoots, []); assert.ok(f.filesystem.privateRoots.includes(f.input.deviceHome));
+  // The provider home is denied per entry so its sandbox launcher under tmp stays reachable.
+  assert.equal(f.filesystem.codexHome, resolve('synthetic-provider-private'));
+  assert.ok(!f.filesystem.privateRoots.includes(resolve('synthetic-provider-private')));
   assert.ok(f.launch.argv.includes('apps._default.enabled=false'));
   assert.ok(f.launch.argv.includes('allow_login_shell=false'));
   assert.ok(f.launch.argv.includes('permissions.dharma_bridge.network={enabled=false}'));
