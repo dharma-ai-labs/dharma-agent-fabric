@@ -28,7 +28,10 @@ export function createCodexPeerToolHandler(input: {
   return async (params, context) => {
     const deny = (code: string) => result(false, { code });
     const ask = params.tool === 'dharma_peer_ask', read = params.tool === 'dharma_peer_reply';
-    if (Object.keys(params).some(key => !['threadId', 'turnId', 'callId', 'namespace', 'tool', 'arguments'].includes(key))
+    // Codex 0.179 may add supportedResultFormat; the handler still returns contentItems text.
+    if (Object.keys(params).some(key => !['threadId', 'turnId', 'callId', 'namespace', 'tool', 'arguments',
+      'supportedResultFormat'].includes(key))
+      || ![undefined, null, 'structuredContent'].includes(params.supportedResultFormat as string | null | undefined)
       || (!ask && !read) || params.namespace != null || !params.arguments || typeof params.arguments !== 'object'
       || Array.isArray(params.arguments)) return deny('codex_peer_tool_invalid');
     const args = params.arguments as Record<string, unknown>;
