@@ -464,6 +464,29 @@ What this does not cover:
   before it uploads the task's trajectory. That read decides only whether
   evidence is uploaded; it never supplies a command or its argv.
 
+## Contained tasks
+
+HQ dispatches a task without an action decision when every effect it can have
+stays in its own task copy: writes inside the workspace and never under a
+`.git` folder, network `deny` with no allowlisted domain, Git `task_branch`
+(a local branch; the relay never pushes) and only registered commands. Such a
+task carries `taskClass: "contained"` and
+`requiredCapabilities: ["contained_task_linux_v1"]`.
+
+`executeTask()` admits a contained task only with a usable command sandbox on
+a Linux host, and refuses it with `ContainedTaskRefusedError`
+(`contained_task_refused`, with a `reason`) before any worktree, provider
+process or command starts otherwise: for a provider other than Codex, on macOS,
+Windows or WSL2, with a network grant, with Git beyond the task branch, with a write under `.git`, with an
+action decision, or when only one half of the marking is present. The receipt
+records `taskClass: "contained"`.
+
+At workspace registration a Linux relay with a usable sandbox reports a
+`containedTaskRunner` capability for Codex only: the registered command IDs of
+the workspace policy and a self-test valid for one hour. Without it HQ keeps
+sending write tasks through the decision gate. Claude is not contained: it loads
+host `~/.claude` settings, MCP servers and hooks, which can act outside the copy.
+
 ## Receipt-required tasks
 
 A signed task opts into action-time authorization with

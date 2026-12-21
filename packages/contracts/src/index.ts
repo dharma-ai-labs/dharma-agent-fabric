@@ -149,6 +149,17 @@ export interface ProviderCapability {
     trustedKeyVersions: string[];
     reason?: string;
   };
+  /** Offered only on a Linux host with a usable command sandbox; the server then may dispatch contained tasks. */
+  containedTaskRunner?: {
+    protocol: 'contained_tasks_v1';
+    protocolVersion: 1;
+    state: 'available' | 'unavailable';
+    host: 'linux';
+    commandSandbox: 'bubblewrap';
+    registeredCommandIds: string[];
+    selfTestedAt: string;
+    freshUntil: string;
+  };
 }
 
 export interface ActionDecisionTaskRequest {

@@ -34,9 +34,13 @@ import {
 import { reanchorFirstInstallReceipt } from './skillEndpointAncestor.js';
 import { contentHash, getActiveSkillBundleAuthorization, getExpiredSkillBundleAuthorizationForReplacement, getLegacySkillBundleIdForUpgrade, installSkillBundle, readVerifiedRepositoryKnowledge, rollbackUnconfirmedSkillBundle, verifySkillBundle, type SkillBundle } from '@dharma-ai-labs/agent-fabric-skill-manager';
 import {
+  assertContainedTaskAdmission,
+  ContainedTaskRefusedError,
+  containedTaskRunnerCapability,
   executeTask,
   FileActionExecutionJournal,
   FileTaskReceiptStore,
+  isContainedTaskEnvelope,
   providerInstructionsForTask,
   REGISTERED_COMMANDS_REFUSED,
   detectRegisteredCommandSandbox,
@@ -706,7 +710,7 @@ async function refreshVerifiedWorkspacePolicyWithServerCapabilities(
   fabric: AgentFabricClient,
   renewalOf?: NonNullable<OrganizationPolicy['serverAuthorization']>,
 ) {
-  const providers = await providerCapabilitiesForWorkspacePolicy(await connectedProviderScope(workspaceId));
+  const providers = await providerCapabilitiesForWorkspacePolicy(await connectedProviderScope(workspaceId), workspaceId);
   const telemetry = await relayAutostartReport();
   return withWorkspacePolicySyncOrder(fabric, workspaceId, async () => {
     const item = (await registry()).find((candidate) => candidate.workspaceId === workspaceId);
@@ -6352,7 +6356,7 @@ async function syncWorkspacePolicy(
   probed: ProviderCapability[] | null = null,
 ) {
   const providers = probed
-    ?? await providerCapabilitiesForWorkspacePolicy(providerIds ?? await connectedProviderScope(item.workspaceId));
+    ?? await providerCapabilitiesForWorkspacePolicy(providerIds ?? await connectedProviderScope(item.workspaceId), item.workspaceId);
   const telemetry = await relayAutostartReport();
   return withWorkspacePolicySyncOrder(fabric, item.workspaceId,
     () => syncWorkspacePolicyHoldingRefreshLock(fabric, item, policyRevision, apply, providers, telemetry));
@@ -6395,10 +6399,35 @@ async function clearConnectedProviderScope(workspaceId: string) {
 // Provider probes spawn up to six blocking commands, and the relay autostart report can
 // start PowerShell, systemctl or launchctl, so both run before either lock of a policy
 // sync. A slow command must not stall every signed request on this device.
-async function providerCapabilitiesForWorkspacePolicy(providerIds: ProviderId[] | null) {
-  return receiptAwareProviderCapabilities(
+async function providerCapabilitiesForWorkspacePolicy(providerIds: ProviderId[] | null, workspaceId?: string) {
+  const providers = await receiptAwareProviderCapabilities(
     await Promise.all(selectedProviderAdapters(providerIds).map(async (adapter) => (await relayProviderCapability(adapter)).capability)),
   );
+  return containedTaskRunnerForWorkspacePolicy(providers, workspaceId);
+}
+
+/**
+ * Adds the contained-task runner capability (registered command IDs, Linux host, fresh probe) to
+ * each provider that can run contained tasks here. Without a usable Linux sandbox, or without a
+ * verified local policy for the workspace, nothing is added and the server keeps gating writes.
+ */
+async function containedTaskRunnerForWorkspacePolicy(providers: ProviderCapability[], workspaceId?: string) {
+  if (!workspaceId || process.platform !== 'linux') return providers;
+  try {
+    const sandbox = await detectRegisteredCommandSandbox({ relayStateDirectory: resolve(dharmaHome(), 'relay') });
+    if (!sandbox.usable || sandbox.host !== 'linux') return providers;
+    const item = (await registry()).find((candidate) => candidate.workspaceId === workspaceId);
+    if (!item) return providers;
+    const policy = await loadVerifiedWorkspacePolicy(resolve(item.path, '.dharma', 'approved-policy.json'), workspaceId);
+    return providers.map((provider) => {
+      const containedTaskRunner = provider.taskExecution === 'available'
+        ? containedTaskRunnerCapability({ provider: provider.provider, sandbox, policy })
+        : null;
+      return containedTaskRunner ? { ...provider, containedTaskRunner } : provider;
+    });
+  } catch {
+    return providers;
+  }
 }
 
 // Every policy sync takes device signing control and then the refresh lock. A caller
@@ -6500,7 +6529,7 @@ async function registerWorkspaceBeforeRepositoryBind(
   // and signed device-session record. Register those facts before requesting the
   // permanent repository binding and control branch.
   const selection = providerIds ?? await connectedProviderScope(item.workspaceId);
-  const providers = await providerCapabilitiesForWorkspacePolicy(selection);
+  const providers = await providerCapabilitiesForWorkspacePolicy(selection, item.workspaceId);
   const synchronized = await syncWorkspacePolicy(fabric, item, policyRevision, true, providerIds, providers);
   const canonical = reconcileWorkspaceRegistration(await registry(), item, synchronized);
   const providerUnavailable = () => new Error(`repository_connect_provider_unavailable: `
@@ -8344,11 +8373,20 @@ async function executeOneTask(
   // `started` or skill hashing, a task that names them needs network `deny` (checked first) and
   // a usable sandbox from a live probe of this host. Otherwise it gets one terminal `failed`
   // event with the reason and the relay loop keeps running. The runner checks the same again.
+  // A contained task (dispatched without an action decision) also needs the sandbox: it runs only
+  // on a Linux host where the sandbox is usable, and is refused here otherwise.
   let registeredCommandSandbox: RegisteredCommandSandbox | undefined;
-  if (taskNamesRegisteredCommands(task)) {
+  if (taskNamesRegisteredCommands(task) || isContainedTaskEnvelope(task)) {
     const sandbox = task.authority.network === 'deny'
       ? await detectRegisteredCommandSandbox({ relayStateDirectory: resolve(dharmaHome(), 'relay') })
       : undefined;
+    try {
+      assertContainedTaskAdmission(task, sandbox);
+    } catch (error) {
+      if (!(error instanceof ContainedTaskRefusedError)) throw error;
+      await fabric.postTaskEvent(task.taskId, 'failed', { phase: 'preflight', code: error.code, reason: error.reason });
+      return { ok: false, taskId: task.taskId, code: error.code, reason: error.reason };
+    }
     const admission = registeredCommandAdmission(task, sandbox);
     if (!admission.admitted) {
       await fabric.postTaskEvent(task.taskId, 'failed', {
