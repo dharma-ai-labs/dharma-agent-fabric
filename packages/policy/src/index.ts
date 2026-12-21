@@ -32,8 +32,7 @@ export interface OrganizationPolicy {
     defaultGit: 'read_only' | 'task_branch' | 'merge_allowed' | 'deploy_allowed';
     allowedCommands: Record<string, CommandPolicy>;
     writePaths: string[];
-    // Reserved. No code reads it in 0.2.x: listing an action here does not make it ask first.
-    requireLocalConfirmationFor?: string[];
+    requireLocalConfirmationFor: string[];
   };
   skills: {
     automaticInstall: boolean;

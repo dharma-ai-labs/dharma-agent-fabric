@@ -1356,6 +1356,8 @@ export async function materializeWorkspacePolicy(input: {
         defaultGit: 'task_branch',
         allowedCommands,
         writePaths,
+        // Reserved and not enforced in 0.2.x: no code reads it, so it lists nothing.
+        requireLocalConfirmationFor: [],
       },
       skills: { automaticInstall: true, automaticPromotionMaxRisk: 'R2', canaryPercent: 10 },
       retention: { rawLocalDays: 30, capsuleServerDays: 90 },

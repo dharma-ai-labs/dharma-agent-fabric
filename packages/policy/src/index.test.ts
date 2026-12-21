@@ -32,13 +32,6 @@ test('policy resolves only registered argv commands', () => {
   assert.throws(() => resolveRegisteredCommand(policy, 'rm'));
 });
 
-test('a policy without the reserved local-confirmation list is valid', () => {
-  const { requireLocalConfirmationFor: _reserved, ...tasks } = policy.tasks;
-  const withoutList: OrganizationPolicy = { ...policy, tasks };
-  assertPolicy(withoutList);
-  assert.equal(withoutList.tasks.requireLocalConfirmationFor, undefined);
-});
-
 test('policy forbids automatic authority promotion', () => {
   assert.throws(() => assertPolicy({
     ...policy,
