@@ -296,3 +296,18 @@ test('a workspace overlapping the provider home is refused, including through a 
     assert.equal((await namedCodexFilesystem(request)).additionalFilesystemRules[join(home, 'sessions')], 'deny');
   } finally { await rm(f.root, { recursive: true, force: true }); }
 });
+
+// Codex creates these after the profile is built, for example archived_sessions on the first thread/archive.
+test('provider home state files are denied before Codex creates them', { skip: process.platform !== 'linux' }, async () => {
+  const f = await fixture();
+  try {
+    const home = join(f.root, 'codex-home');
+    await mkdir(join(home, 'tmp'), { recursive: true });
+    const request = { environment: { PATH: f.bin }, workspace: join(f.root, 'checkout'),
+      privateRoots: [], codexHome: home, writeRoots: [], nodeExecutable: f.node };
+    const result = await namedCodexFilesystem(request);
+    assert.deepEqual(result.additionalFilesystemRules, { [f.code]: 'read', [f.native]: 'read', [f.node]: 'read',
+      ...Object.fromEntries(['.credentials.json', 'AGENTS.md', 'archived_sessions', 'auth.json', 'config.toml',
+        'history.jsonl', 'log', 'sessions'].map(name => [join(home, name), 'deny'])) });
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
