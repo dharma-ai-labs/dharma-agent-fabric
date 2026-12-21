@@ -10,6 +10,7 @@ import { containsDisallowedLocalPath, type TrajectoryCapsule } from '@dharma-ai-
 import { verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import { AgentFabricRequestError } from '@dharma-ai-labs/agent-fabric-relay-client';
 import { providerSessionId } from '@dharma-ai-labs/agent-fabric-provider-adapters';
+import { calculateBundleHash } from '@dharma-ai-labs/agent-fabric-skill-manager';
 import {
   assertSessionSegmentUploadAvailable,
   captureSessionSegments,
@@ -20,6 +21,8 @@ import {
   allowlistedSessionFiles,
   sessionIdAllowed,
   sessionSkillVersionsAtStart,
+  skillBundleScope,
+  verifiedActiveSkillVersion,
   type SessionSegmentCaptureInput,
 } from './sessionSegmentCapture.js';
 
@@ -773,4 +776,39 @@ test('the versions at session start are the active signed bundle, none, or unkno
   assert.deepEqual(sessionSkillVersionsAtStart(active, '2026-12-21T02:00:00.000Z'), [LESSONS_V2]);
   assert.deepEqual(sessionSkillVersionsAtStart(active, '2026-12-21T01:00:00.000Z'), [LESSONS_V2]);
   assert.equal(sessionSkillVersionsAtStart(active, '2026-12-21T00:59:59.999Z'), null, 'a bundle activated after the session started is not claimed');
+});
+
+test('a bundle scope follows its signed target selectors', () => {
+  const none = { organizationAgentIds: [], deviceIds: [], workspaceIds: [], providers: [] };
+  assert.equal(skillBundleScope(none), 'organization');
+  assert.equal(skillBundleScope({ ...none, providers: ['codex'] }), 'organization');
+  assert.equal(skillBundleScope({ ...none, organizationAgentIds: [DEVICE] }), 'project');
+  assert.equal(skillBundleScope({ ...none, organizationAgentIds: [DEVICE], workspaceIds: [WORKSPACE_ID] }), 'endpoint');
+  assert.equal(skillBundleScope({ ...none, deviceIds: [DEVICE] }), 'endpoint');
+});
+
+test('the active bundle version and scope are read only from the signed authorization of the verified bundle', async () => {
+  const native = await mkdtemp(join(tmpdir(), 'dharma-skill-version-'));
+  const active = join(native, '.dharma-managed', 'workspaces', WORKSPACE_ID, 'active');
+  await mkdir(active, { recursive: true });
+  const unsigned = {
+    schema: 'dharma.skill-bundle/v2', bundleId: LESSONS_V2.bundleId, organizationId: ORGANIZATION, version: '2.0.0',
+    operation: 'install', skills: [], riskClass: 'R1',
+    targetSelectors: { organizationAgentIds: ['66666666-6666-4666-8666-666666666666'], deviceIds: [], workspaceIds: [], providers: ['claude'] },
+    activationPolicy: 'next_session', rollbackBundleId: null, evaluationReceiptId: 'eval-1', createdAt: at(0), expiresAt: null,
+  };
+  const bundleHash = calculateBundleHash(unsigned as never);
+  const write = (bundle: Record<string, unknown>) => writeFile(join(active, 'AUTHORIZATION.json'), JSON.stringify(bundle));
+  await write({ ...unsigned, bundleHash, signature: 'signed' });
+  assert.deepEqual(await verifiedActiveSkillVersion(native, WORKSPACE_ID, { bundleId: LESSONS_V2.bundleId, bundleHash }),
+    { version: '2.0.0', scope: 'project' });
+  // A file that no longer hashes to the verified bundle, or names another bundle, is refused.
+  await write({ ...unsigned, version: '9.9.9', bundleHash, signature: 'signed' });
+  await assert.rejects(verifiedActiveSkillVersion(native, WORKSPACE_ID, { bundleId: LESSONS_V2.bundleId, bundleHash }),
+    /active_skill_version_unverified/);
+  await write({ ...unsigned, bundleHash, signature: 'signed' });
+  await assert.rejects(verifiedActiveSkillVersion(native, WORKSPACE_ID, { bundleId: LESSONS_V1.bundleId, bundleHash }),
+    /active_skill_version_unverified/);
+  await assert.rejects(verifiedActiveSkillVersion(native, WORKSPACE_ID, { bundleId: LESSONS_V2.bundleId, bundleHash: `sha256:${'0'.repeat(64)}` }),
+    /active_skill_version_unverified/);
 });

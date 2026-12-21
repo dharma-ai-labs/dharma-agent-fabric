@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { signCanonicalObject } from '@dharma-ai-labs/agent-fabric-contracts';
 import type { OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
-import { calculateBundleHash, contentHash, getActiveSkillBundleAuthorization, getExpiredSkillBundleAuthorizationForReplacement, getInstalledSkillBundleIdForRecovery, getLegacySkillBundleIdForUpgrade, installSkillBundle, rollbackUnconfirmedSkillBundle, skillBundleScope, verifySkillBundle, type SkillBundle } from './index.js';
+import { calculateBundleHash, contentHash, getActiveSkillBundleAuthorization, getExpiredSkillBundleAuthorizationForReplacement, getInstalledSkillBundleIdForRecovery, getLegacySkillBundleIdForUpgrade, installSkillBundle, rollbackUnconfirmedSkillBundle, verifySkillBundle, type SkillBundle } from './index.js';
 
 const organizationAgentId = '11111111-1111-4111-8111-111111111111';
 
@@ -141,11 +141,10 @@ async function signedBundle(
   privateKey: ReturnType<typeof generateKeyPairSync>['privateKey'],
   skillId = 'dharma-boundary',
   expiresAt: string | null = null,
-  version = '1.0.0',
 ): Promise<SkillBundle> {
   const skill = { skillId, version: '1.0.0', repository: 'https://github.com/customer/agent-control.git', commit: 'abc123', contentHash: await contentHash(source), path: 'skill' };
   const base = {
-    schema: 'dharma.skill-bundle/v2' as const, bundleId, organizationId: 'org_test', version, operation: 'install' as const, skills: [skill],
+    schema: 'dharma.skill-bundle/v2' as const, bundleId, organizationId: 'org_test', version: '1.0.0', operation: 'install' as const, skills: [skill],
     riskClass: 'R2' as const,
     targetSelectors: { organizationAgentIds: [organizationAgentId], deviceIds: [], workspaceIds: [], providers: ['codex'] as Array<'codex'> },
     activationPolicy: 'next_session' as const,
@@ -199,44 +198,6 @@ test('verified skill activates and a failed canary restores the prior bundle', a
   assert.match(await readFile(resolve(managed, 'active/dharma-boundary/SKILL.md'), 'utf8'), /evidence boundary/);
   assert.match(await readFile(resolve(native, 'dharma-boundary/SKILL.md'), 'utf8'), /evidence boundary/);
   assert.equal((await readFile(resolve(managed, 'ACTIVE_BUNDLE'), 'utf8')).trim(), firstBundleId);
-});
-
-test('the active authorization names the signed bundle version and scope, and a rollback names the older version', async () => {
-  const root = await mkdtemp(resolve(tmpdir(), 'dharma-skill-version-'));
-  const source = resolve(root, 'source', 'skill');
-  const native = resolve(root, 'native');
-  await mkdir(source, { recursive: true });
-  await writeFile(resolve(source, 'SKILL.md'), '# Lesson set one\n');
-  const server = generateKeyPairSync('ed25519');
-  const device = generateKeyPairSync('ed25519');
-  const deviceId = randomUUID();
-  const workspaceId = randomUUID();
-  const install = (bundle: SkillBundle, smokeCommandId: string) => installSkillBundle({ bundle, sourceDirectory: resolve(root, 'source'),
-    nativeSkillDirectory: native, policy, serverPublicKey: server.publicKey, devicePrivateKey: device.privateKey, deviceId,
-    organizationAgentId, workspaceId, provider: 'codex', smokeCommandId });
-  const first = await signedBundle(source, randomUUID(), server.privateKey, 'dharma-boundary', null, '1.0.0');
-  assert.equal((await install(first, 'smokePass')).status, 'active');
-  const active = await activeBundle(native, workspaceId, server.publicKey, device.publicKey, deviceId);
-  assert.equal(active?.bundleId, first.bundleId);
-  assert.equal(active?.bundleHash, first.bundleHash);
-  assert.equal(active?.version, '1.0.0');
-  assert.equal(active?.scope, 'project');
-
-  await writeFile(resolve(source, 'SKILL.md'), '# Lesson set two\n');
-  const second = await signedBundle(source, randomUUID(), server.privateKey, 'dharma-boundary', null, '2.0.0');
-  assert.equal((await install(second, 'smokeFail')).status, 'rolled_back');
-  const restored = await activeBundle(native, workspaceId, server.publicKey, device.publicKey, deviceId);
-  assert.equal(restored?.bundleId, first.bundleId);
-  assert.equal(restored?.version, '1.0.0', 'after a rollback the older version is the one reported');
-});
-
-test('a bundle scope follows its signed target selectors', () => {
-  const none = { organizationAgentIds: [], deviceIds: [], workspaceIds: [], providers: [] };
-  assert.equal(skillBundleScope(none), 'organization');
-  assert.equal(skillBundleScope({ ...none, providers: ['codex'] }), 'organization');
-  assert.equal(skillBundleScope({ ...none, organizationAgentIds: [organizationAgentId] }), 'project');
-  assert.equal(skillBundleScope({ ...none, organizationAgentIds: [organizationAgentId], workspaceIds: [randomUUID()] }), 'endpoint');
-  assert.equal(skillBundleScope({ ...none, deviceIds: [randomUUID()] }), 'endpoint');
 });
 
 test('signed Agent Fabric skill replaces only its matching native bootstrap', async () => {
