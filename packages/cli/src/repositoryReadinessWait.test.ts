@@ -95,7 +95,7 @@ test('a failed reason lookup leaves the pending result unchanged', async () => {
 test('a published package that is not installed yet is advanced by the waiter itself', async () => {
   let clock = 0, installed = false;
   const advanced: string[] = [];
-  const options = { maximumWaitMs: 60_000, intervalMs: 5_000, now: () => clock,
+  const options = { maximumWaitMs: 60_000, intervalMs: 5_000, advanceIntervalMs: 5_000, now: () => clock,
     wait: async (delayMs: number) => { clock += delayMs; },
     advance: async (observed: RepositoryReadinessObservation) => { advanced.push(observed.state); if (observed.state === 'published') installed = true; } };
   const states = [observation('processing'), observation('published')];
@@ -108,7 +108,7 @@ test('a published package that is not installed yet is advanced by the waiter it
 
 test('an advance never runs once ready or blocked, and its failure does not change the wait', async () => {
   let clock = 0, calls = 0;
-  const failing = { maximumWaitMs: 10_000, intervalMs: 5_000, now: () => clock,
+  const failing = { maximumWaitMs: 10_000, intervalMs: 5_000, advanceIntervalMs: 5_000, now: () => clock,
     wait: async (delayMs: number) => { clock += delayMs; },
     advance: async () => { calls += 1; throw new Error('private-placeholder'); } };
   const pending = await waitForRepositoryReadiness(async () => observation('published'), failing);
@@ -118,4 +118,21 @@ test('an advance never runs once ready or blocked, and its failure does not chan
     await waitForRepositoryReadiness(async () => value, failing);
   }
   assert.equal(calls, 0);
+});
+
+test('a failing advance runs at most once a minute and its code is the timeout diagnostic', async () => {
+  let clock = 0;
+  const deadlines: number[] = [];
+  const options = { maximumWaitMs: 300_000, intervalMs: 5_000, now: () => clock,
+    wait: async (delayMs: number) => { clock += delayMs; },
+    explainPending: async () => 'skill_activation_not_observed',
+    advance: async (_observed: RepositoryReadinessObservation, context: { deadline: number }) => {
+      deadlines.push(context.deadline);
+      throw Object.assign(new Error('private-placeholder'), { code: 'install_failed:rolled_back' });
+    } };
+  const result = await waitForRepositoryReadiness(async () => observation('published'), options);
+  assert.equal(result.outcome, 'pending');
+  assert.ok(deadlines.length >= 1 && deadlines.length <= 5, `attempts in 300 s: ${deadlines.length}`);
+  assert.ok(deadlines.every(deadline => deadline === 300_000), 'each attempt is bounded by the wait deadline');
+  assert.equal(result.code, 'install_failed:rolled_back');
 });
