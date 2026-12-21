@@ -19,6 +19,7 @@ import {
   sessionFailureDetail,
   allowlistedSessionFiles,
   sessionIdAllowed,
+  sessionSkillVersionsAtStart,
   type SessionSegmentCaptureInput,
 } from './sessionSegmentCapture.js';
 
@@ -699,4 +700,77 @@ test('a failure without a code reports its error class and never its message', (
   assert.equal(sessionFailureCode(new RangeError('private')), 'capture_range_error');
   assert.equal(sessionFailureCode(new TypeError('private')), 'capture_type_error');
   assert.equal(sessionFailureCode(new Error('private')), 'unexpected');
+});
+
+const LESSONS_V2 = { bundleId: '55555555-5555-4555-8555-555555555555', version: '2.0.0', hash: `sha256:${'e'.repeat(64)}`, scope: 'project' as const };
+const LESSONS_V1 = { ...LESSONS_V2, bundleId: '44444444-4444-4444-8444-444444444444', version: '1.0.0', hash: `sha256:${'f'.repeat(64)}` };
+
+test('every segment names the skill versions active when its session started, and the next session after a rollback names the older one', async () => {
+  const base = await fixture('dharma-segments-skill-versions-', 30, { outputBytes: 5_000 });
+  const { store, committed } = fakeStore();
+  const asked: string[] = [];
+  const later = () => new Date(Date.now() + 3_600_000);
+  const resolver = (versions: typeof LESSONS_V2[]) => async (session: { startedAt: string }) => {
+    asked.push(session.startedAt);
+    return versions;
+  };
+  const report = await captureSessionSegments(input(base, { store, now: later, sessionSkillVersions: resolver([LESSONS_V2]) }));
+  assert.equal(report.sessions[0]!.stoppedReason, null);
+  assert.ok(committed.length >= 2, `expected several segments, got ${committed.length}`);
+  assert.deepEqual(asked, [committed[0]!.timeRange.start], 'the device is asked once, for the session start');
+  for (const capsule of committed) assert.deepEqual(capsule.skillVersions, [LESSONS_V2]);
+
+  // Later turns of the same session keep the versions read at its start, even after a rollback.
+  const first = committed.length;
+  await appendFile(base.source, jsonl([30, 31].flatMap((turn) => claudeTurn(base.workspace, turn, { outputBytes: 40_000 + turn }))));
+  await captureSessionSegments(input(base, { store, now: later, sessionSkillVersions: resolver([LESSONS_V1]) }));
+  assert.ok(committed.length > first);
+  for (const capsule of committed.slice(first)) assert.deepEqual(capsule.skillVersions, [LESSONS_V2]);
+  assert.equal(asked.length, 1);
+
+  const next = await fixture('dharma-segments-skill-versions-next-', 3);
+  const nextStore = fakeStore();
+  await captureSessionSegments(input(next, { store: nextStore.store, now: later, sessionSkillVersions: resolver([LESSONS_V1]) }));
+  assert.ok(nextStore.committed.length >= 1);
+  for (const capsule of nextStore.committed) assert.deepEqual(capsule.skillVersions, [LESSONS_V1]);
+});
+
+test('a session whose start the device cannot attest carries no skill versions, and capture goes on', async () => {
+  const later = () => new Date(Date.now() + 3_600_000);
+  for (const resolver of [async () => null, async () => { throw new Error('private authorization detail'); }]) {
+    const base = await fixture('dharma-segments-skill-unknown-', 3);
+    const { store, committed } = fakeStore();
+    const report = await captureSessionSegments(input(base, { store, now: later, sessionSkillVersions: resolver }));
+    assert.equal(report.sessions[0]!.stoppedReason, null);
+    assert.equal(report.sessions[0]!.failure, null);
+    assert.ok(committed.length >= 1);
+    for (const capsule of committed) assert.equal('skillVersions' in capsule, false);
+  }
+
+  // A session first captured before the device recorded versions is never stamped later.
+  const base = await fixture('dharma-segments-skill-legacy-', 30, { outputBytes: 2_000 });
+  const { store, committed } = fakeStore();
+  await captureSessionSegments(input(base, { store, now: later }));
+  const first = committed.length;
+  await appendFile(base.source, jsonl([30, 31].flatMap((turn) => claudeTurn(base.workspace, turn, { outputBytes: 50_000 + turn }))));
+  let asked = 0;
+  await captureSessionSegments(input(base, { store, now: later, sessionSkillVersions: async () => { asked += 1; return [LESSONS_V2]; } }));
+  assert.ok(committed.length > first);
+  assert.equal(asked, 0);
+  for (const capsule of committed) assert.equal('skillVersions' in capsule, false);
+
+  // Plan mode asks too, but records nothing.
+  const planned = await fixture('dharma-segments-skill-plan-', 3);
+  const plan = await captureSessionSegments(input(planned, { now: later, sessionSkillVersions: async () => [LESSONS_V2] }));
+  assert.equal(plan.mode, 'plan');
+  assert.ok(plan.segments.length >= 1);
+});
+
+test('the versions at session start are the active signed bundle, none, or unknown when it was activated later', () => {
+  const active = { bundleId: LESSONS_V2.bundleId, bundleHash: LESSONS_V2.hash, version: LESSONS_V2.version, scope: 'project' as const,
+    activatedAt: '2026-12-21T01:00:00.000Z', expiresAt: null };
+  assert.deepEqual(sessionSkillVersionsAtStart(null, '2026-12-21T02:00:00.000Z'), []);
+  assert.deepEqual(sessionSkillVersionsAtStart(active, '2026-12-21T02:00:00.000Z'), [LESSONS_V2]);
+  assert.deepEqual(sessionSkillVersionsAtStart(active, '2026-12-21T01:00:00.000Z'), [LESSONS_V2]);
+  assert.equal(sessionSkillVersionsAtStart(active, '2026-12-21T00:59:59.999Z'), null, 'a bundle activated after the session started is not claimed');
 });
