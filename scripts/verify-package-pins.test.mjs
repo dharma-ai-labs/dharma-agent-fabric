@@ -445,3 +445,15 @@ test('CLI release with the Codex 0.179 provider-home sandbox profile is newer th
   const lock = JSON.parse(await readFile(resolve(sourceRoot, 'package-lock.json'), 'utf8'));
   assert.equal(lock.packages['packages/cli'].version, cli.version);
 });
+
+test('CLI release with the Linux secure-store preflight and Codex 0.179 tool-call field is newer than the published 0.2.250', async () => {
+  const cli = JSON.parse(await readFile(resolve(sourceRoot, 'packages', 'cli', 'package.json'), 'utf8'));
+  // CLI 0.2.250 is on npm refusing Codex 0.179 setup tool calls that carry supportedResultFormat, and it hides
+  // a missing Linux Secret Service behind setup_runtime_unclassified. The fix reaches users only in a new CLI version.
+  assert.ok(cli.version.localeCompare('0.2.251', undefined, {numeric: true}) >= 0,
+    `CLI ${cli.version} is already published without the Linux setup fixes`);
+  const source = await readFile(resolve(sourceRoot, 'packages', 'cli', 'src', 'index.ts'), 'utf8');
+  assert.deepEqual([...source.matchAll(/^const VERSION = '([^']+)';$/gm)].map(match => match[1]), [cli.version]);
+  const lock = JSON.parse(await readFile(resolve(sourceRoot, 'package-lock.json'), 'utf8'));
+  assert.equal(lock.packages['packages/cli'].version, cli.version);
+});
