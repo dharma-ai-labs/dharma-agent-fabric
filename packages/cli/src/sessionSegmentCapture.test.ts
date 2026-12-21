@@ -708,47 +708,92 @@ test('a failure without a code reports its error class and never its message', (
 const LESSONS_V2 = { bundleId: '55555555-5555-4555-8555-555555555555', version: '2.0.0', hash: `sha256:${'e'.repeat(64)}`, scope: 'project' as const };
 const LESSONS_V1 = { ...LESSONS_V2, bundleId: '44444444-4444-4444-8444-444444444444', version: '1.0.0', hash: `sha256:${'f'.repeat(64)}` };
 
-test('every segment names the skill versions active when its session started, and the next session after a rollback names the older one', async () => {
+const observed = (versions: typeof LESSONS_V2[]) => ({ state: 'observed' as const, versions });
+
+test('every segment re-reads the active bundle: the same version is repeated, and a bundle activated after the session start marks that segment and the rest', async () => {
   const base = await fixture('dharma-segments-skill-versions-', 30, { outputBytes: 5_000 });
   const { store, committed } = fakeStore();
   const asked: string[] = [];
   const later = () => new Date(Date.now() + 3_600_000);
-  const resolver = (versions: typeof LESSONS_V2[]) => async (session: { startedAt: string }) => {
-    asked.push(session.startedAt);
-    return versions;
-  };
-  const report = await captureSessionSegments(input(base, { store, now: later, sessionSkillVersions: resolver([LESSONS_V2]) }));
+  const resolver = (answer: () => { state: 'observed' | 'activated_after_start'; versions?: typeof LESSONS_V2[] }) =>
+    async (session: { startedAt: string }) => {
+      asked.push(session.startedAt);
+      return answer();
+    };
+  const report = await captureSessionSegments(input(base, { store, now: later, sessionSkillVersions: resolver(() => observed([LESSONS_V2])) }));
   assert.equal(report.sessions[0]!.stoppedReason, null);
   assert.ok(committed.length >= 2, `expected several segments, got ${committed.length}`);
-  assert.deepEqual(asked, [committed[0]!.timeRange.start], 'the device is asked once, for the session start');
-  for (const capsule of committed) assert.deepEqual(capsule.skillVersions, [LESSONS_V2]);
+  assert.ok(asked.length >= committed.length, 'the active bundle is read again for every segment');
+  assert.ok(asked.every((startedAt) => startedAt === committed[0]!.timeRange.start), 'always for the session start');
+  for (const capsule of committed) {
+    assert.equal(capsule.skillVersionsState, 'observed');
+    assert.deepEqual(capsule.skillVersions, [LESSONS_V2]);
+  }
 
-  // Later turns of the same session keep the versions read at its start, even after a rollback.
+  // A rollback after the session started: the device no longer claims the old version for later segments.
   const first = committed.length;
   await appendFile(base.source, jsonl([30, 31].flatMap((turn) => claudeTurn(base.workspace, turn, { outputBytes: 40_000 + turn }))));
-  await captureSessionSegments(input(base, { store, now: later, sessionSkillVersions: resolver([LESSONS_V1]) }));
+  await captureSessionSegments(input(base, { store, now: later, sessionSkillVersions: resolver(() => ({ state: 'activated_after_start' })) }));
   assert.ok(committed.length > first);
-  for (const capsule of committed.slice(first)) assert.deepEqual(capsule.skillVersions, [LESSONS_V2]);
-  assert.equal(asked.length, 1);
+  for (const capsule of committed.slice(first)) {
+    assert.equal(capsule.skillVersionsState, 'activated_after_start');
+    assert.equal('skillVersions' in capsule, false);
+  }
+  // And the rest of the session stays marked, even if the reader would answer as before.
+  const second = committed.length;
+  await appendFile(base.source, jsonl([32, 33].flatMap((turn) => claudeTurn(base.workspace, turn, { outputBytes: 40_000 + turn }))));
+  await captureSessionSegments(input(base, { store, now: later, sessionSkillVersions: resolver(() => observed([LESSONS_V2])) }));
+  assert.ok(committed.length > second);
+  for (const capsule of committed.slice(second)) assert.equal(capsule.skillVersionsState, 'activated_after_start');
 
+  // The next session after the rollback names the older version.
   const next = await fixture('dharma-segments-skill-versions-next-', 3);
   const nextStore = fakeStore();
-  await captureSessionSegments(input(next, { store: nextStore.store, now: later, sessionSkillVersions: resolver([LESSONS_V1]) }));
+  await captureSessionSegments(input(next, { store: nextStore.store, now: later, sessionSkillVersions: resolver(() => observed([LESSONS_V1])) }));
   assert.ok(nextStore.committed.length >= 1);
-  for (const capsule of nextStore.committed) assert.deepEqual(capsule.skillVersions, [LESSONS_V1]);
+  for (const capsule of nextStore.committed) {
+    assert.equal(capsule.skillVersionsState, 'observed');
+    assert.deepEqual(capsule.skillVersions, [LESSONS_V1]);
+  }
 });
 
-test('a session whose start the device cannot attest carries no skill versions, and capture goes on', async () => {
+test('every segment states why it has no skill versions, and capture goes on', async () => {
   const later = () => new Date(Date.now() + 3_600_000);
-  for (const resolver of [async () => null, async () => { throw new Error('private authorization detail'); }]) {
-    const base = await fixture('dharma-segments-skill-unknown-', 3);
+  const cases = [
+    { resolver: async () => ({ state: 'none_installed' as const, versions: [] }), state: 'none_installed', versions: [] },
+    { resolver: async () => ({ state: 'activated_after_start' as const }), state: 'activated_after_start' },
+    { resolver: async () => { throw new Error('private authorization detail'); }, state: 'unverified' },
+    { resolver: undefined, state: 'unsupported_path' },
+  ];
+  for (const item of cases) {
+    const base = await fixture('dharma-segments-skill-state-', 3);
     const { store, committed } = fakeStore();
-    const report = await captureSessionSegments(input(base, { store, now: later, sessionSkillVersions: resolver }));
+    const report = await captureSessionSegments(input(base, { store, now: later, sessionSkillVersions: item.resolver }));
     assert.equal(report.sessions[0]!.stoppedReason, null);
     assert.equal(report.sessions[0]!.failure, null);
     assert.ok(committed.length >= 1);
-    for (const capsule of committed) assert.equal('skillVersions' in capsule, false);
+    for (const capsule of committed) {
+      assert.equal(capsule.skillVersionsState, item.state);
+      if (item.versions) assert.deepEqual(capsule.skillVersions, item.versions);
+      else assert.equal('skillVersions' in capsule, false);
+      assert.equal(JSON.stringify(capsule).includes('private authorization detail'), false);
+    }
   }
+
+  // A failed check marks only its own segment; the next segment that verifies is observed again.
+  const flaky = await fixture('dharma-segments-skill-flaky-', 30, { outputBytes: 10_000 });
+  const flakyStore = fakeStore();
+  let calls = 0;
+  await captureSessionSegments(input(flaky, { store: flakyStore.store, now: later, sessionSkillVersions: async () => {
+    calls += 1;
+    if (calls === 2) throw new Error('transient');
+    return observed([LESSONS_V2]);
+  } }));
+  const states = flakyStore.committed.map((capsule) => capsule.skillVersionsState);
+  assert.ok(states.length >= 3, `expected several segments, got ${states.length}`);
+  assert.equal(states[0], 'observed');
+  assert.ok(states.includes('unverified'));
+  assert.equal(states.at(-1), 'observed');
 
   // A session first captured before the device recorded versions is never stamped later.
   const base = await fixture('dharma-segments-skill-legacy-', 30, { outputBytes: 2_000 });
@@ -757,25 +802,29 @@ test('a session whose start the device cannot attest carries no skill versions, 
   const first = committed.length;
   await appendFile(base.source, jsonl([30, 31].flatMap((turn) => claudeTurn(base.workspace, turn, { outputBytes: 50_000 + turn }))));
   let asked = 0;
-  await captureSessionSegments(input(base, { store, now: later, sessionSkillVersions: async () => { asked += 1; return [LESSONS_V2]; } }));
+  await captureSessionSegments(input(base, { store, now: later, sessionSkillVersions: async () => { asked += 1; return observed([LESSONS_V2]); } }));
   assert.ok(committed.length > first);
   assert.equal(asked, 0);
-  for (const capsule of committed) assert.equal('skillVersions' in capsule, false);
+  for (const capsule of committed) assert.equal(capsule.skillVersionsState, 'unsupported_path');
 
-  // Plan mode asks too, but records nothing.
+  // Plan mode never reads the active bundle, so it writes nothing.
   const planned = await fixture('dharma-segments-skill-plan-', 3);
-  const plan = await captureSessionSegments(input(planned, { now: later, sessionSkillVersions: async () => [LESSONS_V2] }));
+  let planAsked = 0;
+  const plan = await captureSessionSegments(input(planned, { now: later,
+    sessionSkillVersions: async () => { planAsked += 1; return observed([LESSONS_V2]); } }));
   assert.equal(plan.mode, 'plan');
   assert.ok(plan.segments.length >= 1);
+  assert.equal(planAsked, 0);
 });
 
-test('the versions at session start are the active signed bundle, none, or unknown when it was activated later', () => {
+test('the state at session start is observed, none installed, or activated after start', () => {
   const active = { bundleId: LESSONS_V2.bundleId, bundleHash: LESSONS_V2.hash, version: LESSONS_V2.version, scope: 'project' as const,
     activatedAt: '2026-12-21T01:00:00.000Z', expiresAt: null };
-  assert.deepEqual(sessionSkillVersionsAtStart(null, '2026-12-21T02:00:00.000Z'), []);
-  assert.deepEqual(sessionSkillVersionsAtStart(active, '2026-12-21T02:00:00.000Z'), [LESSONS_V2]);
-  assert.deepEqual(sessionSkillVersionsAtStart(active, '2026-12-21T01:00:00.000Z'), [LESSONS_V2]);
-  assert.equal(sessionSkillVersionsAtStart(active, '2026-12-21T00:59:59.999Z'), null, 'a bundle activated after the session started is not claimed');
+  assert.deepEqual(sessionSkillVersionsAtStart(null, '2026-12-21T02:00:00.000Z'), { state: 'none_installed', versions: [] });
+  assert.deepEqual(sessionSkillVersionsAtStart(active, '2026-12-21T02:00:00.000Z'), observed([LESSONS_V2]));
+  assert.deepEqual(sessionSkillVersionsAtStart(active, '2026-12-21T01:00:00.000Z'), observed([LESSONS_V2]));
+  assert.deepEqual(sessionSkillVersionsAtStart(active, '2026-12-21T00:59:59.999Z'), { state: 'activated_after_start' },
+    'a bundle activated after the session started is not claimed');
 });
 
 test('a bundle scope follows its signed target selectors', () => {

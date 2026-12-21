@@ -155,7 +155,7 @@ test('reduced trajectory events retain only the active skill bundle UUID as prov
   }), /bundle ID must be a UUID/);
 });
 
-test('a capsule names the signed skill bundle versions the device attested, inside its hash', () => {
+test('a capsule names the signed skill bundle versions the device attested, inside its hash, with an explicit state', () => {
   const session = {
     provider: 'claude' as const, sessionId: 'session_skill_versions', sourcePath: '/private/session.jsonl', workspace: '/repo',
     coverage: 'observed' as const, startedAt: '2026-12-21T01:00:00.000Z', endedAt: '2026-12-21T01:00:01.000Z',
@@ -165,24 +165,45 @@ test('a capsule names the signed skill bundle versions the device attested, insi
     rawContentId: `sha256:${'8'.repeat(64)}`, rawBytes: 100, session };
   const project = { bundleId: '99999999-9999-4999-8999-999999999999', version: '3.1.0', hash: `sha256:${'b'.repeat(64)}`, scope: 'project' as const };
   const organization = { bundleId: '77777777-7777-4777-8777-777777777777', version: '12', hash: `sha256:${'c'.repeat(64)}`, scope: 'organization' as const };
-  const capsule = buildTrajectoryCapsule({ ...base, skillVersions: [project, organization] });
+  const capsule = buildTrajectoryCapsule({ ...base, skillVersionsState: 'observed', skillVersions: [project, organization] });
+  assert.equal(capsule.skillVersionsState, 'observed');
   assert.deepEqual(capsule.skillVersions, [organization, project], 'entries are kept in bundle id order');
   assert.equal(capsule.capsuleHash, trajectoryCapsuleHash(capsule));
   assert.equal(capsule.events[0]?.skillBundleId, null, 'reported versions are not candidate-evidence attribution');
-  const rolledBack = buildTrajectoryCapsule({ ...base, skillVersions: [organization, { ...project, version: '3.0.0', hash: `sha256:${'d'.repeat(64)}` }] });
+  const rolledBack = buildTrajectoryCapsule({ ...base, skillVersionsState: 'observed',
+    skillVersions: [organization, { ...project, version: '3.0.0', hash: `sha256:${'d'.repeat(64)}` }] });
   assert.notEqual(rolledBack.capsuleHash, capsule.capsuleHash, 'a different version is a different record');
-  assert.deepEqual(buildTrajectoryCapsule({ ...base, skillVersions: [] }).skillVersions, [], 'none active is recorded as none');
-  assert.equal('skillVersions' in buildTrajectoryCapsule(base), false, 'a capture that did not check stays without the field');
+
+  const none = buildTrajectoryCapsule({ ...base, skillVersionsState: 'none_installed' });
+  assert.equal(none.skillVersionsState, 'none_installed');
+  assert.deepEqual(none.skillVersions, [], 'none installed is recorded as an empty list');
+  // Every other state says why there is no list; the field is never left out silently.
+  for (const state of ['activated_after_start', 'unverified', 'unsupported_path'] as const) {
+    const unknown = buildTrajectoryCapsule({ ...base, skillVersionsState: state });
+    assert.equal(unknown.skillVersionsState, state);
+    assert.equal('skillVersions' in unknown, false);
+  }
+  const unchecked = buildTrajectoryCapsule(base);
+  assert.equal(unchecked.skillVersionsState, 'unsupported_path', 'a capture path that does not check says so');
+  assert.equal('skillVersions' in unchecked, false);
+
   for (const invalid of [
-    [{ ...project, bundleId: 'not-a-uuid' }],
-    [{ ...project, hash: 'md5:abc' }],
-    [{ ...project, scope: 'global' }],
-    [{ ...project, version: '' }],
-    [{ ...project, extra: true }],
-    [project, { ...project, version: '9' }],
-    Array.from({ length: 17 }, (_, index) => ({ ...project, bundleId: `99999999-9999-4999-8999-${String(index).padStart(12, '0')}` })),
+    { skillVersionsState: 'observed', skillVersions: [{ ...project, bundleId: 'not-a-uuid' }] },
+    { skillVersionsState: 'observed', skillVersions: [{ ...project, hash: 'md5:abc' }] },
+    { skillVersionsState: 'observed', skillVersions: [{ ...project, scope: 'global' }] },
+    { skillVersionsState: 'observed', skillVersions: [{ ...project, version: '' }] },
+    { skillVersionsState: 'observed', skillVersions: [{ ...project, extra: true }] },
+    { skillVersionsState: 'observed', skillVersions: [project, { ...project, version: '9' }] },
+    { skillVersionsState: 'observed', skillVersions: Array.from({ length: 17 }, (_, index) => ({ ...project, bundleId: `99999999-9999-4999-8999-${String(index).padStart(12, '0')}` })) },
+    { skillVersionsState: 'observed', skillVersions: [] },
+    { skillVersionsState: 'observed' },
+    { skillVersionsState: 'none_installed', skillVersions: [project] },
+    { skillVersionsState: 'activated_after_start', skillVersions: [project] },
+    { skillVersionsState: 'unsupported_path', skillVersions: [] },
+    { skillVersions: [project] },
+    { skillVersionsState: 'guessed' },
   ]) {
-    assert.throws(() => buildTrajectoryCapsule({ ...base, skillVersions: invalid as never }), /Session skill versions are invalid/);
+    assert.throws(() => buildTrajectoryCapsule({ ...base, ...invalid } as never), /Session skill versions are invalid/);
   }
   assert.deepEqual(sessionSkillVersions([project]), [project]);
   assert.throws(() => sessionSkillVersions({}), /Session skill versions are invalid/);
