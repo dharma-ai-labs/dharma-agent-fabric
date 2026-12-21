@@ -71,8 +71,8 @@ import { currentRepositoryRelayFailure, repositoryRelayObservationReady, runRegi
   appendRepositoryRelayFailureHistory, currentRepositoryRelayFailureHistory, recentRepositoryRelayFailure,
   isolateRelayEvidenceStage, REPOSITORY_RELAY_FAILURE_CODES, repositoryRelayFailureRemedy,
   type RepositoryRelayFailureHistory, type RepositoryRelayObservation } from './repositoryRelaySupervisor.js';
-import { relayOpenFailureRemedyForHost } from './relayOpenFailure.js';
-import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, discardUnfinishedRelayStartup, enableRelayAutostart, inspectOwnedRelayAutostart, relayAutostartStatus, relayAutostartTelemetry, startRelayAutostart, startupPreflightFailure, stopRelayAutostart, type RelayAutostartState } from './relayAutostart.js';
+import { relayOpenFailureRemedyForHost, setupRelayIdentityStoreCause, setupRelayIdentityStoreFixForHost } from './relayOpenFailure.js';
+import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, discardUnfinishedRelayStartup, enableRelayAutostart, inspectOwnedRelayAutostart, relayAutostartStatus, relayAutostartTelemetry, startRelayAutostart, startupPreflightFailure, stopRelayAutostart, systemdUserBusSecureStoreUnavailable, systemdUserManagerUnavailable, type RelayAutostartState } from './relayAutostart.js';
 import { runOwnedContainerEntrypoint, inspectOwnedContainerStartup, readContainerProcessIdentity } from './containerRelayLifecycle.js';
 import { readWorkspaceRegistry } from './workspaceRegistry.js';
 import { appendRecoveredWorkspace, applyRegistryRecoveryFile, inspectRegistryRecoveryFile,
@@ -2560,7 +2560,11 @@ async function startRelayDaemon(policyPath: string) {
       'last-successful-poll.json'), 'utf8').then(value => JSON.parse(value)).catch(() => null);
     return repositoryRelayObservationReady({ observation: poll, workspaceId: selected.workspaceId,
       version: VERSION, pid }) ? 'running' : 'stopped';
-  } });
+  } }).catch(async (error: unknown) => {
+    // A relay that cannot read the device key loops under its supervisor; name that cause for setup.
+    const cause = setupRelayIdentityStoreCause((await currentSessionOpenFailure().catch(() => null))?.code);
+    throw cause && error instanceof Error ? new Error(error.message, { cause: new Error(cause, { cause: error }) }) : error;
+  });
   await hostScope?.assert();
   return { started: !alreadyRunning, supervisor: 'running' as const, ...readiness };
 }
@@ -3522,14 +3526,49 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
   const controller = new AbortController(), stop = () => controller.abort();
   for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, stop);
   let host: Awaited<ReturnType<typeof openCodexBootstrapFromPortalCommand>> | undefined;
+  // Lingering cannot start a user manager in a WSL distribution that boots without systemd.
+  const systemdUserFix = process.env.WSL_DISTRO_NAME
+    ? 'the relay needs a systemd user manager, and this WSL distribution runs without systemd: add `[boot] systemd=true`'
+      + ' (a [boot] section with the line systemd=true) to /etc/wsl.conf, restart the distribution from Windows'
+      + ' (wsl --terminate <distribution>), then rerun setup with a fresh setup prompt.'
+    : 'the relay needs a systemd user manager: run `loginctl enable-linger $USER` (or start Codex inside'
+      + ' a login session) and export XDG_RUNTIME_DIR=/run/user/$(id -u); restart Codex fully, including its background'
+      + ' app-server, after enabling linger.';
+  const unitBusStoreFix = 'Run an unlocked Secret Service keyring on the systemd user bus (the bus the systemd user'
+    + ' manager holds, by default unix:path=/run/user/$(id -u)/bus), such as gnome-keyring started by the systemd user'
+    + ' manager; the relay service reads the device key there.';
+  // Causes a setup turn reports with their own fix rather than an unconfirmed readiness.
+  const namedFixes: Record<string, () => Promise<string>> = {setup_systemd_user_unavailable: async () => systemdUserFix,
+    // The relay reads the device key from this host's own store: the Windows vault on WSL.
+    setup_relay_identity_store_unavailable: () => setupRelayIdentityStoreFixForHost()};
+  // The portal's fixed intent window; once it has closed, that is the cause of any later stop.
+  let intent: {expiresAt: string} | undefined;
+  const intentExpired = () => intent !== undefined && !(Date.now() < Date.parse(intent.expiresAt));
+  const expiredResult = (error?: unknown) => ({ok: false, stage: 'setup_host_unconfirmed', code: 'codex_setup_intent_expired',
+    fix: 'The setup prompt expired before setup finished; paste a fresh setup prompt and approve promptly.',
+    requiresSupportedRecovery: true, diagnostics: [...(host?.diagnostics ?? []).slice(0, 15),
+      classifyCodexSetupFailure(new Error('codex_setup_intent_expired', {cause: error}), 'bootstrap')]});
   try {
     const origin = normalizeHqUrl(required(flags, 'portal-url'));
     const organizationId = required(flags, 'organization-id'), setupReference = required(flags, 'setup-reference');
+    // A dry run keeps the secure-store check it always ran and plans without the newer host checks.
+    const hostChecks = process.platform === 'linux' && !flags.has('dry-run');
     // The device key lives in the system secure store. Check it before any input, portal request or provider.
+    // The relay unit uses the systemd user manager's bus, so a private session bus would only fail the next check.
     if (process.platform === 'linux' && !await preflightCodexSetupSecureStore()) {
       return {ok: false, stage: 'setup_secure_store_unavailable', code: 'setup_secure_store_unavailable',
-        effects: false, fix: 'Install libsecret-tools (secret-tool) and run setup inside a D-Bus session'
-          + ' with an unlocked Secret Service keyring, such as gnome-keyring.'};
+        effects: false, fix: 'Install libsecret-tools (secret-tool) and run an unlocked Secret Service keyring, such as'
+          + ' gnome-keyring, on the systemd user bus: run `loginctl enable-linger $USER`, start the keyring under the systemd'
+          + ' user manager, and run setup on that bus (DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus).'};
+    }
+    // A setup turn cannot skip autostart, so a systemd user manager that does not answer would spend the reference.
+    if (hostChecks && await systemdUserManagerUnavailable({home: dharmaHome()})) {
+      return {ok: false, stage: 'setup_systemd_user_unavailable', code: 'setup_systemd_user_unavailable',
+        effects: false, fix: systemdUserFix};
+    }
+    if (hostChecks && await systemdUserBusSecureStoreUnavailable({home: dharmaHome()})) {
+      return {ok: false, stage: 'setup_secure_store_unavailable', code: 'setup_secure_store_unavailable',
+        effects: false, fix: unitBusStoreFix};
     }
     const inputPrompt = portalMode ? undefined : await readCodexSetupPublicStdin(process.stdin, controller.signal);
     const prepared = await requestCodexSetupHostPreparation({origin, organizationId, setupReference,
@@ -3537,6 +3576,7 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
       ...(portalMode ? {portalContextSha256: String(flags.get('portal-context-sha256')),
         portalPromptSha256: String(flags.get('portal-prompt-sha256'))} : {initialUserPrompt: inputPrompt})});
     const prompt = prepared.initialUserPrompt;
+    intent = prepared.intent;
     if (flags.has('dry-run')) return {ok: true, stage: 'setup_host_plan', effects: false,
       enrollmentChanged: false, requiresHostExecutionAdmission: true, requiresRecipientApproval: true,
       promptSha256: prepared.promptSha256, initialUserPromptSha256: prepared.initialUserPromptSha256,
@@ -3609,6 +3649,12 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
       const completed = host.verifiedCompletion;
       if (!completed || completed.operationId !== prepared.intent.operationId
         || completed.setupReference !== setupReference || !UUID_PATTERN.test(completed.readinessReceiptId)) {
+        if (intentExpired()) return expiredResult();
+        const named = host.diagnostics.find(diagnostic => Object.hasOwn(namedFixes, diagnostic.category))?.category;
+        if (named) {
+          return {ok: false, stage: 'setup_host_unconfirmed', code: named, fix: await namedFixes[named]!(),
+            nativeThreadId: host.threadId, nativeTurnId: host.turnId, diagnostics: host.diagnostics};
+        }
         return {ok: false, stage: 'setup_host_unconfirmed', code: 'codex_setup_ingress_readiness_unconfirmed',
           nativeThreadId: host.threadId, nativeTurnId: host.turnId, diagnostics: host.diagnostics};
       }
@@ -3644,13 +3690,16 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
       reservedProviderCostCents: cents, actualUsd: null, liability: 'UNSETTLED_NOT_RELEASED',
       hardInvoiceCapProven: false}};
   } catch (error) {
+    if (intentExpired()) return expiredResult(error);
     const known = new Set(['codex_setup_ingress_options_invalid', 'codex_setup_public_input_unavailable',
       'codex_setup_public_prompt_invalid', 'codex_setup_portal_preparation_unavailable',
       'codex_setup_ingress_context_unqualified', 'codex_setup_owned_start_unqualified',
       'codex_setup_owned_close_unconfirmed', 'codex_setup_owned_completion_unconfirmed',
-      'codex_setup_owned_connection_unqualified', 'named_session_os_transport_invalid']);
+      'codex_setup_owned_connection_unqualified', 'named_session_os_transport_invalid', 'codex_setup_intent_expired',
+      'setup_systemd_user_unavailable', 'setup_relay_identity_store_unavailable']);
     const code = error instanceof Error && known.has(error.message) ? error.message : 'codex_setup_ingress_unconfirmed';
     return {ok: false, stage: 'setup_host_unconfirmed', code,
+      ...(Object.hasOwn(namedFixes, code) ? {fix: await namedFixes[code]!()} : {}),
       ...(code === 'named_session_os_transport_invalid' ? {fix: 'Start Codex with a unix:path session bus (DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus).'} : {}),
       requiresSupportedRecovery: true,
       diagnostics: [...(host?.diagnostics ?? []).slice(0, 15), classifyCodexSetupFailure(error, 'bootstrap')]};

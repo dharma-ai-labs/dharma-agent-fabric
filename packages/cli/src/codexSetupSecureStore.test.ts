@@ -97,3 +97,25 @@ test('other secure-store backends are not probed', async () => {
       run: async () => {throw new Error('unexpected probe');}}), true);
   }
 });
+
+test('a probe for another bus passes that environment to every secret-tool call', async () => {
+  const {preflightCodexSetupSecureStore} = await load(), k = keyring(), seen: unknown[] = [];
+  const env = {PATH: '/usr/bin', XDG_RUNTIME_DIR: '/run/user/1000', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus'};
+  const run = (async (command: string, argv: string[], input?: string, environment?: unknown) => {
+    seen.push(environment); return k.run(command, argv, input);
+  }) as Runner;
+  const preflight = preflightCodexSetupSecureStore as (options: {backend?: () => Promise<string>; run?: Runner; env?: NodeJS.ProcessEnv}) => Promise<boolean>;
+  assert.equal(await preflight({backend: linux, run, env}), true);
+  assert.deepEqual(seen, [env, env, env]);
+});
+
+test('the other-bus runner bounds its output and survives a command that ignores its input', async () => {
+  const module = await load() as unknown as Record<string, unknown>;
+  const run = module.runWithEnvironment as (command: string, argv: string[], input?: string, env?: NodeJS.ProcessEnv) => Promise<Result>;
+  assert.equal(typeof run, 'function', 'the other-bus runner is not exported');
+  const loud = await run(process.execPath, ['-e', 'process.stdout.write("x".repeat(1 << 20)); process.stderr.write("y".repeat(1 << 20))'],
+    undefined, process.env);
+  assert.equal(loud.code, 0); assert.ok(loud.stdout.length <= 65_536 && loud.stderr.length <= 65_536, 'bounded output');
+  const deaf = await run(process.execPath, ['-e', 'process.exit(0)'], 'z'.repeat(8 << 20), process.env);
+  assert.equal(deaf.timedOut, undefined);
+});

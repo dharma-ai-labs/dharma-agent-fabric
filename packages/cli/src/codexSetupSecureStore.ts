@@ -1,19 +1,57 @@
+import {spawn} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
 import {createSystemSecureStore, secureStoreInternals} from '@dharma-ai-labs/agent-fabric-secure-store';
 
-type Runner = (command: string, argv: string[], input?: string) => Promise<{code: number | null; stdout: string;
-  stderr: string; timedOut?: boolean}>;
+type Result = {code: number | null; stdout: string; stderr: string; timedOut?: boolean};
+type Runner = (command: string, argv: string[], input?: string, env?: NodeJS.ProcessEnv) => Promise<Result>;
+
+/** The secure-store runner with another environment: bounded, shell:false, input on stdin only. */
+const OUTPUT_LIMIT = 64 * 1024;
+
+/** Runs a store command on another session bus: bounded output, ten seconds, and a closed or refused input is no crash. */
+export const runWithEnvironment: Runner = (command, argv, input, env) => new Promise((accept, reject) => {
+  const child = spawn(command, argv, {shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env});
+  const stdout: Buffer[] = [], stderr: Buffer[] = [];
+  const kept = {stdout: 0, stderr: 0};
+  let settled = false;
+  const timer = setTimeout(() => {
+    if (settled) return;
+    settled = true; child.kill('SIGKILL');
+    accept({code: null, stdout: '', stderr: '', timedOut: true});
+  }, 10_000);
+  const collect = (name: 'stdout' | 'stderr', chunks: Buffer[]) => (chunk: Buffer) => {
+    const room = OUTPUT_LIMIT - kept[name];
+    if (room <= 0) return;
+    const part = chunk.subarray(0, room);
+    chunks.push(part); kept[name] += part.length;
+  };
+  child.stdout.on('data', collect('stdout', stdout));
+  child.stderr.on('data', collect('stderr', stderr));
+  // A command that exits before reading its input closes the pipe (EPIPE); its exit code still decides.
+  child.stdin.on('error', () => undefined);
+  child.once('error', error => {if (!settled) {settled = true; clearTimeout(timer); reject(error);}});
+  child.once('close', code => {
+    if (settled) return;
+    settled = true; clearTimeout(timer);
+    accept({code, stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8')});
+  });
+  child.stdin.end(input);
+});
 
 const PROBE_VALUE = 'dharma-preflight-probe-v1';
 
 /** Round trip of one non-secret probe entry under a dedicated service and a fresh random attribute.
  * A lookup alone cannot tell a locked or missing keyring from a healthy one. */
-export async function preflightCodexSetupSecureStore(options: {backend?: () => Promise<string>; run?: Runner} = {}): Promise<boolean> {
+export async function preflightCodexSetupSecureStore(options: {backend?: () => Promise<string>; run?: Runner;
+  /** Probe another session bus, such as the one the relay unit gets. */
+  env?: NodeJS.ProcessEnv} = {}): Promise<boolean> {
   let backend: string;
   try {backend = await (options.backend ?? (async () => (await createSystemSecureStore()).backend))();}
   catch {return false;}
   if (backend !== 'linux-secret-service') return true;
-  const run = options.run ?? secureStoreInternals.run;
+  const base: Runner = options.run ?? (options.env ? runWithEnvironment
+    : (command, argv, input) => secureStoreInternals.run(command, argv, input));
+  const run: Runner = (command, argv, input) => options.env ? base(command, argv, input, options.env) : base(command, argv, input);
   const attributes = ['service', 'dharma-agent-fabric-preflight', 'probe', randomBytes(16).toString('hex')];
   // Exit codes and the value decide; a warning on stderr alone does not.
   const succeeded = (result: {code: number | null; timedOut?: boolean}) => !result.timedOut && result.code === 0;

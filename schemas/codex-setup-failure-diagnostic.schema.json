@@ -92,7 +92,13 @@
         "approve_device",
         "setup_readiness_context_unconfirmed",
         "setup_readiness_lease_invalid",
-        "setup_readiness_persistence_unconfirmed"
+        "setup_readiness_persistence_unconfirmed",
+        "setup_secure_store_unavailable",
+        "setup_vault_unavailable",
+        "named_session_os_transport_invalid",
+        "codex_setup_intent_expired",
+        "setup_systemd_user_unavailable",
+        "setup_relay_identity_store_unavailable"
         ]}
       ]
     }

@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { assertContainerStartupOwnership, containerEntrypointAvailable, containerStartupControl, containerStartupState, ownsContainerStartup,
   containerStartupPaused,writeContainerRegistration, readContainerRegistration, type ContainerRuntime, type ContainerRelayRegistration } from './containerRelayLifecycle.js';
 import { currentBootstrapHostScope } from './bootstrapHostScope.js';
+import { preflightCodexSetupSecureStore } from './codexSetupSecureStore.js';
 import {assertWslHostPreflight,assertWslRelayHostPaused,pauseWslRelayHost, disableWslRelayHost, enableWslRelayHost, startWslRelayHost,
   wslRelayHostStatus, type WslHostOptions} from './wslRelayHost.js';
 
@@ -55,8 +56,24 @@ export type RelayAutostartState = {
   hostLifecycle?: 'registered' | 'running';
 };
 
+/** For systemctl --user only: Codex's long-lived app-server may have started without XDG_RUNTIME_DIR
+ * (su, sudo, ssh without a session, or before lingering). Supply the user's own runtime directory
+ * when it is unset and is a real directory owned by this uid with mode 0700. A set value is kept. */
+export async function systemdUserEnvironment(source: NodeJS.ProcessEnv, uid: number | undefined,
+  inspect: (path: string) => Promise<unknown> = lstat): Promise<NodeJS.ProcessEnv | undefined> {
+  if (source.XDG_RUNTIME_DIR !== undefined || uid === undefined || !Number.isSafeInteger(uid) || uid < 0) return undefined;
+  const directory = `/run/user/${uid}`;
+  try {
+    const info = await inspect(directory) as {isDirectory(): boolean; isSymbolicLink(): boolean; uid: number; mode: number};
+    if (!info.isDirectory() || info.isSymbolicLink() || info.uid !== uid || (info.mode & 0o777) !== 0o700) return undefined;
+  } catch { return undefined; }
+  return { ...source, XDG_RUNTIME_DIR: directory };
+}
+
 const defaultRunner: Runner = async (file, args) => {
-  const { stdout } = await execFileAsync(file, args, { timeout: 15_000, maxBuffer: 64 * 1024, windowsHide: true });
+  const env = file === 'systemctl' && args[0] === '--user' ? await systemdUserEnvironment(process.env, process.getuid?.()) : undefined;
+  const { stdout } = await execFileAsync(file, args, { timeout: 15_000, maxBuffer: 64 * 1024, windowsHide: true,
+    ...(env ? { env } : {}) });
   return { stdout };
 };
 
@@ -484,8 +501,48 @@ async function assertSystemdUserManager(run: Runner) {
   try { await run('systemctl', ['--user', 'show-environment']); }
   catch {
     throw new Error('systemd_user_unavailable: the systemd user manager did not answer; no startup entry was written.',
-      {cause: new Error('setup_runtime_startup_unconfirmed')});
+      {cause: new Error('setup_systemd_user_unavailable', {cause: new Error('setup_runtime_startup_unconfirmed')})});
   }
+}
+
+// One D-Bus server address without its optional guid, so the same server compares equal.
+const busServer = (address: string | undefined) => address?.split(';')
+  .map(entry => entry.split(',').filter(part => !part.startsWith('guid=')).join(',')).join(';') || undefined;
+
+/** Setup preflight: the relay unit reads the device key on the bus its systemd user manager holds, which can be an
+ * imported desktop or dbus-run-session bus, or none (the unit then uses /run/user/<uid>/bus). True when that bus
+ * differs from the caller's and a secure-store round trip there fails (a locked keyring fails it). */
+export async function systemdUserBusSecureStoreUnavailable(options: RelayAutostartOptions & {
+  env?: NodeJS.ProcessEnv; probe?: (env: NodeJS.ProcessEnv) => Promise<boolean>;
+}): Promise<boolean> {
+  if ((options.platform || process.platform) !== 'linux' || await containerEntrypointAvailable(options)) return false;
+  const uid = options.uid ?? process.getuid?.();
+  if (uid === undefined) return false;
+  let manager: Map<string, string>;
+  try {
+    const { stdout } = await (options.run || defaultRunner)('systemctl', ['--user', 'show-environment']);
+    manager = new Map(stdout.split('\n').flatMap(line => {
+      const split = line.indexOf('=');
+      return split > 0 ? [[line.slice(0, split), line.slice(split + 1)] as [string, string]] : [];
+    }));
+  } catch { return false; } // No user manager: its own preflight reports that.
+  // show-environment shell-quotes some values ('...', "..." or $'...'). A quoted value is not an address this check
+  // can use, so it fails open rather than block a working machine.
+  if (['DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR'].some(name => /^(?:'|"|\$')/.test(manager.get(name) ?? ''))) return false;
+  const source = options.env ?? process.env;
+  const bus = manager.get('DBUS_SESSION_BUS_ADDRESS') || `unix:path=/run/user/${uid}/bus`;
+  // The caller's own preflight already probed this bus.
+  if (busServer(source.DBUS_SESSION_BUS_ADDRESS) === busServer(bus)) return false;
+  const probe = options.probe ?? (env => preflightCodexSetupSecureStore({env}));
+  return !await probe({...source, XDG_RUNTIME_DIR: manager.get('XDG_RUNTIME_DIR') || `/run/user/${uid}`,
+    DBUS_SESSION_BUS_ADDRESS: bus});
+}
+
+/** Setup preflight: true only where Linux setup will register with a systemd user manager that does not answer. */
+export async function systemdUserManagerUnavailable(options: RelayAutostartOptions): Promise<boolean> {
+  if ((options.platform || process.platform) !== 'linux' || await containerEntrypointAvailable(options)) return false;
+  try { await assertSystemdUserManager(options.run || defaultRunner); return false; }
+  catch { return true; }
 }
 
 // Releases before this check wrote the unit and receipt, then ran daemon-reload. Where no

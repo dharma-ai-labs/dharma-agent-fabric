@@ -924,11 +924,14 @@ test('a first Linux registration asks the user manager before writing and writes
     assert.equal(error.message, 'systemd_user_unavailable: the systemd user manager did not answer; no startup entry was written.');
     // Native setup diagnostics read a fixed category from the cause, never the manager's text.
     assert.ok(error.cause instanceof Error);
-    assert.equal(error.cause.message, 'setup_runtime_startup_unconfirmed');
+    // Its own code first, so setup can name the fix; the startup classification stays beneath it.
+    assert.equal(error.cause.message, 'setup_systemd_user_unavailable');
+    assert.ok(error.cause.cause instanceof Error);
+    assert.equal(error.cause.cause.message, 'setup_runtime_startup_unconfirmed');
     assert.doesNotMatch(JSON.stringify({message: error.message, cause: error.cause.message, stack: error.stack}), /sk-fixture/);
     assert.deepEqual(classifyCodexSetupFailure(new Error(`agent_fabric_onboarding_autostart: ${error.message}`, {cause: error}),
       'bootstrap'), {schema: 'dharma.codex-setup-failure-diagnostic/v1', stage: 'autostart',
-      category: 'setup_runtime_startup_unconfirmed'});
+      category: 'setup_systemd_user_unavailable'});
     return true;
   });
   assert.deepEqual(calls, [['systemctl', '--user', 'show-environment']], 'no reload, enable or start without a manager');
@@ -1326,4 +1329,97 @@ test('startup preflight failures report the real reason without private text', (
   assert.equal(failure(new Error('wsl_host_startup_unavailable: x')).code, 'wsl_host_startup_unavailable');
   assert.equal(failure(new Error('relay_runtime_upgrade_required: x')).code, 'relay_runtime_upgrade_required');
   assert.equal(failure(new Error('relay_workspace_conflict: x')).code, 'relay_workspace_conflict');
+});
+
+test('the setup preflight asks the systemd user manager only where Linux setup will register with it', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dharma-manager-preflight-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const preflight = (startup as unknown as Record<string, unknown>).systemdUserManagerUnavailable as
+    (options: RelayAutostartOptions) => Promise<boolean>;
+  assert.equal(typeof preflight, 'function', 'the systemd user manager preflight is absent');
+  const calls: string[][] = [];
+  const options = (answers: boolean, platform: NodeJS.Platform = 'linux'): RelayAutostartOptions => ({platform,
+    home: join(root, 'dharma'), userHome: root, run: async (file: string, args: string[]) => {
+      calls.push([file, ...args]);
+      if (!answers) throw new Error('Failed to connect to bus: No medium found');
+      return {stdout: 'PRIVATE=value\n'};
+    }});
+  assert.equal(await preflight(options(false)), true);
+  assert.equal(await preflight(options(true)), false);
+  assert.deepEqual(calls, [['systemctl', '--user', 'show-environment'], ['systemctl', '--user', 'show-environment']]);
+  for (const platform of ['darwin', 'win32'] as const) assert.equal(await preflight(options(false, platform)), false);
+  assert.equal(calls.length, 2, 'other platforms do not ask a systemd manager');
+});
+
+// Codex's long-lived app-server keeps the environment it started with, often without XDG_RUNTIME_DIR.
+test('systemctl --user calls get the user runtime directory only when it is unset and safely owned', async () => {
+  const environment = (startup as unknown as Record<string, unknown>).systemdUserEnvironment as
+    (source: NodeJS.ProcessEnv, uid: number | undefined, inspect?: (path: string) => Promise<unknown>) => Promise<NodeJS.ProcessEnv | undefined>;
+  assert.equal(typeof environment, 'function', 'the systemd user environment helper is absent');
+  const directory = (change: Record<string, unknown> = {}) => async (path: string) => {
+    assert.equal(path, '/run/user/1000');
+    return {isDirectory: () => true, isSymbolicLink: () => false, uid: 1000, mode: 0o40700, ...change};
+  };
+  const source = {PATH: '/usr/bin', HOME: '/home/member'};
+  assert.deepEqual(await environment(source, 1000, directory()), {...source, XDG_RUNTIME_DIR: '/run/user/1000'});
+  assert.deepEqual(source, {PATH: '/usr/bin', HOME: '/home/member'}, 'the caller environment is not changed');
+  for (const change of [{uid: 1001}, {mode: 0o40755}, {mode: 0o40770}, {isDirectory: () => false},
+    {isSymbolicLink: () => true}]) {
+    assert.equal(await environment(source, 1000, directory(change)), undefined);
+  }
+  assert.equal(await environment(source, 1000, async () => {throw Object.assign(new Error('missing'), {code: 'ENOENT'});}), undefined);
+  assert.equal(await environment(source, undefined, directory()), undefined);
+  let inspected = false;
+  assert.equal(await environment({...source, XDG_RUNTIME_DIR: '/run/user/elsewhere'}, 1000,
+    async () => {inspected = true; return {};}), undefined, 'a set value is kept');
+  assert.equal(inspected, false);
+});
+
+// The relay unit gets the user manager's environment: often /run/user/<uid>/bus, but an imported desktop or
+// dbus-run-session bus too (dbus-update-activation-environment --systemd, systemctl --user import-environment).
+test('the setup preflight probes the secure store on the user manager bus only when the caller uses another bus', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dharma-unit-bus-preflight-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const preflight = (startup as unknown as Record<string, unknown>).systemdUserBusSecureStoreUnavailable as
+    (options: RelayAutostartOptions & {env?: NodeJS.ProcessEnv; probe?: (env: NodeJS.ProcessEnv) => Promise<boolean>}) => Promise<boolean>;
+  const probed: NodeJS.ProcessEnv[] = [];
+  const imported = 'unix:path=/tmp/dbus-imported', guid = `,guid=${'a'.repeat(32)}`;
+  const options = (input: {caller?: string; manager: string[] | null; healthy?: boolean; platform?: NodeJS.Platform}) => ({
+    platform: input.platform ?? 'linux', uid: 1000, home: join(root, 'dharma'), userHome: root,
+    env: {PATH: '/usr/bin', ...(input.caller === undefined ? {} : {DBUS_SESSION_BUS_ADDRESS: input.caller})},
+    run: async (file: string, args: string[]) => {
+      assert.deepEqual([file, ...args], ['systemctl', '--user', 'show-environment']);
+      if (!input.manager) throw new Error('Failed to connect to bus');
+      return {stdout: ['HOME=/home/member', ...input.manager, 'LANG=C.UTF-8'].join('\n') + '\n'};
+    },
+    probe: async (env: NodeJS.ProcessEnv) => {probed.push(env); return input.healthy ?? false;}});
+  // The imported bus is the caller's own, which its preflight already probed: a working machine is not blocked.
+  for (const caller of [imported, imported + guid]) {
+    assert.equal(await preflight(options({caller, manager: [`DBUS_SESSION_BUS_ADDRESS=${imported}${guid}`,
+      'XDG_RUNTIME_DIR=/run/user/1000']})), false);
+  }
+  assert.equal(probed.length, 0);
+  // A mismatch is probed with the manager's own bus and runtime directory.
+  assert.equal(await preflight(options({caller: 'unix:path=/tmp/dbus-private', manager: [`DBUS_SESSION_BUS_ADDRESS=${imported}`,
+    'XDG_RUNTIME_DIR=/run/user/1000']})), true);
+  assert.equal(await preflight(options({caller: 'unix:path=/tmp/dbus-private', healthy: true,
+    manager: [`DBUS_SESSION_BUS_ADDRESS=${imported}`, 'XDG_RUNTIME_DIR=/run/user/1000']})), false);
+  const managerBus = {PATH: '/usr/bin', XDG_RUNTIME_DIR: '/run/user/1000', DBUS_SESSION_BUS_ADDRESS: imported};
+  assert.deepEqual(probed, [managerBus, managerBus]);
+  // Only a manager without a bus falls back to the standard one.
+  assert.equal(await preflight(options({manager: []})), true);
+  assert.deepEqual(probed.at(-1), {PATH: '/usr/bin', XDG_RUNTIME_DIR: '/run/user/1000',
+    DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus'});
+  // show-environment shell-quotes some values; a quoted value is not an address, so the check fails open.
+  const before = probed.length;
+  for (const manager of [[`DBUS_SESSION_BUS_ADDRESS='${imported};unix:path=/tmp/dbus-other'`],
+    [`DBUS_SESSION_BUS_ADDRESS=$'${imported};unix:path=/tmp/dbus-other'`], [`DBUS_SESSION_BUS_ADDRESS="${imported}"`],
+    [`DBUS_SESSION_BUS_ADDRESS=${imported}`, `XDG_RUNTIME_DIR='/run/user/1000'`]]) {
+    assert.equal(await preflight(options({caller: 'unix:path=/tmp/dbus-private', manager})), false, manager.join(' '));
+  }
+  assert.equal(probed.length, before, 'a quoted manager value is never probed');
+  // No manager: the manager preflight reports it; macOS and Windows are not asked.
+  assert.equal(await preflight(options({caller: 'unix:path=/tmp/dbus-private', manager: null})), false);
+  for (const platform of ['darwin', 'win32'] as const) assert.equal(await preflight(options({manager: [], platform})), false);
+  assert.equal(probed.length, 3);
 });

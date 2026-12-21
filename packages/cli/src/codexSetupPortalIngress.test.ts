@@ -39,6 +39,9 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
       policyRevision: 'policy-v1', expiresAt: new Date(Date.now() + 60000).toISOString()}};
   const counts = {inputs: 0, preparations: 0, accounts: 0, accountCloses: 0, hosts: 0, closes: 0, reserves: 0, resumes: 0};
   let changed = false, denyBudget = false, failClose = false, failPreparation = false, foreignConfig = false;
+  let expireDuringHost = false, changeDuringHost = false;
+  let systemdUnavailable = false, systemdChecks = 0;
+  let unitBusStoreUnavailable = false, unitBusChecks = 0;
   let changeOnAccountClose = false, harness = 'codex', sourceMatches = true;
   let revokeBeforeTurn = false, dispatched = 0;
   let cancelOnConfigRead = false, resumeSignalListeners: number[] | undefined;
@@ -57,6 +60,9 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
     process: process_, normalizeHqUrl: (value: string) => new URL(value).origin,
     required: (flags: Map<string, any>, key: string) => {if (!flags.get(key)) throw new Error('missing'); return flags.get(key);},
     preflightCodexSetupSecureStore: async () => {storeChecks++; return secureStoreReady;},
+    systemdUserManagerUnavailable: async () => {systemdChecks++; return systemdUnavailable;},
+    systemdUserBusSecureStoreUnavailable: async () => {unitBusChecks++; return unitBusStoreUnavailable;},
+    setupRelayIdentityStoreFixForHost: async () => 'HOST_STORE_FIX: the relay service could not read the device key',
     readCodexSetupPublicStdin: async () => {counts.inputs++; return prepared.initialUserPrompt;},
     requestCodexSetupHostPreparation: async (input: any) => {
       counts.preparations++;
@@ -85,6 +91,9 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
       launched = input; counts.hosts++;
       if (!await input.reserve(prepared.intent.operationId, input.maximumProviderCostCents)) throw new Error('budget');
       dispatched++;
+      // The fixed portal intent window closes while the owned host runs.
+      if (expireDuringHost) prepared.intent.expiresAt = new Date(Date.now() - 1000).toISOString();
+      if (changeDuringHost) changed = true;
       return {threadId: 'owned_thread', turnId: 'owned_turn', settled: hostFailure ? Promise.reject(hostFailure) : Promise.resolve(), verifiedCompletion: completion,
         get diagnostics() {return [...hostDiagnostics];},
         close: async () => {counts.closes++; if (failClose) throw new Error('PRIVATE_VENDOR_FAILURE');}};
@@ -111,6 +120,9 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
     Object.assign(prepared, {promptProvenance: 'verified_portal_prompt', nativeOriginalUserPromptAttested: false});
   }
   return {ingress, flags, counts, prepared, process: process_,
+    systemdUserManagerUnavailable: () => {systemdUnavailable = true;}, get systemdChecks() {return systemdChecks;},
+    unitBusStoreUnavailable: () => {unitBusStoreUnavailable = true;}, get unitBusChecks() {return unitBusChecks;},
+    expireDuringHost: () => {expireDuringHost = true;}, changeDuringHost: () => {changeDuringHost = true;},
     changeRuntime: () => {changed = true;}, denyBudget: () => {denyBudget = true;}, failClose: () => {failClose = true;},
     failPreparation: () => {failPreparation = true;}, foreignConfig: () => {foreignConfig = true;}, setResult: (value: any) => {result = value;},
     changeOnAccountClose: () => {changeOnAccountClose = true;}, wrongHarness: () => {harness = 'unknown';},
@@ -218,7 +230,10 @@ test('an unusable Linux secure store stops setup before public input, any portal
     const result = await f.ingress(f.flags);
     assert.equal(result.ok, false); assert.equal(result.stage, 'setup_secure_store_unavailable');
     assert.equal(result.code, 'setup_secure_store_unavailable'); assert.equal(result.effects, false);
-    assert.match(result.fix, /libsecret-tools/); assert.match(result.fix, /D-Bus session/); assert.match(result.fix, /unlocked Secret Service/);
+    // The relay unit uses the user manager's bus, so a private session bus would only fail the next check.
+    assert.match(result.fix, /libsecret-tools/); assert.match(result.fix, /unlocked Secret Service/);
+    assert.match(result.fix, /systemd user bus/); assert.match(result.fix, /loginctl enable-linger/);
+    assert.doesNotMatch(result.fix, /inside a D-Bus session/);
     assert.equal(f.storeChecks, 1);
     assert.deepEqual(f.counts, {inputs: 0, preparations: 0, accounts: 0, accountCloses: 0, hosts: 0, closes: 0, reserves: 0, resumes: 0});
     assert.equal(f.process.listenerCount('SIGINT'), 0); assert.equal(f.process.listenerCount('SIGTERM'), 0);
@@ -400,4 +415,103 @@ test('trusted completion composition exposes an original receipt only after inde
   verified = false;
   await callbacks.verifyReadiness('receipt', {operationId: 'original-operation', setupReference: 'original-reference'}, 'digest');
   assert.equal(host.verifiedCompletion, undefined, 'failed revalidation must withdraw an earlier acknowledgement');
+});
+
+test('an intent that expires during setup reports its own code and fix, not a context failure', async () => {
+  for (const scopeAborted of [false, true]) {
+    const f = await fixture('portal'); f.expireDuringHost();
+    if (scopeAborted) f.failHost(new Error('codex_setup_host_scope_unavailable'));
+    const result = await f.ingress(f.flags);
+    assert.equal(result.ok, false); assert.equal(result.code, 'codex_setup_intent_expired');
+    assert.match(result.fix, /the setup prompt expired before setup finished; paste a fresh setup prompt and approve promptly/i);
+    assert.equal(result.diagnostics.at(-1).category, 'codex_setup_intent_expired');
+    assert.equal(f.counts.resumes, 0);
+  }
+});
+
+test('an unexpired context failure during setup keeps its code', async () => {
+  const f = await fixture('portal'); f.changeDuringHost();
+  const result = await f.ingress(f.flags);
+  assert.equal(result.ok, false); assert.equal(result.code, 'codex_setup_ingress_context_unqualified');
+  assert.equal(result.fix, undefined); assert.equal(f.counts.resumes, 0);
+});
+
+const systemdFix = /the relay needs a systemd user manager: run `loginctl enable-linger \$USER` \(or start Codex inside a login session\) and export XDG_RUNTIME_DIR=\/run\/user\/\$\(id -u\).*restart Codex fully, including its background app-server, after enabling linger/;
+
+test('a setup turn stopped at autostart by an absent systemd user manager reports its own code and fix', async () => {
+  const f = await fixture('portal');
+  const autostart = classifyCodexSetupFailure(new Error('agent_fabric_onboarding_autostart: private-placeholder',
+    {cause: new Error('systemd_user_unavailable: private-placeholder', {cause: new Error('setup_systemd_user_unavailable',
+      {cause: new Error('setup_runtime_startup_unconfirmed')})})}), 'bootstrap');
+  f.setCompletion(undefined); f.setHostDiagnostics([autostart]);
+  const result = await f.ingress(f.flags);
+  assert.equal(result.ok, false); assert.equal(result.code, 'setup_systemd_user_unavailable');
+  assert.match(result.fix, systemdFix);
+  assert.deepEqual(result.diagnostics, [autostart]); assert.equal(f.counts.resumes, 0);
+});
+
+test('an absent systemd user manager stops Linux setup before any portal request', async () => {
+  const f = await fixture('portal'); f.systemdUserManagerUnavailable();
+  const result = await f.ingress(f.flags);
+  assert.equal(result.ok, false); assert.equal(result.code, 'setup_systemd_user_unavailable');
+  assert.equal(result.stage, 'setup_systemd_user_unavailable'); assert.equal(result.effects, false);
+  assert.match(result.fix, systemdFix); assert.equal(f.systemdChecks, 1);
+  assert.deepEqual(f.counts, {inputs: 0, preparations: 0, accounts: 0, accountCloses: 0, hosts: 0, closes: 0, reserves: 0, resumes: 0});
+});
+
+test('an answering systemd user manager is checked once before setup proceeds', async () => {
+  const f = await fixture('portal'); const result = await f.ingress(f.flags);
+  assert.equal(result.ok, true); assert.equal(f.systemdChecks, 1);
+});
+
+test('a secure store the relay unit cannot reach on the systemd user bus stops setup before any portal request', async () => {
+  const f = await fixture('portal'); f.unitBusStoreUnavailable();
+  const result = await f.ingress(f.flags);
+  assert.equal(result.ok, false); assert.equal(result.code, 'setup_secure_store_unavailable');
+  assert.equal(result.stage, 'setup_secure_store_unavailable'); assert.equal(result.effects, false);
+  assert.match(result.fix, /unlocked Secret Service keyring on the systemd user bus/);
+  assert.equal(f.unitBusChecks, 1);
+  assert.deepEqual(f.counts, {inputs: 0, preparations: 0, accounts: 0, accountCloses: 0, hosts: 0, closes: 0, reserves: 0, resumes: 0});
+  const healthy = await fixture('portal'); assert.equal((await healthy.ingress(healthy.flags)).ok, true);
+  assert.equal(healthy.unitBusChecks, 1);
+});
+
+test('a relay that cannot read the device key after approval reports its own code and fix', async () => {
+  const f = await fixture('portal');
+  const relay = classifyCodexSetupFailure(new Error('agent_fabric_onboarding_relay_start: private-placeholder',
+    {cause: new Error('private-placeholder', {cause: new Error('setup_relay_identity_store_unavailable')})}), 'bootstrap');
+  f.setCompletion(undefined); f.setHostDiagnostics([relay]);
+  const result = await f.ingress(f.flags);
+  assert.equal(result.ok, false); assert.equal(result.code, 'setup_relay_identity_store_unavailable');
+  assert.equal(result.fix, 'HOST_STORE_FIX: the relay service could not read the device key', 'the fix follows the host store');
+  assert.deepEqual(result.diagnostics, [relay]); assert.equal(f.counts.resumes, 0);
+});
+
+test('on WSL an absent systemd user manager names the wsl.conf fix, not lingering', async () => {
+  for (const stage of ['preflight', 'autostart'] as const) {
+    const f = await fixture('portal');
+    (f.process.env as Record<string, string>).WSL_DISTRO_NAME = 'Ubuntu';
+    if (stage === 'preflight') f.systemdUserManagerUnavailable();
+    else {
+      f.setCompletion(undefined);
+      f.setHostDiagnostics([classifyCodexSetupFailure(new Error('agent_fabric_onboarding_autostart: private-placeholder',
+        {cause: new Error('setup_systemd_user_unavailable')}), 'bootstrap')]);
+    }
+    const result = await f.ingress(f.flags);
+    assert.equal(result.code, 'setup_systemd_user_unavailable');
+    assert.match(result.fix, /\[boot\] systemd=true/); assert.match(result.fix, /\/etc\/wsl\.conf/);
+    assert.match(result.fix, /wsl --terminate|restart the distribution/i); assert.doesNotMatch(result.fix, /enable-linger/);
+  }
+});
+
+test('a dry run keeps the secure-store check and skips only the new host checks', async () => {
+  const f = await fixture(); f.flags.set('dry-run', true);
+  f.systemdUserManagerUnavailable(); f.unitBusStoreUnavailable();
+  const result = await f.ingress(f.flags);
+  assert.equal(result.ok, true); assert.equal(result.stage, 'setup_host_plan');
+  assert.equal(f.storeChecks, 1); assert.equal(f.systemdChecks, 0); assert.equal(f.unitBusChecks, 0);
+  const locked = await fixture(); locked.flags.set('dry-run', true); locked.secureStoreUnavailable();
+  const stopped = await locked.ingress(locked.flags);
+  assert.equal(stopped.ok, false); assert.equal(stopped.code, 'setup_secure_store_unavailable');
+  assert.equal(locked.storeChecks, 1); assert.equal(locked.counts.preparations, 0);
 });
