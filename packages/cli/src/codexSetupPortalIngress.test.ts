@@ -62,6 +62,7 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
     preflightCodexSetupSecureStore: async () => {storeChecks++; return secureStoreReady;},
     systemdUserManagerUnavailable: async () => {systemdChecks++; return systemdUnavailable;},
     systemdUserBusSecureStoreUnavailable: async () => {unitBusChecks++; return unitBusStoreUnavailable;},
+    setupRelayIdentityStoreFixForHost: async () => 'HOST_STORE_FIX: the relay service could not read the device key',
     readCodexSetupPublicStdin: async () => {counts.inputs++; return prepared.initialUserPrompt;},
     requestCodexSetupHostPreparation: async (input: any) => {
       counts.preparations++;
@@ -229,7 +230,10 @@ test('an unusable Linux secure store stops setup before public input, any portal
     const result = await f.ingress(f.flags);
     assert.equal(result.ok, false); assert.equal(result.stage, 'setup_secure_store_unavailable');
     assert.equal(result.code, 'setup_secure_store_unavailable'); assert.equal(result.effects, false);
-    assert.match(result.fix, /libsecret-tools/); assert.match(result.fix, /D-Bus session/); assert.match(result.fix, /unlocked Secret Service/);
+    // The relay unit uses the user manager's bus, so a private session bus would only fail the next check.
+    assert.match(result.fix, /libsecret-tools/); assert.match(result.fix, /unlocked Secret Service/);
+    assert.match(result.fix, /systemd user bus/); assert.match(result.fix, /loginctl enable-linger/);
+    assert.doesNotMatch(result.fix, /inside a D-Bus session/);
     assert.equal(f.storeChecks, 1);
     assert.deepEqual(f.counts, {inputs: 0, preparations: 0, accounts: 0, accountCloses: 0, hosts: 0, closes: 0, reserves: 0, resumes: 0});
     assert.equal(f.process.listenerCount('SIGINT'), 0); assert.equal(f.process.listenerCount('SIGTERM'), 0);
@@ -479,7 +483,31 @@ test('a relay that cannot read the device key after approval reports its own cod
   f.setCompletion(undefined); f.setHostDiagnostics([relay]);
   const result = await f.ingress(f.flags);
   assert.equal(result.ok, false); assert.equal(result.code, 'setup_relay_identity_store_unavailable');
-  assert.match(result.fix, /relay service could not read the device key.*unlocked Secret Service keyring on the systemd user bus/);
-  assert.match(result.fix, /keeps retrying/);
+  assert.equal(result.fix, 'HOST_STORE_FIX: the relay service could not read the device key', 'the fix follows the host store');
   assert.deepEqual(result.diagnostics, [relay]); assert.equal(f.counts.resumes, 0);
+});
+
+test('on WSL an absent systemd user manager names the wsl.conf fix, not lingering', async () => {
+  for (const stage of ['preflight', 'autostart'] as const) {
+    const f = await fixture('portal');
+    (f.process.env as Record<string, string>).WSL_DISTRO_NAME = 'Ubuntu';
+    if (stage === 'preflight') f.systemdUserManagerUnavailable();
+    else {
+      f.setCompletion(undefined);
+      f.setHostDiagnostics([classifyCodexSetupFailure(new Error('agent_fabric_onboarding_autostart: private-placeholder',
+        {cause: new Error('setup_systemd_user_unavailable')}), 'bootstrap')]);
+    }
+    const result = await f.ingress(f.flags);
+    assert.equal(result.code, 'setup_systemd_user_unavailable');
+    assert.match(result.fix, /\[boot\] systemd=true/); assert.match(result.fix, /\/etc\/wsl\.conf/);
+    assert.match(result.fix, /wsl --terminate|restart the distribution/i); assert.doesNotMatch(result.fix, /enable-linger/);
+  }
+});
+
+test('a dry run plans without the host checks', async () => {
+  const f = await fixture(); f.flags.set('dry-run', true);
+  f.secureStoreUnavailable(); f.systemdUserManagerUnavailable(); f.unitBusStoreUnavailable();
+  const result = await f.ingress(f.flags);
+  assert.equal(result.ok, true); assert.equal(result.stage, 'setup_host_plan');
+  assert.equal(f.storeChecks, 0); assert.equal(f.systemdChecks, 0); assert.equal(f.unitBusChecks, 0);
 });

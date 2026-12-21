@@ -121,3 +121,17 @@ test('a relay that cannot read the device key gives setup its own cause', async 
     assert.equal(cause(code), undefined);
   }
 });
+
+test('the setup fix for a relay that cannot read the device key follows the host credential store', async () => {
+  const module = await import('./relayOpenFailure.js') as unknown as Record<string, unknown>;
+  const fix = module.setupRelayIdentityStoreFixForHost as (openStore: () => Promise<{backend: string}>) => Promise<string>;
+  assert.equal(typeof fix, 'function', 'the host-aware setup fix is absent');
+  const linux = await fix(async () => ({backend: 'linux-secret-service'}));
+  assert.match(linux, /unlocked Secret Service keyring on the systemd user bus/); assert.match(linux, /keeps retrying/);
+  // WSL keeps the device key in Windows Credential Manager through interop.
+  const wsl = await fix(async () => ({backend: 'windows-credential-manager'}));
+  assert.match(wsl, /Windows Credential Manager/); assert.doesNotMatch(wsl, /Secret Service|keyring/);
+  const mac = await fix(async () => ({backend: 'macos-keychain'}));
+  assert.match(mac, /Keychain/); assert.doesNotMatch(mac, /Secret Service/);
+  assert.match(await fix(async () => {throw new Error('private-placeholder');}), /credential store/);
+});

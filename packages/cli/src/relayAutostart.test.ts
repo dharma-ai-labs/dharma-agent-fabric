@@ -1375,24 +1375,43 @@ test('systemctl --user calls get the user runtime directory only when it is unse
   assert.equal(inspected, false);
 });
 
-// The relay unit reads the device key on the systemd user bus, which need not be the caller's bus.
-test('the setup preflight probes the secure store on the systemd user bus only when the caller uses another bus', async t => {
+// The relay unit gets the user manager's environment: often /run/user/<uid>/bus, but an imported desktop or
+// dbus-run-session bus too (dbus-update-activation-environment --systemd, systemctl --user import-environment).
+test('the setup preflight probes the secure store on the user manager bus only when the caller uses another bus', async t => {
   const root = await mkdtemp(join(tmpdir(), 'dharma-unit-bus-preflight-'));
   t.after(() => rm(root, {recursive: true, force: true}));
   const preflight = (startup as unknown as Record<string, unknown>).systemdUserBusSecureStoreUnavailable as
     (options: RelayAutostartOptions & {env?: NodeJS.ProcessEnv; probe?: (env: NodeJS.ProcessEnv) => Promise<boolean>}) => Promise<boolean>;
-  assert.equal(typeof preflight, 'function', 'the systemd user bus secure-store preflight is absent');
   const probed: NodeJS.ProcessEnv[] = [];
-  const options = (bus: string | undefined, healthy: boolean, platform: NodeJS.Platform = 'linux') => ({platform, uid: 1000,
-    home: join(root, 'dharma'), userHome: root, env: {PATH: '/usr/bin', ...(bus === undefined ? {} : {DBUS_SESSION_BUS_ADDRESS: bus})},
-    probe: async (env: NodeJS.ProcessEnv) => {probed.push(env); return healthy;}});
-  const unit = {PATH: '/usr/bin', XDG_RUNTIME_DIR: '/run/user/1000', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus'};
-  assert.equal(await preflight(options('unix:path=/tmp/dbus-private', false)), true);
-  assert.equal(await preflight(options(undefined, true)), false);
-  assert.deepEqual(probed, [unit, unit]);
-  for (const bus of ['unix:path=/run/user/1000/bus', `unix:path=/run/user/1000/bus,guid=${'a'.repeat(32)}`]) {
-    assert.equal(await preflight(options(bus, false)), false, 'the caller preflight already probed this bus');
+  const imported = 'unix:path=/tmp/dbus-imported', guid = `,guid=${'a'.repeat(32)}`;
+  const options = (input: {caller?: string; manager: string[] | null; healthy?: boolean; platform?: NodeJS.Platform}) => ({
+    platform: input.platform ?? 'linux', uid: 1000, home: join(root, 'dharma'), userHome: root,
+    env: {PATH: '/usr/bin', ...(input.caller === undefined ? {} : {DBUS_SESSION_BUS_ADDRESS: input.caller})},
+    run: async (file: string, args: string[]) => {
+      assert.deepEqual([file, ...args], ['systemctl', '--user', 'show-environment']);
+      if (!input.manager) throw new Error('Failed to connect to bus');
+      return {stdout: ['HOME=/home/member', ...input.manager, 'LANG=C.UTF-8'].join('\n') + '\n'};
+    },
+    probe: async (env: NodeJS.ProcessEnv) => {probed.push(env); return input.healthy ?? false;}});
+  // The imported bus is the caller's own, which its preflight already probed: a working machine is not blocked.
+  for (const caller of [imported, imported + guid]) {
+    assert.equal(await preflight(options({caller, manager: [`DBUS_SESSION_BUS_ADDRESS=${imported}${guid}`,
+      'XDG_RUNTIME_DIR=/run/user/1000']})), false);
   }
-  for (const platform of ['darwin', 'win32'] as const) assert.equal(await preflight(options(undefined, false, platform)), false);
-  assert.equal(probed.length, 2);
+  assert.equal(probed.length, 0);
+  // A mismatch is probed with the manager's own bus and runtime directory.
+  assert.equal(await preflight(options({caller: 'unix:path=/tmp/dbus-private', manager: [`DBUS_SESSION_BUS_ADDRESS=${imported}`,
+    'XDG_RUNTIME_DIR=/run/user/1000']})), true);
+  assert.equal(await preflight(options({caller: 'unix:path=/tmp/dbus-private', healthy: true,
+    manager: [`DBUS_SESSION_BUS_ADDRESS=${imported}`, 'XDG_RUNTIME_DIR=/run/user/1000']})), false);
+  const managerBus = {PATH: '/usr/bin', XDG_RUNTIME_DIR: '/run/user/1000', DBUS_SESSION_BUS_ADDRESS: imported};
+  assert.deepEqual(probed, [managerBus, managerBus]);
+  // Only a manager without a bus falls back to the standard one.
+  assert.equal(await preflight(options({manager: []})), true);
+  assert.deepEqual(probed.at(-1), {PATH: '/usr/bin', XDG_RUNTIME_DIR: '/run/user/1000',
+    DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus'});
+  // No manager: the manager preflight reports it; macOS and Windows are not asked.
+  assert.equal(await preflight(options({caller: 'unix:path=/tmp/dbus-private', manager: null})), false);
+  for (const platform of ['darwin', 'win32'] as const) assert.equal(await preflight(options({manager: [], platform})), false);
+  assert.equal(probed.length, 3);
 });
