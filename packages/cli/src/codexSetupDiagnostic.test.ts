@@ -147,3 +147,13 @@ test('fixed startup phase diagnostics satisfy the closed schema without private 
     }
   }
 });
+
+test('setup codes that name their own fix are classified and allowed by the closed schema', async () => {
+  const schema = JSON.parse(await readFile(new URL('../../../schemas/codex-setup-failure-diagnostic.schema.json', import.meta.url), 'utf8'));
+  const validate = new Ajv2020({strict: true}).compile(schema);
+  for (const category of ['setup_secure_store_unavailable', 'setup_vault_unavailable', 'named_session_os_transport_invalid',
+    'codex_setup_intent_expired', 'setup_systemd_user_unavailable']) {
+    const diagnostic = classifyCodexSetupFailure(new Error('private-placeholder', {cause: new Error(category)}), 'bootstrap');
+    assert.equal(diagnostic.category, category); assert.equal(validate(diagnostic), true, category);
+  }
+});

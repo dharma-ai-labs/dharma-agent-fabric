@@ -924,11 +924,14 @@ test('a first Linux registration asks the user manager before writing and writes
     assert.equal(error.message, 'systemd_user_unavailable: the systemd user manager did not answer; no startup entry was written.');
     // Native setup diagnostics read a fixed category from the cause, never the manager's text.
     assert.ok(error.cause instanceof Error);
-    assert.equal(error.cause.message, 'setup_runtime_startup_unconfirmed');
+    // Its own code first, so setup can name the fix; the startup classification stays beneath it.
+    assert.equal(error.cause.message, 'setup_systemd_user_unavailable');
+    assert.ok(error.cause.cause instanceof Error);
+    assert.equal(error.cause.cause.message, 'setup_runtime_startup_unconfirmed');
     assert.doesNotMatch(JSON.stringify({message: error.message, cause: error.cause.message, stack: error.stack}), /sk-fixture/);
     assert.deepEqual(classifyCodexSetupFailure(new Error(`agent_fabric_onboarding_autostart: ${error.message}`, {cause: error}),
       'bootstrap'), {schema: 'dharma.codex-setup-failure-diagnostic/v1', stage: 'autostart',
-      category: 'setup_runtime_startup_unconfirmed'});
+      category: 'setup_systemd_user_unavailable'});
     return true;
   });
   assert.deepEqual(calls, [['systemctl', '--user', 'show-environment']], 'no reload, enable or start without a manager');
@@ -1326,4 +1329,24 @@ test('startup preflight failures report the real reason without private text', (
   assert.equal(failure(new Error('wsl_host_startup_unavailable: x')).code, 'wsl_host_startup_unavailable');
   assert.equal(failure(new Error('relay_runtime_upgrade_required: x')).code, 'relay_runtime_upgrade_required');
   assert.equal(failure(new Error('relay_workspace_conflict: x')).code, 'relay_workspace_conflict');
+});
+
+test('the setup preflight asks the systemd user manager only where Linux setup will register with it', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dharma-manager-preflight-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const preflight = (startup as unknown as Record<string, unknown>).systemdUserManagerUnavailable as
+    (options: RelayAutostartOptions) => Promise<boolean>;
+  assert.equal(typeof preflight, 'function', 'the systemd user manager preflight is absent');
+  const calls: string[][] = [];
+  const options = (answers: boolean, platform: NodeJS.Platform = 'linux'): RelayAutostartOptions => ({platform,
+    home: join(root, 'dharma'), userHome: root, run: async (file: string, args: string[]) => {
+      calls.push([file, ...args]);
+      if (!answers) throw new Error('Failed to connect to bus: No medium found');
+      return {stdout: 'PRIVATE=value\n'};
+    }});
+  assert.equal(await preflight(options(false)), true);
+  assert.equal(await preflight(options(true)), false);
+  assert.deepEqual(calls, [['systemctl', '--user', 'show-environment'], ['systemctl', '--user', 'show-environment']]);
+  for (const platform of ['darwin', 'win32'] as const) assert.equal(await preflight(options(false, platform)), false);
+  assert.equal(calls.length, 2, 'other platforms do not ask a systemd manager');
 });

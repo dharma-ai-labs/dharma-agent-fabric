@@ -40,6 +40,7 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
   const counts = {inputs: 0, preparations: 0, accounts: 0, accountCloses: 0, hosts: 0, closes: 0, reserves: 0, resumes: 0};
   let changed = false, denyBudget = false, failClose = false, failPreparation = false, foreignConfig = false;
   let expireDuringHost = false, changeDuringHost = false;
+  let systemdUnavailable = false, systemdChecks = 0;
   let changeOnAccountClose = false, harness = 'codex', sourceMatches = true;
   let revokeBeforeTurn = false, dispatched = 0;
   let cancelOnConfigRead = false, resumeSignalListeners: number[] | undefined;
@@ -58,6 +59,7 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
     process: process_, normalizeHqUrl: (value: string) => new URL(value).origin,
     required: (flags: Map<string, any>, key: string) => {if (!flags.get(key)) throw new Error('missing'); return flags.get(key);},
     preflightCodexSetupSecureStore: async () => {storeChecks++; return secureStoreReady;},
+    systemdUserManagerUnavailable: async () => {systemdChecks++; return systemdUnavailable;},
     readCodexSetupPublicStdin: async () => {counts.inputs++; return prepared.initialUserPrompt;},
     requestCodexSetupHostPreparation: async (input: any) => {
       counts.preparations++;
@@ -115,6 +117,7 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
     Object.assign(prepared, {promptProvenance: 'verified_portal_prompt', nativeOriginalUserPromptAttested: false});
   }
   return {ingress, flags, counts, prepared, process: process_,
+    systemdUserManagerUnavailable: () => {systemdUnavailable = true;}, get systemdChecks() {return systemdChecks;},
     expireDuringHost: () => {expireDuringHost = true;}, changeDuringHost: () => {changeDuringHost = true;},
     changeRuntime: () => {changed = true;}, denyBudget: () => {denyBudget = true;}, failClose: () => {failClose = true;},
     failPreparation: () => {failPreparation = true;}, foreignConfig: () => {foreignConfig = true;}, setResult: (value: any) => {result = value;},
@@ -424,4 +427,32 @@ test('an unexpired context failure during setup keeps its code', async () => {
   const result = await f.ingress(f.flags);
   assert.equal(result.ok, false); assert.equal(result.code, 'codex_setup_ingress_context_unqualified');
   assert.equal(result.fix, undefined); assert.equal(f.counts.resumes, 0);
+});
+
+const systemdFix = /the relay needs a systemd user manager: run `loginctl enable-linger \$USER` \(or start Codex inside a login session\) and export XDG_RUNTIME_DIR=\/run\/user\/\$\(id -u\)/;
+
+test('a setup turn stopped at autostart by an absent systemd user manager reports its own code and fix', async () => {
+  const f = await fixture('portal');
+  const autostart = classifyCodexSetupFailure(new Error('agent_fabric_onboarding_autostart: private-placeholder',
+    {cause: new Error('systemd_user_unavailable: private-placeholder', {cause: new Error('setup_systemd_user_unavailable',
+      {cause: new Error('setup_runtime_startup_unconfirmed')})})}), 'bootstrap');
+  f.setCompletion(undefined); f.setHostDiagnostics([autostart]);
+  const result = await f.ingress(f.flags);
+  assert.equal(result.ok, false); assert.equal(result.code, 'setup_systemd_user_unavailable');
+  assert.match(result.fix, systemdFix);
+  assert.deepEqual(result.diagnostics, [autostart]); assert.equal(f.counts.resumes, 0);
+});
+
+test('an absent systemd user manager stops Linux setup before any portal request', async () => {
+  const f = await fixture('portal'); f.systemdUserManagerUnavailable();
+  const result = await f.ingress(f.flags);
+  assert.equal(result.ok, false); assert.equal(result.code, 'setup_systemd_user_unavailable');
+  assert.equal(result.stage, 'setup_systemd_user_unavailable'); assert.equal(result.effects, false);
+  assert.match(result.fix, systemdFix); assert.equal(f.systemdChecks, 1);
+  assert.deepEqual(f.counts, {inputs: 0, preparations: 0, accounts: 0, accountCloses: 0, hosts: 0, closes: 0, reserves: 0, resumes: 0});
+});
+
+test('an answering systemd user manager is checked once before setup proceeds', async () => {
+  const f = await fixture('portal'); const result = await f.ingress(f.flags);
+  assert.equal(result.ok, true); assert.equal(f.systemdChecks, 1);
 });
