@@ -71,7 +71,7 @@ import { currentRepositoryRelayFailure, repositoryRelayObservationReady, runRegi
   appendRepositoryRelayFailureHistory, currentRepositoryRelayFailureHistory, recentRepositoryRelayFailure,
   isolateRelayEvidenceStage, REPOSITORY_RELAY_FAILURE_CODES, repositoryRelayFailureRemedy,
   type RepositoryRelayFailureHistory, type RepositoryRelayObservation } from './repositoryRelaySupervisor.js';
-import { relayOpenFailureRemedyForHost, setupRelayIdentityStoreCause } from './relayOpenFailure.js';
+import { relayOpenFailureRemedyForHost, setupRelayIdentityStoreCause, setupRelayIdentityStoreFixForHost } from './relayOpenFailure.js';
 import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, discardUnfinishedRelayStartup, enableRelayAutostart, inspectOwnedRelayAutostart, relayAutostartStatus, relayAutostartTelemetry, startRelayAutostart, startupPreflightFailure, stopRelayAutostart, systemdUserBusSecureStoreUnavailable, systemdUserManagerUnavailable, type RelayAutostartState } from './relayAutostart.js';
 import { runOwnedContainerEntrypoint, inspectOwnedContainerStartup, readContainerProcessIdentity } from './containerRelayLifecycle.js';
 import { readWorkspaceRegistry } from './workspaceRegistry.js';
@@ -3526,16 +3526,21 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
   const controller = new AbortController(), stop = () => controller.abort();
   for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, stop);
   let host: Awaited<ReturnType<typeof openCodexBootstrapFromPortalCommand>> | undefined;
-  const systemdUserFix = 'the relay needs a systemd user manager: run `loginctl enable-linger $USER` (or start Codex inside'
-    + ' a login session) and export XDG_RUNTIME_DIR=/run/user/$(id -u); restart Codex fully, including its background'
-    + ' app-server, after enabling linger.';
-  const unitBusStoreFix = 'Run an unlocked Secret Service keyring on the systemd user bus (unix:path=/run/user/$(id -u)/bus),'
-    + ' such as gnome-keyring started by the systemd user manager; the relay service reads the device key there.';
+  // Lingering cannot start a user manager in a WSL distribution that boots without systemd.
+  const systemdUserFix = process.env.WSL_DISTRO_NAME
+    ? 'the relay needs a systemd user manager, and this WSL distribution runs without systemd: add `[boot] systemd=true`'
+      + ' (a [boot] section with the line systemd=true) to /etc/wsl.conf, restart the distribution from Windows'
+      + ' (wsl --terminate <distribution>), then rerun setup with a fresh setup prompt.'
+    : 'the relay needs a systemd user manager: run `loginctl enable-linger $USER` (or start Codex inside'
+      + ' a login session) and export XDG_RUNTIME_DIR=/run/user/$(id -u); restart Codex fully, including its background'
+      + ' app-server, after enabling linger.';
+  const unitBusStoreFix = 'Run an unlocked Secret Service keyring on the systemd user bus (the bus the systemd user'
+    + ' manager holds, by default unix:path=/run/user/$(id -u)/bus), such as gnome-keyring started by the systemd user'
+    + ' manager; the relay service reads the device key there.';
   // Causes a setup turn reports with their own fix rather than an unconfirmed readiness.
-  const namedFixes: Record<string, string> = {setup_systemd_user_unavailable: systemdUserFix,
-    setup_relay_identity_store_unavailable: 'The relay service could not read the device key: run an unlocked Secret Service'
-      + ' keyring on the systemd user bus (unix:path=/run/user/$(id -u)/bus). The relay service keeps retrying and recovers'
-      + ' once the keyring answers; then paste a fresh setup prompt.'};
+  const namedFixes: Record<string, () => Promise<string>> = {setup_systemd_user_unavailable: async () => systemdUserFix,
+    // The relay reads the device key from this host's own store: the Windows vault on WSL.
+    setup_relay_identity_store_unavailable: () => setupRelayIdentityStoreFixForHost()};
   // The portal's fixed intent window; once it has closed, that is the cause of any later stop.
   let intent: {expiresAt: string} | undefined;
   const intentExpired = () => intent !== undefined && !(Date.now() < Date.parse(intent.expiresAt));
@@ -3546,18 +3551,22 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
   try {
     const origin = normalizeHqUrl(required(flags, 'portal-url'));
     const organizationId = required(flags, 'organization-id'), setupReference = required(flags, 'setup-reference');
+    // A dry run changes nothing on this host, so it plans without the host checks.
+    const hostChecks = process.platform === 'linux' && !flags.has('dry-run');
     // The device key lives in the system secure store. Check it before any input, portal request or provider.
-    if (process.platform === 'linux' && !await preflightCodexSetupSecureStore()) {
+    // The relay unit uses the systemd user manager's bus, so a private session bus would only fail the next check.
+    if (hostChecks && !await preflightCodexSetupSecureStore()) {
       return {ok: false, stage: 'setup_secure_store_unavailable', code: 'setup_secure_store_unavailable',
-        effects: false, fix: 'Install libsecret-tools (secret-tool) and run setup inside a D-Bus session'
-          + ' with an unlocked Secret Service keyring, such as gnome-keyring.'};
+        effects: false, fix: 'Install libsecret-tools (secret-tool) and run an unlocked Secret Service keyring, such as'
+          + ' gnome-keyring, on the systemd user bus: run `loginctl enable-linger $USER`, start the keyring under the systemd'
+          + ' user manager, and run setup on that bus (DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus).'};
     }
     // A setup turn cannot skip autostart, so a systemd user manager that does not answer would spend the reference.
-    if (process.platform === 'linux' && await systemdUserManagerUnavailable({home: dharmaHome()})) {
+    if (hostChecks && await systemdUserManagerUnavailable({home: dharmaHome()})) {
       return {ok: false, stage: 'setup_systemd_user_unavailable', code: 'setup_systemd_user_unavailable',
         effects: false, fix: systemdUserFix};
     }
-    if (process.platform === 'linux' && await systemdUserBusSecureStoreUnavailable({home: dharmaHome()})) {
+    if (hostChecks && await systemdUserBusSecureStoreUnavailable({home: dharmaHome()})) {
       return {ok: false, stage: 'setup_secure_store_unavailable', code: 'setup_secure_store_unavailable',
         effects: false, fix: unitBusStoreFix};
     }
@@ -3643,7 +3652,7 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
         if (intentExpired()) return expiredResult();
         const named = host.diagnostics.find(diagnostic => Object.hasOwn(namedFixes, diagnostic.category))?.category;
         if (named) {
-          return {ok: false, stage: 'setup_host_unconfirmed', code: named, fix: namedFixes[named],
+          return {ok: false, stage: 'setup_host_unconfirmed', code: named, fix: await namedFixes[named]!(),
             nativeThreadId: host.threadId, nativeTurnId: host.turnId, diagnostics: host.diagnostics};
         }
         return {ok: false, stage: 'setup_host_unconfirmed', code: 'codex_setup_ingress_readiness_unconfirmed',
@@ -3690,7 +3699,7 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
       'setup_systemd_user_unavailable', 'setup_relay_identity_store_unavailable']);
     const code = error instanceof Error && known.has(error.message) ? error.message : 'codex_setup_ingress_unconfirmed';
     return {ok: false, stage: 'setup_host_unconfirmed', code,
-      ...(Object.hasOwn(namedFixes, code) ? {fix: namedFixes[code]} : {}),
+      ...(Object.hasOwn(namedFixes, code) ? {fix: await namedFixes[code]!()} : {}),
       ...(code === 'named_session_os_transport_invalid' ? {fix: 'Start Codex with a unix:path session bus (DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus).'} : {}),
       requiresSupportedRecovery: true,
       diagnostics: [...(host?.diagnostics ?? []).slice(0, 15), classifyCodexSetupFailure(error, 'bootstrap')]};

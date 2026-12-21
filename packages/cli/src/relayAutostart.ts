@@ -505,21 +505,34 @@ async function assertSystemdUserManager(run: Runner) {
   }
 }
 
-/** Setup preflight: the relay unit reads the device key on the systemd user bus, which need not be the caller's.
- * True when that bus differs from the caller's and a secure-store round trip there fails (a locked keyring fails it). */
+// One D-Bus server address without its optional guid, so the same server compares equal.
+const busServer = (address: string | undefined) => address?.split(';')
+  .map(entry => entry.split(',').filter(part => !part.startsWith('guid=')).join(',')).join(';') || undefined;
+
+/** Setup preflight: the relay unit reads the device key on the bus its systemd user manager holds, which can be an
+ * imported desktop or dbus-run-session bus, or none (the unit then uses /run/user/<uid>/bus). True when that bus
+ * differs from the caller's and a secure-store round trip there fails (a locked keyring fails it). */
 export async function systemdUserBusSecureStoreUnavailable(options: RelayAutostartOptions & {
   env?: NodeJS.ProcessEnv; probe?: (env: NodeJS.ProcessEnv) => Promise<boolean>;
 }): Promise<boolean> {
   if ((options.platform || process.platform) !== 'linux' || await containerEntrypointAvailable(options)) return false;
   const uid = options.uid ?? process.getuid?.();
   if (uid === undefined) return false;
+  let manager: Map<string, string>;
+  try {
+    const { stdout } = await (options.run || defaultRunner)('systemctl', ['--user', 'show-environment']);
+    manager = new Map(stdout.split('\n').flatMap(line => {
+      const split = line.indexOf('=');
+      return split > 0 ? [[line.slice(0, split), line.slice(split + 1)] as [string, string]] : [];
+    }));
+  } catch { return false; } // No user manager: its own preflight reports that.
   const source = options.env ?? process.env;
-  const runtime = `/run/user/${uid}`, bus = `unix:path=${runtime}/bus`;
-  const current = source.DBUS_SESSION_BUS_ADDRESS;
+  const bus = manager.get('DBUS_SESSION_BUS_ADDRESS') || `unix:path=/run/user/${uid}/bus`;
   // The caller's own preflight already probed this bus.
-  if (current === bus || current?.startsWith(`${bus},`)) return false;
+  if (busServer(source.DBUS_SESSION_BUS_ADDRESS) === busServer(bus)) return false;
   const probe = options.probe ?? (env => preflightCodexSetupSecureStore({env}));
-  return !await probe({...source, XDG_RUNTIME_DIR: runtime, DBUS_SESSION_BUS_ADDRESS: bus});
+  return !await probe({...source, XDG_RUNTIME_DIR: manager.get('XDG_RUNTIME_DIR') || `/run/user/${uid}`,
+    DBUS_SESSION_BUS_ADDRESS: bus});
 }
 
 /** Setup preflight: true only where Linux setup will register with a systemd user manager that does not answer. */

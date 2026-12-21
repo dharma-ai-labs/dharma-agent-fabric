@@ -6,17 +6,29 @@ type Result = {code: number | null; stdout: string; stderr: string; timedOut?: b
 type Runner = (command: string, argv: string[], input?: string, env?: NodeJS.ProcessEnv) => Promise<Result>;
 
 /** The secure-store runner with another environment: bounded, shell:false, input on stdin only. */
-const runWithEnvironment: Runner = (command, argv, input, env) => new Promise((accept, reject) => {
+const OUTPUT_LIMIT = 64 * 1024;
+
+/** Runs a store command on another session bus: bounded output, ten seconds, and a closed or refused input is no crash. */
+export const runWithEnvironment: Runner = (command, argv, input, env) => new Promise((accept, reject) => {
   const child = spawn(command, argv, {shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env});
   const stdout: Buffer[] = [], stderr: Buffer[] = [];
+  const kept = {stdout: 0, stderr: 0};
   let settled = false;
   const timer = setTimeout(() => {
     if (settled) return;
     settled = true; child.kill('SIGKILL');
     accept({code: null, stdout: '', stderr: '', timedOut: true});
   }, 10_000);
-  child.stdout.on('data', (chunk: Buffer) => stdout.push(chunk));
-  child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));
+  const collect = (name: 'stdout' | 'stderr', chunks: Buffer[]) => (chunk: Buffer) => {
+    const room = OUTPUT_LIMIT - kept[name];
+    if (room <= 0) return;
+    const part = chunk.subarray(0, room);
+    chunks.push(part); kept[name] += part.length;
+  };
+  child.stdout.on('data', collect('stdout', stdout));
+  child.stderr.on('data', collect('stderr', stderr));
+  // A command that exits before reading its input closes the pipe (EPIPE); its exit code still decides.
+  child.stdin.on('error', () => undefined);
   child.once('error', error => {if (!settled) {settled = true; clearTimeout(timer); reject(error);}});
   child.once('close', code => {
     if (settled) return;

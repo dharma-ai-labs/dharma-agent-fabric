@@ -107,6 +107,25 @@ export function relayOpenFailureRemedy(code: unknown, platform: NodeJS.Platform 
 const BACKEND_PLATFORM: Record<SecureSecretStore['backend'], NodeJS.Platform> = {
   'windows-credential-manager': 'win32', 'macos-keychain': 'darwin', 'linux-secret-service': 'linux' };
 
+const RETRY = ' The relay service keeps retrying and recovers once the store answers; then paste a fresh setup prompt.';
+const SETUP_RELAY_STORE_FIX: Record<SecureSecretStore['backend'], string> = {
+  'linux-secret-service': 'The relay service could not read the device key: run an unlocked Secret Service keyring on the'
+    + ' systemd user bus (unix:path=/run/user/$(id -u)/bus). The relay service keeps retrying and recovers once the keyring'
+    + ' answers; then paste a fresh setup prompt.',
+  // WSL keeps the device key in the Windows vault through interop.
+  'windows-credential-manager': 'The relay service could not read the device key from Windows Credential Manager: keep the'
+    + ' Windows user signed in and Windows interop working for this user (powershell.exe must start).' + RETRY,
+  'macos-keychain': 'The relay service could not read the device key from the login Keychain: keep the user signed in with'
+    + ' the login Keychain unlocked.' + RETRY };
+
+/** Setup's fix for a relay that cannot read the device key, by this host's credential store. */
+export async function setupRelayIdentityStoreFixForHost(
+  openStore: () => Promise<Pick<SecureSecretStore, 'backend'>> = createSystemSecureStore): Promise<string> {
+  const backend = await openStore().then(store => store.backend, () => undefined);
+  return (backend && SETUP_RELAY_STORE_FIX[backend]) || 'The relay service could not read the device key from the system'
+    + ' credential store: make sure the store is available and unlocked for this user.' + RETRY;
+}
+
 /** The remedy for this host's credential store: WSL uses the Windows vault, so it gets the Windows text. */
 export async function relayOpenFailureRemedyForHost(code: unknown,
   openStore: () => Promise<Pick<SecureSecretStore, 'backend'>> = createSystemSecureStore): Promise<string | undefined> {
