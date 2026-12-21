@@ -257,10 +257,11 @@ The user can:
 - view pending capsule contents;
 - view redactions and omissions;
 - pause one workspace;
-- reject a task that requires local confirmation;
 - inspect installed Skills;
 - revoke the device;
 - request local deletion when policy permits.
+
+There is no local confirmation step in 0.2.x. `tasks.requireLocalConfirmationFor` is reserved and not enforced, and Fabric does not guard push, merge or deploy in a Claude or Codex session that Fabric did not dispatch.
 
 ## Cryptography
 

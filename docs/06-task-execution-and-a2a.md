@@ -52,7 +52,7 @@ A task includes:
 - acceptance commands;
 - required artifacts;
 - model execution and billing mode;
-- human confirmation requirements;
+- action-decision receipt for consequential actions;
 - signature and expiry.
 
 The server may select a device through a selector, but the final signed offer names the exact device and workspace.

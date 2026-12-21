@@ -28,8 +28,7 @@ tasks:
     - packages/**
     - apps/**
     - test/**
-  requireLocalConfirmationFor:
-    - git.push
+  requireLocalConfirmationFor: []
 skills:
   automaticInstall: true
   automaticPromotionMaxRisk: R2
