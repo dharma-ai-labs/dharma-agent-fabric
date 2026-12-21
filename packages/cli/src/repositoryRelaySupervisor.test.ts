@@ -737,3 +737,54 @@ test('an isolated evidence failure is recorded in the workspace failure history 
   const loop = source.slice(source.indexOf('async function relayWorkspaceLoop('), source.indexOf('export async function run('));
   assert.match(loop, /workspaceId: canonicalWorkspace\.workspaceId, record: recordStageFailure/);
 });
+
+// Setup that re-enrolls the device, or that waits for the relay, must not sit behind a ten-minute credential retry.
+async function credentialStartsWithEpoch(change: boolean) {
+  const controller = new AbortController();
+  let clock = 0, epoch = 'enrollment-1';
+  const starts: number[] = [];
+  const input = { signal: controller.signal, list: async () => [a], now: () => clock,
+    credentialEpoch: async () => epoch,
+    run: () => { starts.push(clock); return withRepositoryRelayStage('session_open', async () => { throw identityLost(); }); },
+    wait: async () => {
+      await new Promise(accept => setImmediate(accept));
+      clock += 10_000;
+      if (change && starts.length === 5 && clock >= starts[4]! + 30_000) epoch = 'enrollment-2';
+      if (starts.length > 6 || clock > 10_000_000) controller.abort();
+    } };
+  await runRegisteredRepositoryRelays(input);
+  return starts.slice(1).map((at, index) => at - starts[index]!);
+}
+
+test('a changed enrollment or a relay wake ends the ten-minute credential retry at once', async () => {
+  const changed = await credentialStartsWithEpoch(true);
+  assert.ok(changed[4]! <= 60_000, `retry right after the change: ${changed}`);
+  assert.ok(changed[5]! <= 60_000, `the credential count starts again: ${changed}`);
+  const unchanged = await credentialStartsWithEpoch(false);
+  assert.ok(unchanged[4]! >= 600_000, `no change keeps the ten-minute retry: ${unchanged}`);
+});
+
+test('the credential epoch changes when device.json is replaced or setup wakes the relay', async t => {
+  const { mkdtemp, mkdir, rename, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const api = supervisor as unknown as Record<string, unknown>;
+  const epochOf = api.relayCredentialEpoch as (home: string) => Promise<string>;
+  const wake = api.wakeRepositoryRelays as (home: string) => Promise<void>;
+  assert.equal(typeof epochOf, 'function', 'the relay credential epoch is absent');
+  assert.equal(typeof wake, 'function', 'the relay wake is absent');
+  const home = await mkdtemp(join(tmpdir(), 'dharma-relay-epoch-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const first = await epochOf(home);
+  assert.equal(await epochOf(home), first, 'stable while nothing changes');
+  await writeFile(join(home, 'device.next'), '{"deviceId":"device_a"}\n');
+  await rename(join(home, 'device.next'), join(home, 'device.json'));
+  const enrolled = await epochOf(home);
+  assert.notEqual(enrolled, first);
+  await mkdir(join(home, 'relay'), { recursive: true });
+  await wake(home);
+  const woken = await epochOf(home);
+  assert.notEqual(woken, enrolled);
+  await wake(home);
+  assert.notEqual(await epochOf(home), woken, 'each wake is a new epoch');
+});
