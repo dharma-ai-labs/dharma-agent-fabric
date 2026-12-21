@@ -17,7 +17,11 @@
     "externalEffectReceipt": { "$ref": "#/$defs/externalEffectReceipt" },
     "startedAt": { "type": "string", "format": "date-time" },
     "completedAt": { "type": "string", "format": "date-time" },
-    "commandSandbox": { "$ref": "#/$defs/commandSandbox" }
+    "commandSandbox": { "$ref": "#/$defs/commandSandbox" },
+    "taskClass": {
+      "description": "Present when the task was dispatched as a contained task: no action decision, run only on a Linux host with a usable command sandbox.",
+      "const": "contained"
+    }
   },
   "$defs": {
     "taskId": { "type": "string", "pattern": "^[0-9A-Fa-f-]{36}$" },

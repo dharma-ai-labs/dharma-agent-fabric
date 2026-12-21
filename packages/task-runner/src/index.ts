@@ -48,6 +48,18 @@ import {
   type TaskReceiptCommandSandbox,
   type UsableSandbox,
 } from './registeredCommandSandbox.js';
+import { assertContainedTaskAdmission, isContainedTaskEnvelope } from './containedTask.js';
+
+export {
+  assertContainedTaskAdmission,
+  CONTAINED_TASK_CAPABILITY,
+  CONTAINED_TASK_PROTOCOL,
+  CONTAINED_TASK_REFUSED,
+  ContainedTaskRefusedError,
+  containedTaskRunnerCapability,
+  isContainedTaskEnvelope,
+  type ContainedTaskRefusalReason,
+} from './containedTask.js';
 
 export {
   PROBE_CHECKS,
@@ -95,7 +107,9 @@ export interface TaskEnvelope {
   workspaceId: string;
   taskType: 'external_request' | 'a2a_handoff' | 'evaluation_retest' | 'remediation_smoke';
   target: { deviceId: string; endpointId?: string; provider: ProviderId };
-  requiredCapabilities?: ReadonlyArray<'action_decision_receipts_v1'>;
+  /** `contained`: dispatched without an action decision; runs only on a Linux host with a usable sandbox. */
+  taskClass?: 'contained';
+  requiredCapabilities?: ReadonlyArray<'action_decision_receipts_v1' | 'contained_task_linux_v1'>;
   actionDecision?: ActionDecisionEnvelope;
   source?: { taskId: string; endpointId: string };
   skillBundle: { bundleId: string; bundleHash: string } | null;
@@ -236,6 +250,8 @@ export interface TaskReceipt {
   completedAt: string;
   /** The command sandbox the task was admitted with. Required in revision 2, absent in revision 1. */
   commandSandbox?: TaskReceiptCommandSandbox;
+  /** Present when the task was dispatched as a contained task. */
+  taskClass?: 'contained';
 }
 
 export type ProviderTaskExecutor = (input: {
@@ -1792,6 +1808,8 @@ export async function executeTask(input: {
   if (input.task.organizationId !== input.policy.organizationId) throw new Error('Task organization does not match policy.');
   const previous = await input.receiptStore.get(input.task.taskId);
   if (previous) return previous;
+  // Before any worktree, provider or command: a contained task runs only where it stays contained.
+  assertContainedTaskAdmission(input.task, input.registeredCommandSandbox);
   const admission = registeredCommandAdmission(input.task, input.registeredCommandSandbox);
   if (!admission.admitted) throw new RegisteredCommandsRefusedError(admission.reason);
   const commandSandbox = taskNamesRegisteredCommands(input.task) && input.registeredCommandSandbox?.usable
@@ -2112,6 +2130,7 @@ export async function executeTask(input: {
     startedAt,
     completedAt: new Date().toISOString(),
     commandSandbox: receiptCommandSandbox,
+    ...(isContainedTaskEnvelope(input.task) ? { taskClass: 'contained' as const } : {}),
   };
   if (receiptRequired) await journal.recordReceipt(receipt);
   await input.receiptStore.put(receipt);

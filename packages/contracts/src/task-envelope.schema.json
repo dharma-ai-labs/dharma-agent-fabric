@@ -69,12 +69,16 @@
         }
       }
     },
+    "taskClass": {
+      "description": "contained: dispatched without an action decision because every effect stays in the task copy; requires contained_task_linux_v1.",
+      "const": "contained"
+    },
     "requiredCapabilities": {
       "type": "array",
       "maxItems": 1,
       "uniqueItems": true,
       "items": {
-        "const": "action_decision_receipts_v1"
+        "enum": ["action_decision_receipts_v1", "contained_task_linux_v1"]
       }
     },
     "actionDecision": {

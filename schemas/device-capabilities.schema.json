@@ -191,6 +191,27 @@
                 "minLength": 1
               }
             }
+          },
+          "containedTaskRunner": {
+            "description": "Offered only on a Linux host with a usable command sandbox. The server may then dispatch contained tasks (writes in the task copy, network denied, local task branch, registered commands) without an action decision.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["protocol", "protocolVersion", "state", "host", "commandSandbox", "registeredCommandIds", "selfTestedAt", "freshUntil"],
+            "properties": {
+              "protocol": { "const": "contained_tasks_v1" },
+              "protocolVersion": { "const": 1 },
+              "state": { "type": "string", "enum": ["available", "unavailable"] },
+              "host": { "const": "linux" },
+              "commandSandbox": { "const": "bubblewrap" },
+              "registeredCommandIds": {
+                "type": "array",
+                "maxItems": 50,
+                "uniqueItems": true,
+                "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" }
+              },
+              "selfTestedAt": { "type": "string", "format": "date-time" },
+              "freshUntil": { "type": "string", "format": "date-time" }
+            }
           }
         }
       }
