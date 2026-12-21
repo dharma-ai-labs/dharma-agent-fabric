@@ -747,6 +747,7 @@ async function readVerifiedRepositoryKnowledgeInScope(input: Parameters<typeof g
     || !receiptBytes.equals(await bytes(receiptPath))) throw new Error('Managed release authorization changed during collection.');
   validate();
   return { catalogBytes, manifestBytes, authorization: { bundleId, bundleHash: bundle.bundleHash,
+    version: bundle.version, scope: skillBundleScope(bundle.targetSelectors),
     activatedAt: receipt.completedAt, expiresAt: bundle.expiresAt ?? null } };
 }
 
