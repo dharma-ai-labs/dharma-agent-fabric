@@ -113,6 +113,7 @@ import { activateRepositorySourceResolution, readActiveRepositorySourceResolutio
 import { prepareProvidersIndependently, startSkillPreparationPump } from './skillPreparationPump.js';
 import { serializeSkillPreparationRecord } from './skillPreparationRecord.js';
 import { skillPreparationScopeRoot, withSkillPreparationTransaction } from './skillPreparationTransaction.js';
+import { setupSkillActivationAdvance, takeOrPrepareSkillUpdate } from './setupSkillActivation.js';
 import { publishSkillPreparationCache, takeSkillPreparationCache } from './skillPreparationCache.js';
 import { adoptRepositoryCandidate, checkpointRepositoryRestorationCandidate, checkpointRepositoryRestorationFence, checkpointRepositoryRestorationRegistry,
   fenceRepositoryRestorationUpload, readRepositoryRestorationAttempt, pollRepositoryCandidate, recoverRepositoryRestorationCandidate, synchronizeRepositoryCandidate,
@@ -2553,7 +2554,10 @@ async function startRelayDaemon(policyPath: string) {
   }
   if (!supervisorReady) throw new Error('The relay supervisor did not become ready after bootstrap.');
   // A relay that was already running may sit in its credential retry after this setup changed the enrollment.
-  if (alreadyRunning) await step(() => wakeRepositoryRelays(dharmaHome()));
+  // A wake that cannot be written (a rename refused on Windows) only delays the relay; it never fails setup.
+  if (alreadyRunning) await step(() => wakeRepositoryRelays(dharmaHome())).catch(() => {
+    process.stderr.write('The running relay could not be woken; it retries on its own schedule.\n');
+  });
   const readiness = await waitForRelayReadiness({ expectedVersion: VERSION, attempts: 120, delayMs: 1000, processState: async () => {
     await hostScope?.assert();
     if (await relayProcessState() !== 'running') return 'stopped';
@@ -4084,6 +4088,9 @@ async function bootstrap(flags: Map<string, string | boolean>, hostScope?: Boots
     const workspaceId = String(onboarded.workspaceId || '');
     const resumeCommand = `dharma onboard --resume --organization-id ${organizationId} --workspace . --policy-revision ${policyRevision} --provider ${provider}`;
     const waitStartedAt = Date.now();
+    // One device session for setup's activation passes, opened on first use.
+    let setupFabricClient: Promise<AgentFabricClient> | undefined;
+    const setupFabric = () => (setupFabricClient ??= client());
     repositoryReadiness = await step(() => withOnboardingStage('readiness', workspaceId, resumeCommand,
       () => waitForRepositoryReadiness(async () => {
         const current = (await step(() => registry())).find(item => item.workspaceId === workspaceId
@@ -4094,18 +4101,23 @@ async function bootstrap(flags: Map<string, string | boolean>, hostScope?: Boots
           ready: await setupProviderSharedReady(current, provider),
           candidateId: current.repositoryPackage?.candidateId || null,
         };
-      }, { advance: async observed => {
+      }, { advance: setupSkillActivationAdvance<PreparedSkillUpdate>({
         // The relay may make no repository progress while this setup runs, so setup runs the relay's own
-        // activation pass itself, under the same activation lock, once the package is published.
-        if (observed.state !== 'published') return;
-        await step(() => withWorkspaceSkillActivationLock(workspaceId, provider, () => withSkillPreparationTransaction({
-          home: dharmaHome(), workspaceId, provider, assertCurrent: () => {} }, async () => {
-          const prepared = await prepareSkillUpdate({ workspaceId, provider, policyPath, automatic: true });
-          if (!prepared) return;
-          const activated = await activatePreparedSkillUpdate({ prepared, workspaceId, provider, policyPath, flags: new Map() });
-          requireActiveSkillInstall(activated.status);
-        })));
-      }, onProgress: progress => {
+        // activation pass itself: the same locks, the relay's cache first, and its outcome in the relay's record.
+        withLocks: (deadline, operation) => step(() => withWorkspaceSkillActivationLock(workspaceId, provider,
+          () => withSkillPreparationTransaction({ home: dharmaHome(), workspaceId, provider, assertCurrent: () => {
+            if (Date.now() >= deadline) throw new SkillActivationError('setup_readiness_deadline', 'Setup readiness wait ended.');
+          } }, operation))),
+        takeCached: async () => takeCachedSkillUpdate({ workspaceId, provider, policyPath, fabric: await setupFabric() }),
+        prepare: async () => prepareSkillUpdate({ workspaceId, provider, policyPath, fabric: await setupFabric(), automatic: true }),
+        activeBundleId: async () => {
+          const current = (await registry()).find(item => item.workspaceId === workspaceId);
+          return current ? (await activeSkillBundle(current, provider))?.bundleId ?? null : null;
+        },
+        discard: stale => rm(stale.sourceRoot, { recursive: true, force: true }),
+        activate: prepared => activatePreparedSkillUpdate({ prepared, workspaceId, provider, policyPath, flags: new Map() }),
+        record: result => recordSetupSkillActivation(workspaceId, provider, result),
+      }), onProgress: progress => {
         if (progress.attempts % 6 !== 1) return;
         process.stderr.write(`Waiting for the shared repository package to install on this device (package ${progress.state}, `
           + `${Math.round(progress.elapsedMs / 1000)} s of ${Math.round(progress.maximumWaitMs / 1000)} s).\n`);
@@ -10077,6 +10089,23 @@ async function installedRepositoryKnowledge(workspace: WorkspaceRecord, selected
     } });
 }
 
+// A fresh preparation or the relay's cached one: both install through activatePreparedSkillUpdate.
+type PreparedSkillUpdate = NonNullable<Awaited<ReturnType<typeof prepareSkillUpdate>>>
+  | NonNullable<Awaited<ReturnType<typeof takeCachedSkillUpdate>>>;
+
+/** Setup's own activation result, in the record the relay keeps, so `dharma status` and the wait read it. */
+async function recordSetupSkillActivation(workspaceId: string, provider: ProviderId,
+  result: Omit<SkillActivationResult, 'at'>) {
+  const previous = await readRelaySkillActivationState(dharmaHome(), workspaceId);
+  const at = new Date().toISOString();
+  await writeJsonAtomic(relaySkillActivationPath(dharmaHome(), workspaceId), {
+    schema: 'dharma.relay-skill-activation/v1', workspaceId, updatedAt: at,
+    counters: previous?.counters ?? { preparationsCompleted: 0, preparationFailures: 0, activationsCompleted: 0, activationFailures: 0 },
+    providers: { ...previous?.providers,
+      [provider]: nextSkillActivationResult(previous?.providers[provider], { at, ...result }) },
+  });
+}
+
 async function takeCachedSkillUpdate(input: {
   workspaceId: string;
   provider: ProviderId;
@@ -10664,10 +10693,14 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
             await withWorkspaceSkillActivationLock(canonicalWorkspace.workspaceId, provider, async () => {
               await withSkillPreparationTransaction({ home: dharmaHome(), workspaceId: canonicalWorkspace.workspaceId,
                 provider, assertCurrent: () => { if (stopping) throw new Error('Relay is stopping.'); } }, async () => {
-                const cached = await takeCachedSkillUpdate({ workspaceId: canonicalWorkspace.workspaceId,
-                  provider, policyPath, fabric });
-                const prepared = cached || await prepareSkillUpdate({ workspaceId: canonicalWorkspace.workspaceId,
-                  provider, policyPath, fabric, automatic: true });
+                // A cached bundle that setup already activated is discarded, not installed again.
+                const { prepared, cached } = await takeOrPrepareSkillUpdate<PreparedSkillUpdate>({
+                  takeCached: () => takeCachedSkillUpdate({ workspaceId: canonicalWorkspace.workspaceId,
+                    provider, policyPath, fabric }),
+                  prepare: () => prepareSkillUpdate({ workspaceId: canonicalWorkspace.workspaceId,
+                    provider, policyPath, fabric, automatic: true }),
+                  activeBundleId: async () => (await activeSkillBundle(canonicalWorkspace, provider))?.bundleId ?? null,
+                  discard: stale => rm(stale.sourceRoot, { recursive: true, force: true }) });
                 if (!prepared) return;
                 if (!cached) skillPreparationsCompleted += 1;
                 activating = prepared;

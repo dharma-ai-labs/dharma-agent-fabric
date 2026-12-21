@@ -27,7 +27,9 @@ export async function waitForRepositoryReadiness(
     explainPending?: () => Promise<string | null>;
     /** One step toward readiness after each pending observation, such as setup's own activation pass.
      * Its failure never changes the result: the next observation decides. */
-    advance?: (observed: RepositoryReadinessObservation) => Promise<void>;
+    advance?: (observed: RepositoryReadinessObservation, context: { deadline: number }) => Promise<void>;
+    /** At most one advance per interval, so a failing step is not repeated every observation. */
+    advanceIntervalMs?: number;
   } = {},
 ): Promise<RepositoryReadinessResult> {
   const maximumWaitMs = options.maximumWaitMs ?? 300_000;
@@ -39,6 +41,9 @@ export async function waitForRepositoryReadiness(
   const now = options.now ?? Date.now;
   const wait = options.wait ?? ((delayMs: number) => new Promise<void>(resolve => setTimeout(resolve, delayMs)));
   const deadline = now() + maximumWaitMs;
+  const advanceIntervalMs = options.advanceIntervalMs ?? 60_000;
+  let nextAdvanceAt = -Infinity;
+  let advanceCode: string | null = null;
   for (let attempts = 1; ; attempts += 1) {
     const observed = await observe();
     if (observed.ready) return { ...observed, outcome: 'ready', attempts };
@@ -46,11 +51,23 @@ export async function waitForRepositoryReadiness(
     const remaining = deadline - now();
     if (remaining <= 0) {
       // A diagnostic lookup must never change the readiness result itself.
-      const code = await options.explainPending?.().catch(() => null);
+      // The waiter's own failed step is the most direct reason; otherwise the relay's record explains it.
+      const code = advanceCode ?? await options.explainPending?.().catch(() => null);
       return { ...observed, outcome: 'pending', attempts, ...(code ? { code } : {}) };
     }
-    await options.advance?.(observed).catch(() => undefined);
+    if (options.advance && now() >= nextAdvanceAt) {
+      nextAdvanceAt = now() + advanceIntervalMs;
+      try {
+        await options.advance(observed, { deadline });
+        advanceCode = null;
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code;
+        advanceCode = typeof code === 'string' && /^[a-z][a-z0-9_]{0,63}(?::[a-z0-9_]{1,32})?$/.test(code)
+          ? code : 'setup_skill_activation_failed';
+      }
+    }
     options.onProgress?.({ ...observed, attempts, elapsedMs: maximumWaitMs - remaining, maximumWaitMs });
-    await wait(Math.min(intervalMs, remaining));
+    // A long step may have used part of the window.
+    await wait(Math.min(intervalMs, Math.max(0, deadline - now())));
   }
 }
