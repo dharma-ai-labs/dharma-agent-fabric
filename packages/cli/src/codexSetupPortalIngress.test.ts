@@ -39,6 +39,7 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
       policyRevision: 'policy-v1', expiresAt: new Date(Date.now() + 60000).toISOString()}};
   const counts = {inputs: 0, preparations: 0, accounts: 0, accountCloses: 0, hosts: 0, closes: 0, reserves: 0, resumes: 0};
   let changed = false, denyBudget = false, failClose = false, failPreparation = false, foreignConfig = false;
+  let expireDuringHost = false, changeDuringHost = false;
   let changeOnAccountClose = false, harness = 'codex', sourceMatches = true;
   let revokeBeforeTurn = false, dispatched = 0;
   let cancelOnConfigRead = false, resumeSignalListeners: number[] | undefined;
@@ -85,6 +86,9 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
       launched = input; counts.hosts++;
       if (!await input.reserve(prepared.intent.operationId, input.maximumProviderCostCents)) throw new Error('budget');
       dispatched++;
+      // The fixed portal intent window closes while the owned host runs.
+      if (expireDuringHost) prepared.intent.expiresAt = new Date(Date.now() - 1000).toISOString();
+      if (changeDuringHost) changed = true;
       return {threadId: 'owned_thread', turnId: 'owned_turn', settled: hostFailure ? Promise.reject(hostFailure) : Promise.resolve(), verifiedCompletion: completion,
         get diagnostics() {return [...hostDiagnostics];},
         close: async () => {counts.closes++; if (failClose) throw new Error('PRIVATE_VENDOR_FAILURE');}};
@@ -111,6 +115,7 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
     Object.assign(prepared, {promptProvenance: 'verified_portal_prompt', nativeOriginalUserPromptAttested: false});
   }
   return {ingress, flags, counts, prepared, process: process_,
+    expireDuringHost: () => {expireDuringHost = true;}, changeDuringHost: () => {changeDuringHost = true;},
     changeRuntime: () => {changed = true;}, denyBudget: () => {denyBudget = true;}, failClose: () => {failClose = true;},
     failPreparation: () => {failPreparation = true;}, foreignConfig: () => {foreignConfig = true;}, setResult: (value: any) => {result = value;},
     changeOnAccountClose: () => {changeOnAccountClose = true;}, wrongHarness: () => {harness = 'unknown';},
@@ -400,4 +405,23 @@ test('trusted completion composition exposes an original receipt only after inde
   verified = false;
   await callbacks.verifyReadiness('receipt', {operationId: 'original-operation', setupReference: 'original-reference'}, 'digest');
   assert.equal(host.verifiedCompletion, undefined, 'failed revalidation must withdraw an earlier acknowledgement');
+});
+
+test('an intent that expires during setup reports its own code and fix, not a context failure', async () => {
+  for (const scopeAborted of [false, true]) {
+    const f = await fixture('portal'); f.expireDuringHost();
+    if (scopeAborted) f.failHost(new Error('codex_setup_host_scope_unavailable'));
+    const result = await f.ingress(f.flags);
+    assert.equal(result.ok, false); assert.equal(result.code, 'codex_setup_intent_expired');
+    assert.match(result.fix, /the setup prompt expired before setup finished; paste a fresh setup prompt and approve promptly/i);
+    assert.equal(result.diagnostics.at(-1).category, 'codex_setup_intent_expired');
+    assert.equal(f.counts.resumes, 0);
+  }
+});
+
+test('an unexpired context failure during setup keeps its code', async () => {
+  const f = await fixture('portal'); f.changeDuringHost();
+  const result = await f.ingress(f.flags);
+  assert.equal(result.ok, false); assert.equal(result.code, 'codex_setup_ingress_context_unqualified');
+  assert.equal(result.fix, undefined); assert.equal(f.counts.resumes, 0);
 });
