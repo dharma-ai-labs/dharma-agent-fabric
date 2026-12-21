@@ -484,8 +484,15 @@ async function assertSystemdUserManager(run: Runner) {
   try { await run('systemctl', ['--user', 'show-environment']); }
   catch {
     throw new Error('systemd_user_unavailable: the systemd user manager did not answer; no startup entry was written.',
-      {cause: new Error('setup_runtime_startup_unconfirmed')});
+      {cause: new Error('setup_systemd_user_unavailable', {cause: new Error('setup_runtime_startup_unconfirmed')})});
   }
+}
+
+/** Setup preflight: true only where Linux setup will register with a systemd user manager that does not answer. */
+export async function systemdUserManagerUnavailable(options: RelayAutostartOptions): Promise<boolean> {
+  if ((options.platform || process.platform) !== 'linux' || await containerEntrypointAvailable(options)) return false;
+  try { await assertSystemdUserManager(options.run || defaultRunner); return false; }
+  catch { return true; }
 }
 
 // Releases before this check wrote the unit and receipt, then ran daemon-reload. Where no

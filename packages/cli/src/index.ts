@@ -72,7 +72,7 @@ import { currentRepositoryRelayFailure, repositoryRelayObservationReady, runRegi
   isolateRelayEvidenceStage, REPOSITORY_RELAY_FAILURE_CODES, repositoryRelayFailureRemedy,
   type RepositoryRelayFailureHistory, type RepositoryRelayObservation } from './repositoryRelaySupervisor.js';
 import { relayOpenFailureRemedyForHost } from './relayOpenFailure.js';
-import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, discardUnfinishedRelayStartup, enableRelayAutostart, inspectOwnedRelayAutostart, relayAutostartStatus, relayAutostartTelemetry, startRelayAutostart, startupPreflightFailure, stopRelayAutostart, type RelayAutostartState } from './relayAutostart.js';
+import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, discardUnfinishedRelayStartup, enableRelayAutostart, inspectOwnedRelayAutostart, relayAutostartStatus, relayAutostartTelemetry, startRelayAutostart, startupPreflightFailure, stopRelayAutostart, systemdUserManagerUnavailable, type RelayAutostartState } from './relayAutostart.js';
 import { runOwnedContainerEntrypoint, inspectOwnedContainerStartup, readContainerProcessIdentity } from './containerRelayLifecycle.js';
 import { readWorkspaceRegistry } from './workspaceRegistry.js';
 import { appendRecoveredWorkspace, applyRegistryRecoveryFile, inspectRegistryRecoveryFile,
@@ -3522,6 +3522,8 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
   const controller = new AbortController(), stop = () => controller.abort();
   for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, stop);
   let host: Awaited<ReturnType<typeof openCodexBootstrapFromPortalCommand>> | undefined;
+  const systemdUserFix = 'the relay needs a systemd user manager: run `loginctl enable-linger $USER` (or start Codex inside'
+    + ' a login session) and export XDG_RUNTIME_DIR=/run/user/$(id -u).';
   // The portal's fixed intent window; once it has closed, that is the cause of any later stop.
   let intent: {expiresAt: string} | undefined;
   const intentExpired = () => intent !== undefined && !(Date.now() < Date.parse(intent.expiresAt));
@@ -3537,6 +3539,11 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
       return {ok: false, stage: 'setup_secure_store_unavailable', code: 'setup_secure_store_unavailable',
         effects: false, fix: 'Install libsecret-tools (secret-tool) and run setup inside a D-Bus session'
           + ' with an unlocked Secret Service keyring, such as gnome-keyring.'};
+    }
+    // A setup turn cannot skip autostart, so a systemd user manager that does not answer would spend the reference.
+    if (process.platform === 'linux' && await systemdUserManagerUnavailable({home: dharmaHome()})) {
+      return {ok: false, stage: 'setup_systemd_user_unavailable', code: 'setup_systemd_user_unavailable',
+        effects: false, fix: systemdUserFix};
     }
     const inputPrompt = portalMode ? undefined : await readCodexSetupPublicStdin(process.stdin, controller.signal);
     const prepared = await requestCodexSetupHostPreparation({origin, organizationId, setupReference,
@@ -3618,6 +3625,10 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
       if (!completed || completed.operationId !== prepared.intent.operationId
         || completed.setupReference !== setupReference || !UUID_PATTERN.test(completed.readinessReceiptId)) {
         if (intentExpired()) return expiredResult();
+        if (host.diagnostics.some(diagnostic => diagnostic.category === 'setup_systemd_user_unavailable')) {
+          return {ok: false, stage: 'setup_host_unconfirmed', code: 'setup_systemd_user_unavailable', fix: systemdUserFix,
+            nativeThreadId: host.threadId, nativeTurnId: host.turnId, diagnostics: host.diagnostics};
+        }
         return {ok: false, stage: 'setup_host_unconfirmed', code: 'codex_setup_ingress_readiness_unconfirmed',
           nativeThreadId: host.threadId, nativeTurnId: host.turnId, diagnostics: host.diagnostics};
       }
@@ -3658,9 +3669,11 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
       'codex_setup_public_prompt_invalid', 'codex_setup_portal_preparation_unavailable',
       'codex_setup_ingress_context_unqualified', 'codex_setup_owned_start_unqualified',
       'codex_setup_owned_close_unconfirmed', 'codex_setup_owned_completion_unconfirmed',
-      'codex_setup_owned_connection_unqualified', 'named_session_os_transport_invalid', 'codex_setup_intent_expired']);
+      'codex_setup_owned_connection_unqualified', 'named_session_os_transport_invalid', 'codex_setup_intent_expired',
+      'setup_systemd_user_unavailable']);
     const code = error instanceof Error && known.has(error.message) ? error.message : 'codex_setup_ingress_unconfirmed';
     return {ok: false, stage: 'setup_host_unconfirmed', code,
+      ...(code === 'setup_systemd_user_unavailable' ? {fix: systemdUserFix} : {}),
       ...(code === 'named_session_os_transport_invalid' ? {fix: 'Start Codex with a unix:path session bus (DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus).'} : {}),
       requiresSupportedRecovery: true,
       diagnostics: [...(host?.diagnostics ?? []).slice(0, 15), classifyCodexSetupFailure(error, 'bootstrap')]};
