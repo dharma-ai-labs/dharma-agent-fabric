@@ -18,6 +18,7 @@ import {
   type SourceRecord,
 } from '@dharma-ai-labs/agent-fabric-provider-adapters';
 import { AgentFabricRequestError, isDefinitiveAgentFabricRejection } from '@dharma-ai-labs/agent-fabric-relay-client';
+import { calculateBundleHash, type SkillBundle } from '@dharma-ai-labs/agent-fabric-skill-manager';
 
 export interface SessionSegmentStore {
   /** Keeps the raw segment and its capsule in the local encrypted vault. */
@@ -193,6 +194,36 @@ function validLedgerSkillVersions(value: unknown): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * The scope a signed release targets: `endpoint` when it names devices or workspaces,
+ * `project` when it names repository agents only, otherwise the whole `organization`.
+ */
+export function skillBundleScope(selectors: {
+  organizationAgentIds: readonly string[]; deviceIds: readonly string[]; workspaceIds: readonly string[];
+  providers?: readonly string[];
+}): SessionSkillVersion['scope'] {
+  if (selectors.deviceIds.length || selectors.workspaceIds.length) return 'endpoint';
+  return selectors.organizationAgentIds.length ? 'project' : 'organization';
+}
+
+/**
+ * The release version and scope of the active bundle the device has just verified. They are read from its
+ * signed authorization file and bound to that bundle by recomputing the bundle hash, which covers both.
+ */
+export async function verifiedActiveSkillVersion(
+  nativeSkillDirectory: string, workspaceId: string, active: { bundleId: string; bundleHash: string },
+): Promise<{ version: string; scope: SessionSkillVersion['scope'] }> {
+  const path = resolve(nativeSkillDirectory, '.dharma-managed', 'workspaces', workspaceId, 'active', 'AUTHORIZATION.json');
+  const bundle = JSON.parse(await readFile(path, 'utf8')) as SkillBundle;
+  const { signature: _signature, bundleHash: _bundleHash, ...unsigned } = bundle;
+  if (bundle.bundleId !== active.bundleId || bundle.bundleHash !== active.bundleHash
+    || calculateBundleHash(unsigned) !== active.bundleHash || typeof bundle.version !== 'string'
+    || !bundle.targetSelectors || typeof bundle.targetSelectors !== 'object') {
+    throw new Error('active_skill_version_unverified');
+  }
+  return { version: bundle.version, scope: skillBundleScope(bundle.targetSelectors) };
 }
 
 /**

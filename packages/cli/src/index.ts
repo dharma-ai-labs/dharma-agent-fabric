@@ -16,7 +16,7 @@ import {
 import { buildTrajectoryCapsule, captureContentRecord, containsDisallowedLocalPath, isCaptureContent, policyCaptureContent, redactValue, excludedToolRecords, excludedValueDigests, trajectoryCapsuleHash, trajectorySegmentSessionLink, type RedactionStats, type TrajectoryCapsule } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import { assertPolicy, loadOrganizationPolicy, verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import { agyAdapter, claudeAdapter, codexAdapter, hermesAdapter, listProviderSessionFiles, providerAdapters, providerExecutionRecords, providerLaunch, providerProcessEnvironment, sessionWorkspaceQualified, type ProviderSession } from '@dharma-ai-labs/agent-fabric-provider-adapters';
-import { assertSessionSegmentUploadAvailable, captureSessionSegments, relaySessionCaptureBlocked, relaySessionCaptureSettings, runRelaySessionCaptureTick, isDefinitiveSecretDisclosureRejection, sessionFailureDetail, sessionIdAllowed, sessionSkillVersionsAtStart, allowlistedSessionFiles, type SessionSegmentCaptureReport, type SessionSegmentStore } from './sessionSegmentCapture.js';
+import { assertSessionSegmentUploadAvailable, captureSessionSegments, relaySessionCaptureBlocked, relaySessionCaptureSettings, runRelaySessionCaptureTick, isDefinitiveSecretDisclosureRejection, sessionFailureDetail, sessionIdAllowed, sessionSkillVersionsAtStart, verifiedActiveSkillVersion, allowlistedSessionFiles, type SessionSegmentCaptureReport, type SessionSegmentStore } from './sessionSegmentCapture.js';
 import {
   AgentFabricClient, beginEnrollment, loadDeviceIdentity, loadOrCreateDeviceIdentity, normalizeHqUrl, pollEnrollment,
   assertDeviceEnrollmentAnchorAbsent, deleteActiveSkillAuthorizationAnchor, loadActiveSkillAuthorizationAnchor, loadDeviceEnrollmentAnchor, saveActiveSkillAuthorizationAnchor,
@@ -5050,9 +5050,11 @@ async function captureWorkspaceSessionSegments(input: {
     // The device names what the session started with from the bundle it verifies, never from the provider.
     sessionSkillVersions: async ({ startedAt }) => {
       const config = JSON.parse(await readFile(configPath(), 'utf8')) as DeviceConfig;
+      const nativeRoot = await nativeSkillDirectoryForWorkspace({ provider: input.provider, workspaceId });
       const active = await activeSkillAuthorization(input.provider, workspaceId,
-        String(input.workspace.repositoryAgentId || ''), config);
-      return sessionSkillVersionsAtStart(active, startedAt);
+        String(input.workspace.repositoryAgentId || ''), config, nativeRoot);
+      if (!active) return [];
+      return sessionSkillVersionsAtStart({ ...active, ...await verifiedActiveSkillVersion(nativeRoot, workspaceId, active) }, startedAt);
     },
     validate: async (capsule) => {
       const validation = await validateContract(resolve(import.meta.dirname, 'schemas'), trajectoryCapsuleSchemaId(capsule), capsule);
@@ -8127,10 +8129,6 @@ function prepareSignedTaskTrajectory(input: {
     activeSkillBundleActivatedAt: input.activeSkill.activatedAt,
     activeSkillBundleExpiresAt: input.activeSkill.expiresAt,
     activeSkillBundleVerifiedAt: input.activeSkillVerifiedAt,
-    skillVersions: [{
-      bundleId: input.activeSkill.bundleId, version: input.activeSkill.version,
-      hash: input.activeSkill.bundleHash, scope: input.activeSkill.scope,
-    }],
   });
   return { capsule, rawTurn, rawContentId, session };
 }
