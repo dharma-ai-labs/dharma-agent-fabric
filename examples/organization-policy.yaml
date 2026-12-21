@@ -28,6 +28,7 @@ tasks:
     - packages/**
     - apps/**
     - test/**
+  requireLocalConfirmationFor: []
 skills:
   automaticInstall: true
   automaticPromotionMaxRisk: R2

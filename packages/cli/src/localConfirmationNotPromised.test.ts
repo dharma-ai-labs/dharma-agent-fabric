@@ -11,8 +11,8 @@ import { materializeWorkspacePolicy } from './index.js';
 
 // No code reads tasks.requireLocalConfirmationFor in 0.2.x. A default policy that lists
 // git.push, merge or deploy there tells the reader those actions ask first, and they do not.
-// The default must not carry the promise; the schemas must accept a policy without the field,
-// keep accepting signed or local policies that still carry it, and say it is not enforced.
+// The default must list nothing; the schemas keep the field required (matching the published
+// policy type) and say it is not enforced; policies that still list actions keep loading.
 
 async function validator(name: string) {
   const schema = JSON.parse(await readFile(new URL(`./schemas/${name}.schema.json`, import.meta.url), 'utf8'));
@@ -33,14 +33,14 @@ test('the default workspace policy promises no local confirmation', async () => 
       workspace, organizationId: 'org_test', revision: 'local', dryRun: true,
     });
     const listed = (policy.tasks as { requireLocalConfirmationFor?: unknown }).requireLocalConfirmationFor;
-    assert.ok(listed === undefined || (Array.isArray(listed) && listed.length === 0),
-      `default policy still lists ${JSON.stringify(listed)}`);
+    assert.deepEqual(listed, [], `default policy lists ${JSON.stringify(listed)}`);
     const { validate } = await validator('organization-policy-v2');
     assert.equal(validate(JSON.parse(JSON.stringify(policy))), true, JSON.stringify(validate.errors));
   });
 });
 
-const tasksWithout = {
+const tasks = {
+  requireLocalConfirmationFor: [] as string[],
   defaultNetwork: 'deny', defaultGit: 'task_branch', writePaths: ['src/**'],
   allowedCommands: { test: { argv: ['npm', 'test'], timeoutSeconds: 600 } },
 };
@@ -51,7 +51,7 @@ const policies = {
       defaultMode: 'deep', registeredWorkspaceOnly: true, excludePaths: ['.env'],
       maximumCapsuleBytes: 1_000_000, maximumDailyUploadBytes: 5_000_000, maximumExpansionBytes: 65_536,
     },
-    tasks: tasksWithout,
+    tasks,
     skills: { automaticInstall: true, automaticPromotionMaxRisk: 'R2', canaryPercent: 10 },
     retention: {}, budgets: {},
   },
@@ -62,23 +62,25 @@ const policies = {
       excludePaths: ['.env'], maximumCapsuleBytes: 1_000_000, maximumDailyUploadBytes: 5_000_000,
       maximumExpansionBytes: 65_536, pseudonymizeIdentity: true,
     },
-    tasks: tasksWithout,
+    tasks,
     skills: { automaticInstall: true, automaticPromotionMaxRisk: 'R2', canaryPercent: 10 },
     retention: {}, budgets: {},
   },
 } as const;
 
 for (const [name, policy] of Object.entries(policies)) {
-  test(`${name} accepts a policy without requireLocalConfirmationFor and still accepts one with it`, async () => {
+  test(`${name} requires requireLocalConfirmationFor as an array and says it is not enforced`, async () => {
     const { schema, validate } = await validator(name);
     assert.equal(validate(structuredClone(policy)), true, JSON.stringify(validate.errors));
-    for (const listed of [[], ['git.push'], ['network.allowlisted_domains', 'git.push', 'merge', 'deploy']]) {
-      const legacy = { ...structuredClone(policy), tasks: { ...tasksWithout, requireLocalConfirmationFor: listed } };
+    for (const listed of [['git.push'], ['network.allowlisted_domains', 'git.push', 'merge', 'deploy']]) {
+      const legacy = { ...structuredClone(policy), tasks: { ...tasks, requireLocalConfirmationFor: listed } };
       assert.equal(validate(legacy), true, JSON.stringify(validate.errors));
     }
-    assert.equal(validate({ ...structuredClone(policy), tasks: { ...tasksWithout, requireLocalConfirmationFor: 'git.push' } }), false);
+    const { requireLocalConfirmationFor: _reserved, ...without } = tasks;
+    assert.equal(validate({ ...structuredClone(policy), tasks: without }), false);
+    assert.equal(validate({ ...structuredClone(policy), tasks: { ...tasks, requireLocalConfirmationFor: 'git.push' } }), false);
     const field = schema.properties.tasks.properties.requireLocalConfirmationFor;
-    assert.equal(schema.properties.tasks.required.includes('requireLocalConfirmationFor'), false);
+    assert.equal(schema.properties.tasks.required.includes('requireLocalConfirmationFor'), true);
     assert.match(String(field.description), /not enforced/i);
   });
 }
@@ -88,7 +90,7 @@ test('an existing approved policy that still lists local confirmations keeps loa
     await mkdir(join(workspace, '.dharma'));
     const path = join(workspace, '.dharma', 'approved-policy.json');
     const existing = { ...policies['organization-policy-v2'],
-      tasks: { ...tasksWithout, requireLocalConfirmationFor: ['git.push', 'merge', 'deploy'] } };
+      tasks: { ...tasks, requireLocalConfirmationFor: ['git.push', 'merge', 'deploy'] } };
     await writeFile(path, JSON.stringify(existing));
     const loaded = await loadOrganizationPolicy(path);
     assert.deepEqual(loaded.tasks, existing.tasks);
