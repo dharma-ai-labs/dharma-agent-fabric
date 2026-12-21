@@ -25,6 +25,9 @@ export async function waitForRepositoryReadiness(
     wait?: (delayMs: number) => Promise<void>;
     onProgress?: (progress: RepositoryReadinessProgress) => void;
     explainPending?: () => Promise<string | null>;
+    /** One step toward readiness after each pending observation, such as setup's own activation pass.
+     * Its failure never changes the result: the next observation decides. */
+    advance?: (observed: RepositoryReadinessObservation) => Promise<void>;
   } = {},
 ): Promise<RepositoryReadinessResult> {
   const maximumWaitMs = options.maximumWaitMs ?? 300_000;
@@ -46,6 +49,7 @@ export async function waitForRepositoryReadiness(
       const code = await options.explainPending?.().catch(() => null);
       return { ...observed, outcome: 'pending', attempts, ...(code ? { code } : {}) };
     }
+    await options.advance?.(observed).catch(() => undefined);
     options.onProgress?.({ ...observed, attempts, elapsedMs: maximumWaitMs - remaining, maximumWaitMs });
     await wait(Math.min(intervalMs, remaining));
   }

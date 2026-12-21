@@ -4094,7 +4094,18 @@ async function bootstrap(flags: Map<string, string | boolean>, hostScope?: Boots
           ready: await setupProviderSharedReady(current, provider),
           candidateId: current.repositoryPackage?.candidateId || null,
         };
-      }, { onProgress: progress => {
+      }, { advance: async observed => {
+        // The relay may make no repository progress while this setup runs, so setup runs the relay's own
+        // activation pass itself, under the same activation lock, once the package is published.
+        if (observed.state !== 'published') return;
+        await step(() => withWorkspaceSkillActivationLock(workspaceId, provider, () => withSkillPreparationTransaction({
+          home: dharmaHome(), workspaceId, provider, assertCurrent: () => {} }, async () => {
+          const prepared = await prepareSkillUpdate({ workspaceId, provider, policyPath, automatic: true });
+          if (!prepared) return;
+          const activated = await activatePreparedSkillUpdate({ prepared, workspaceId, provider, policyPath, flags: new Map() });
+          requireActiveSkillInstall(activated.status);
+        })));
+      }, onProgress: progress => {
         if (progress.attempts % 6 !== 1) return;
         process.stderr.write(`Waiting for the shared repository package to install on this device (package ${progress.state}, `
           + `${Math.round(progress.elapsedMs / 1000)} s of ${Math.round(progress.maximumWaitMs / 1000)} s).\n`);
