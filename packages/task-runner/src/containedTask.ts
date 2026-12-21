@@ -15,13 +15,17 @@ export const CONTAINED_TASK_PROTOCOL = 'contained_tasks_v1' as const;
 
 /** How long an advertised contained-task runner capability stays fresh. */
 const CAPABILITY_FRESH_MS = 60 * 60_000;
-/** Providers whose write mode has no shell of its own outside the task worktree and sandbox. */
-const CONTAINED_PROVIDERS = new Set(['codex', 'claude']);
+/**
+ * Providers held inside the task copy: Codex runs workspace-write with network off and no host hooks. Claude is not
+ * contained yet: it loads host ~/.claude settings, MCP servers and hooks, which can push or write outside the copy.
+ */
+const CONTAINED_PROVIDERS = new Set(['codex']);
 const COMMAND_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export type ContainedTaskRefusalReason =
   | 'class_capability_mismatch'
   | 'action_decision_present'
+  | 'provider_not_contained'
   | 'linux_sandbox_unavailable'
   | 'network_not_denied'
   | 'git_beyond_task_branch'
@@ -31,8 +35,8 @@ export class ContainedTaskRefusedError extends Error {
   readonly code = CONTAINED_TASK_REFUSED;
 
   constructor(readonly reason: ContainedTaskRefusalReason) {
-    super(`Contained task refused (${reason}): a contained task runs only on a Linux host with a usable command sandbox, `
-      + 'network denied, the local task branch and writes inside its own task copy.');
+    super(`Contained task refused (${reason}): a contained task runs only for Codex on a Linux host with a usable command `
+      + 'sandbox, network denied, the local task branch and writes inside its own task copy.');
     this.name = 'ContainedTaskRefusedError';
   }
 }
@@ -41,6 +45,7 @@ interface ContainedTaskShape {
   taskClass?: string;
   requiredCapabilities?: ReadonlyArray<string>;
   actionDecision?: unknown;
+  target: { provider: string };
   authority: { writePaths: string[]; network: string; git: string; allowlistedDomains?: string[] };
 }
 
@@ -62,6 +67,7 @@ export function assertContainedTaskAdmission(task: ContainedTaskShape, sandbox: 
     throw new ContainedTaskRefusedError('class_capability_mismatch');
   }
   if (task.actionDecision !== undefined) throw new ContainedTaskRefusedError('action_decision_present');
+  if (!CONTAINED_PROVIDERS.has(task.target.provider)) throw new ContainedTaskRefusedError('provider_not_contained');
   if (!sandbox?.usable || sandbox.host !== 'linux') {
     throw new ContainedTaskRefusedError('linux_sandbox_unavailable');
   }

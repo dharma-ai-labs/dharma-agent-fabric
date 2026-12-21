@@ -476,15 +476,16 @@ task carries `taskClass: "contained"` and
 `executeTask()` admits a contained task only with a usable command sandbox on
 a Linux host, and refuses it with `ContainedTaskRefusedError`
 (`contained_task_refused`, with a `reason`) before any worktree, provider
-process or command starts otherwise: on macOS, Windows or WSL2, with a network
-grant, with Git beyond the task branch, with a write under `.git`, with an
+process or command starts otherwise: for a provider other than Codex, on macOS,
+Windows or WSL2, with a network grant, with Git beyond the task branch, with a write under `.git`, with an
 action decision, or when only one half of the marking is present. The receipt
 records `taskClass: "contained"`.
 
 At workspace registration a Linux relay with a usable sandbox reports a
-`containedTaskRunner` capability for Codex and Claude: the registered command
-IDs of the workspace policy and a self-test valid for one hour. Without it HQ
-keeps sending write tasks through the decision gate.
+`containedTaskRunner` capability for Codex only: the registered command IDs of
+the workspace policy and a self-test valid for one hour. Without it HQ keeps
+sending write tasks through the decision gate. Claude is not contained: it loads
+host `~/.claude` settings, MCP servers and hooks, which can act outside the copy.
 
 ## Receipt-required tasks
 
