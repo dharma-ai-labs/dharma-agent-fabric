@@ -55,8 +55,24 @@ export type RelayAutostartState = {
   hostLifecycle?: 'registered' | 'running';
 };
 
+/** For systemctl --user only: Codex's long-lived app-server may have started without XDG_RUNTIME_DIR
+ * (su, sudo, ssh without a session, or before lingering). Supply the user's own runtime directory
+ * when it is unset and is a real directory owned by this uid with mode 0700. A set value is kept. */
+export async function systemdUserEnvironment(source: NodeJS.ProcessEnv, uid: number | undefined,
+  inspect: (path: string) => Promise<unknown> = lstat): Promise<NodeJS.ProcessEnv | undefined> {
+  if (source.XDG_RUNTIME_DIR !== undefined || uid === undefined || !Number.isSafeInteger(uid) || uid < 0) return undefined;
+  const directory = `/run/user/${uid}`;
+  try {
+    const info = await inspect(directory) as {isDirectory(): boolean; isSymbolicLink(): boolean; uid: number; mode: number};
+    if (!info.isDirectory() || info.isSymbolicLink() || info.uid !== uid || (info.mode & 0o777) !== 0o700) return undefined;
+  } catch { return undefined; }
+  return { ...source, XDG_RUNTIME_DIR: directory };
+}
+
 const defaultRunner: Runner = async (file, args) => {
-  const { stdout } = await execFileAsync(file, args, { timeout: 15_000, maxBuffer: 64 * 1024, windowsHide: true });
+  const env = file === 'systemctl' && args[0] === '--user' ? await systemdUserEnvironment(process.env, process.getuid?.()) : undefined;
+  const { stdout } = await execFileAsync(file, args, { timeout: 15_000, maxBuffer: 64 * 1024, windowsHide: true,
+    ...(env ? { env } : {}) });
   return { stdout };
 };
 

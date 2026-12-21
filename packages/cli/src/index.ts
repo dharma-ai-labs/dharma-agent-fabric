@@ -3523,7 +3523,8 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
   for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, stop);
   let host: Awaited<ReturnType<typeof openCodexBootstrapFromPortalCommand>> | undefined;
   const systemdUserFix = 'the relay needs a systemd user manager: run `loginctl enable-linger $USER` (or start Codex inside'
-    + ' a login session) and export XDG_RUNTIME_DIR=/run/user/$(id -u).';
+    + ' a login session) and export XDG_RUNTIME_DIR=/run/user/$(id -u); restart Codex fully, including its background'
+    + ' app-server, after enabling linger.';
   // The portal's fixed intent window; once it has closed, that is the cause of any later stop.
   let intent: {expiresAt: string} | undefined;
   const intentExpired = () => intent !== undefined && !(Date.now() < Date.parse(intent.expiresAt));
