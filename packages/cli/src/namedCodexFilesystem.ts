@@ -11,7 +11,8 @@ function contains(parent: string, child: string): boolean {
 // nested read cannot reopen a denied directory. Deny every other top-level entry instead.
 // Entries are listed, never followed: a symlink is denied as a path.
 async function codexHomeDenials(home: string): Promise<string[]> {
-  const denials = new Set([join(home, 'auth.json')]);
+  // Provider login and the MCP OAuth store stay denied even before they are first written.
+  const denials = new Set([join(home, 'auth.json'), join(home, '.credentials.json')]);
   let entries;
   try { entries = await readdir(home, { withFileTypes: true }); }
   catch (error) {
@@ -33,6 +34,14 @@ export async function namedCodexFilesystem(input: {
   // A child denial is already covered by its parent. Materializing both can
   // require creating a socket placeholder under a read-only denied directory.
   const codexHome = input.codexHome === undefined ? undefined : resolve(input.codexHome);
+  if (codexHome) {
+    // The workspace root is readable (and writable for work), so it must never hold the home itself.
+    const forms = async (path: string) => [resolve(path), await realpath(path).catch(() => resolve(path))];
+    const [workspaces, homes] = await Promise.all([forms(input.workspace), forms(codexHome)]);
+    if (workspaces.some(workspace => homes.some(home => contains(workspace, home) || contains(home, workspace)))) {
+      throw new Error('named_session_provider_home_scope_invalid');
+    }
+  }
   const privateRoots = [...new Set([...input.privateRoots, ...(codexHome ? await codexHomeDenials(codexHome) : [])]
     .map(root => resolve(root)))];
   const denied = privateRoots.filter(root => !privateRoots.some(parent => parent !== root && contains(parent, root)));
