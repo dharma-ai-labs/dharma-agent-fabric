@@ -433,3 +433,15 @@ test('CLI pins provider-adapters published with the Codex 0.179 profile readback
   const source = await readFile(resolve(sourceRoot, 'packages', 'cli', 'src', 'index.ts'), 'utf8');
   assert.deepEqual([...source.matchAll(/^const VERSION = '([^']+)';$/gm)].map(match => match[1]), [cli.version]);
 });
+
+test('CLI release with the Codex 0.179 provider-home sandbox profile is newer than the published 0.2.249', async () => {
+  const cli = JSON.parse(await readFile(resolve(sourceRoot, 'packages', 'cli', 'package.json'), 'utf8'));
+  // CLI 0.2.249 is on npm denying the whole Codex home, so Codex 0.179 cannot start its sandbox helper from
+  // CODEX_HOME/tmp and named-Codex setup stops at thread/start. The fix reaches users only in a new CLI version.
+  assert.ok(cli.version.localeCompare('0.2.250', undefined, {numeric: true}) >= 0,
+    `CLI ${cli.version} is already published with the whole-home deny`);
+  const source = await readFile(resolve(sourceRoot, 'packages', 'cli', 'src', 'index.ts'), 'utf8');
+  assert.deepEqual([...source.matchAll(/^const VERSION = '([^']+)';$/gm)].map(match => match[1]), [cli.version]);
+  const lock = JSON.parse(await readFile(resolve(sourceRoot, 'package-lock.json'), 'utf8'));
+  assert.equal(lock.packages['packages/cli'].version, cli.version);
+});
