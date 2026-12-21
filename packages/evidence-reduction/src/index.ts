@@ -145,6 +145,66 @@ export interface AgentEvent {
   providerModel: string | null;
 }
 
+/**
+ * One signed skill bundle the device verified as active when a session started.
+ * Reported exposure only: it never makes a capsule candidate evidence for that bundle.
+ */
+export interface SessionSkillVersion {
+  bundleId: string;
+  version: string;
+  hash: string;
+  scope: 'organization' | 'project' | 'endpoint';
+}
+
+const MAXIMUM_SESSION_SKILL_VERSIONS = 16;
+const SKILL_VERSION_KEYS = ['bundleId', 'hash', 'scope', 'version'];
+
+/** Validates a device-written skill version list and returns it in bundle id order. */
+export function sessionSkillVersions(value: unknown): SessionSkillVersion[] {
+  const invalid = () => new Error('Session skill versions are invalid.');
+  if (!Array.isArray(value) || value.length > MAXIMUM_SESSION_SKILL_VERSIONS) throw invalid();
+  const entries = value.map((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)
+      || Object.keys(item).sort().join(',') !== SKILL_VERSION_KEYS.join(',')) throw invalid();
+    const { bundleId, version, hash, scope } = item as Record<string, unknown>;
+    if (typeof bundleId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(bundleId)
+      || typeof version !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/.test(version)
+      || typeof hash !== 'string' || !/^(sha256|blake3):[A-Fa-f0-9]{32,128}$/.test(hash)
+      || !['organization', 'project', 'endpoint'].includes(String(scope))) throw invalid();
+    return { bundleId, version, hash, scope: scope as SessionSkillVersion['scope'] };
+  });
+  if (new Set(entries.map((entry) => entry.bundleId.toLowerCase())).size !== entries.length) throw invalid();
+  return entries.sort((left, right) => (left.bundleId < right.bundleId ? -1 : left.bundleId > right.bundleId ? 1 : 0));
+}
+
+/**
+ * Why a capsule's `skillVersions` is what it is, written only by a capture path that checks.
+ * Only `observed` (a non-empty list) and `none_installed` (an empty list) carry a list.
+ * `unverified`: the device could not verify the active bundle (failed check, expired, or read error). A capsule without the key comes from a path that did
+ * not check (an older CLI or a non-checking path).
+ */
+export type SessionSkillVersionsState = 'observed' | 'none_installed' | 'activated_after_start' | 'unverified';
+
+const SESSION_SKILL_VERSIONS_STATES: readonly SessionSkillVersionsState[] = [
+  'observed', 'none_installed', 'activated_after_start', 'unverified',
+];
+
+/** Checks a state and its list belong together, and returns the capsule fields for them. */
+export function sessionSkillVersionsRecord(state: unknown, versions: unknown): {
+  skillVersionsState: SessionSkillVersionsState; skillVersions?: SessionSkillVersion[];
+} {
+  const invalid = () => new Error('Session skill versions are invalid.');
+  if (!SESSION_SKILL_VERSIONS_STATES.includes(state as SessionSkillVersionsState)) throw invalid();
+  const skillVersionsState = state as SessionSkillVersionsState;
+  if (skillVersionsState === 'observed' || skillVersionsState === 'none_installed') {
+    const skillVersions = sessionSkillVersions(versions);
+    if ((skillVersionsState === 'observed') !== (skillVersions.length > 0)) throw invalid();
+    return { skillVersionsState, skillVersions };
+  }
+  if (versions !== undefined && versions !== null) throw invalid();
+  return { skillVersionsState };
+}
+
 export interface TrajectoryCapsule {
   schema: 'dharma.trajectory-capsule/v2' | 'dharma.trajectory-capsule/v3';
   trajectoryId: string;
@@ -168,6 +228,10 @@ export interface TrajectoryCapsule {
   coverage: { state: 'observed' | 'partial'; admittedSessions: number; excludedSessions: number; missingFields: string[] };
   repoState: Record<string, unknown>;
   skillState: Record<string, unknown>;
+  /** Written only by a capture path that checks; absent means the path did not check. */
+  skillVersionsState?: SessionSkillVersionsState;
+  /** Present only when `skillVersionsState` is `observed` or `none_installed`. */
+  skillVersions?: SessionSkillVersion[];
   events: AgentEvent[];
   contentIndex: Array<{ contentId: string; kind: string; bytes: number; uploaded: boolean; availableLocally: boolean; mimeType: string | null; normalizedPath: string | null }>;
   validationResults: unknown[];
@@ -1922,8 +1986,15 @@ export function buildTrajectoryCapsule(input: {
   segment?: { index: number };
   /** Digests (from `excludedValueDigests`) of values omitted from earlier capsules of the same session. */
   excludedValueDigests?: Iterable<string>;
+  /** What a checking path found about the skill bundles at session start. Omit when the path does not check: no skill keys are written. */
+  skillVersionsState?: SessionSkillVersionsState;
+  /** The signed bundles the device verified as active at session start, for `observed` (and [] for `none_installed`). */
+  skillVersions?: readonly SessionSkillVersion[] | null;
 }): TrajectoryCapsule {
   assertPolicy(input.policy);
+  if (input.skillVersionsState === undefined && input.skillVersions != null) throw new Error('Session skill versions are invalid.');
+  const skill = input.skillVersionsState === undefined ? {} : sessionSkillVersionsRecord(input.skillVersionsState,
+    input.skillVersionsState === 'none_installed' && input.skillVersions == null ? [] : input.skillVersions);
   const captureProvenance = input.captureProvenance ?? {
     sourceClass: 'provider_discovery' as const,
     collectedAt: input.createdAt ?? input.session.endedAt,
@@ -2088,6 +2159,7 @@ export function buildTrajectoryCapsule(input: {
     },
     repoState: {},
     skillState: {},
+    ...skill,
     events,
     contentIndex: [{
       contentId: input.rawContentId,
