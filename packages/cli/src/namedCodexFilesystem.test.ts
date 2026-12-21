@@ -212,9 +212,9 @@ test('provider home denies each private entry but leaves its launcher tmp reacha
       privateRoots: [join(f.root, 'device')], codexHome: home, writeRoots: [], nodeExecutable: f.node };
     const result = await namedCodexFilesystem(request);
     assert.deepEqual(result.additionalFilesystemRules, { [f.code]: 'read', [f.native]: 'read', [f.node]: 'read',
-      [join(f.root, 'device')]: 'deny', [join(home, '.credentials.json')]: 'deny', [join(home, 'auth.json')]: 'deny',
-      [join(home, 'linked')]: 'deny',
-      [join(home, 'sessions')]: 'deny', [join(home, 'state_5.sqlite')]: 'deny' });
+      [join(f.root, 'device')]: 'deny', ...Object.fromEntries(['.credentials.json', 'AGENTS.md', 'archived_sessions',
+        'auth.json', 'config.toml', 'history.jsonl', 'linked', 'log', 'sessions', 'state_5.sqlite']
+        .map(name => [join(home, name), 'deny'])) });
     assert.ok(!result.peer.includes(`${JSON.stringify(home)}=`));
     assert.ok(!result.peer.includes(`${JSON.stringify(join(home, 'tmp'))}=`));
     assert.ok(!result.peer.includes(JSON.stringify(join(f.root, 'outside'))));

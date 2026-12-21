@@ -11,12 +11,13 @@ function contains(parent: string, child: string): boolean {
 // nested read cannot reopen a denied directory. Deny every other top-level entry instead.
 // Entries are listed, never followed: a symlink is denied as a path.
 async function codexHomeDenials(home: string): Promise<string[]> {
-  // Provider login and the MCP OAuth store stay denied even before they are first written.
-  const denials = new Set([join(home, 'auth.json'), join(home, '.credentials.json')]);
+  // Credentials and state Codex may create after the profile is built stay denied by path.
+  const denials = new Set(['auth.json', '.credentials.json', 'sessions', 'archived_sessions', 'history.jsonl', 'log',
+    'config.toml', 'AGENTS.md'].map(name => join(home, name)));
   let entries;
   try { entries = await readdir(home, { withFileTypes: true }); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [...denials];
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [...denials].sort();
     throw error;
   }
   for (const entry of entries) {
