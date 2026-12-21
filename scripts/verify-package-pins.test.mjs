@@ -457,3 +457,15 @@ test('CLI release with the Linux secure-store preflight and Codex 0.179 tool-cal
   const lock = JSON.parse(await readFile(resolve(sourceRoot, 'package-lock.json'), 'utf8'));
   assert.equal(lock.packages['packages/cli'].version, cli.version);
 });
+
+test('CLI release with the setup intent-expiry code and setup-side activation is newer than the published 0.2.251', async () => {
+  const cli = JSON.parse(await readFile(resolve(sourceRoot, 'packages', 'cli', 'package.json'), 'utf8'));
+  // CLI 0.2.251 is on npm reporting an expired setup prompt as an unconfirmed readiness, and its setup waits on the
+  // background relay to install an offered package. The fixes reach users only in a new CLI version.
+  assert.ok(cli.version.localeCompare('0.2.252', undefined, {numeric: true}) >= 0,
+    `CLI ${cli.version} is already published without the setup expiry and activation fixes`);
+  const source = await readFile(resolve(sourceRoot, 'packages', 'cli', 'src', 'index.ts'), 'utf8');
+  assert.deepEqual([...source.matchAll(/^const VERSION = '([^']+)';$/gm)].map(match => match[1]), [cli.version]);
+  const lock = JSON.parse(await readFile(resolve(sourceRoot, 'package-lock.json'), 'utf8'));
+  assert.equal(lock.packages['packages/cli'].version, cli.version);
+});
