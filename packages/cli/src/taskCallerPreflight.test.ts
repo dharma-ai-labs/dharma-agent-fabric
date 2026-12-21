@@ -366,8 +366,10 @@ test('a polled task with registered commands and a network grant is refused with
 // A contained task (dispatched without an action decision) runs only on a Linux host with a usable
 // sandbox. The relay probes for it even when it names no command, and refuses it otherwise with one
 // terminal failed preflight event before any policy sync, lock, started event or execution.
+// Contained tasks are Codex only: Claude loads host ~/.claude settings, MCP servers and hooks.
 const markContained = (task: ReturnType<typeof fixture>['task']) => {
   Object.assign(task, { taskClass: 'contained', requiredCapabilities: ['contained_task_linux_v1'] });
+  Object.assign(task.target, { provider: 'codex' });
   (task.authority.writePaths as string[]).push('src/**');
   Object.assign(task.authority, { git: 'task_branch' });
 };
@@ -396,6 +398,18 @@ test('a polled contained task with a network grant is refused without a probe', 
   assert.deepEqual({ ...result }, { ok: false, taskId: f.task.taskId, code: taskRunner.CONTAINED_TASK_REFUSED,
     reason: 'linux_sandbox_unavailable' });
   assert.deepEqual(f.calls, ['poll', 'registry', 'event:failed']);
+});
+
+test('a polled contained task for Claude is refused before it runs', async () => {
+  const f = fixture(); markContained(f.task);
+  Object.assign(f.task.target, { provider: 'claude' });
+  f.setSandbox(USABLE_SANDBOX);
+  const { executed } = registeredCommandPorts(f);
+  const result = await (await taskCaller(f.dependencies))(f.fabric, 30);
+  assert.deepEqual({ ...result }, { ok: false, taskId: f.task.taskId, code: taskRunner.CONTAINED_TASK_REFUSED,
+    reason: 'provider_not_contained' });
+  assert.deepEqual(f.events.map(event => event.event), ['failed']);
+  assert.deepEqual(executed, []);
 });
 
 test('an admitted contained task without commands reaches the runner with the probed sandbox', async () => {
