@@ -3522,6 +3522,13 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
   const controller = new AbortController(), stop = () => controller.abort();
   for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, stop);
   let host: Awaited<ReturnType<typeof openCodexBootstrapFromPortalCommand>> | undefined;
+  // The portal's fixed intent window; once it has closed, that is the cause of any later stop.
+  let intent: {expiresAt: string} | undefined;
+  const intentExpired = () => intent !== undefined && !(Date.now() < Date.parse(intent.expiresAt));
+  const expiredResult = (error?: unknown) => ({ok: false, stage: 'setup_host_unconfirmed', code: 'codex_setup_intent_expired',
+    fix: 'The setup prompt expired before setup finished; paste a fresh setup prompt and approve promptly.',
+    requiresSupportedRecovery: true, diagnostics: [...(host?.diagnostics ?? []).slice(0, 15),
+      classifyCodexSetupFailure(new Error('codex_setup_intent_expired', {cause: error}), 'bootstrap')]});
   try {
     const origin = normalizeHqUrl(required(flags, 'portal-url'));
     const organizationId = required(flags, 'organization-id'), setupReference = required(flags, 'setup-reference');
@@ -3537,6 +3544,7 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
       ...(portalMode ? {portalContextSha256: String(flags.get('portal-context-sha256')),
         portalPromptSha256: String(flags.get('portal-prompt-sha256'))} : {initialUserPrompt: inputPrompt})});
     const prompt = prepared.initialUserPrompt;
+    intent = prepared.intent;
     if (flags.has('dry-run')) return {ok: true, stage: 'setup_host_plan', effects: false,
       enrollmentChanged: false, requiresHostExecutionAdmission: true, requiresRecipientApproval: true,
       promptSha256: prepared.promptSha256, initialUserPromptSha256: prepared.initialUserPromptSha256,
@@ -3609,6 +3617,7 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
       const completed = host.verifiedCompletion;
       if (!completed || completed.operationId !== prepared.intent.operationId
         || completed.setupReference !== setupReference || !UUID_PATTERN.test(completed.readinessReceiptId)) {
+        if (intentExpired()) return expiredResult();
         return {ok: false, stage: 'setup_host_unconfirmed', code: 'codex_setup_ingress_readiness_unconfirmed',
           nativeThreadId: host.threadId, nativeTurnId: host.turnId, diagnostics: host.diagnostics};
       }
@@ -3644,11 +3653,12 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
       reservedProviderCostCents: cents, actualUsd: null, liability: 'UNSETTLED_NOT_RELEASED',
       hardInvoiceCapProven: false}};
   } catch (error) {
+    if (intentExpired()) return expiredResult(error);
     const known = new Set(['codex_setup_ingress_options_invalid', 'codex_setup_public_input_unavailable',
       'codex_setup_public_prompt_invalid', 'codex_setup_portal_preparation_unavailable',
       'codex_setup_ingress_context_unqualified', 'codex_setup_owned_start_unqualified',
       'codex_setup_owned_close_unconfirmed', 'codex_setup_owned_completion_unconfirmed',
-      'codex_setup_owned_connection_unqualified', 'named_session_os_transport_invalid']);
+      'codex_setup_owned_connection_unqualified', 'named_session_os_transport_invalid', 'codex_setup_intent_expired']);
     const code = error instanceof Error && known.has(error.message) ? error.message : 'codex_setup_ingress_unconfirmed';
     return {ok: false, stage: 'setup_host_unconfirmed', code,
       ...(code === 'named_session_os_transport_invalid' ? {fix: 'Start Codex with a unix:path session bus (DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus).'} : {}),
