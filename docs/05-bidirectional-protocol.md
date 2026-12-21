@@ -10,13 +10,23 @@ a separate 4.5 MB hard ceiling to account for signed request metadata and JSON
 escaping. Larger raw evidence and artifacts never traverse the control channel
 and require the pre-authorized HTTPS upload flow.
 
-A capsule may carry `skillVersions`: the signed skill bundles
-(`bundleId`, `version`, `hash`, `scope`) the device verified as active when the
-session started. Segment capture reads it once, at the session's first segment,
-and every segment of that session repeats it, so a rollback shows up in the next
-session as the older version. The field is absent when the device could not
-attest it (for example, the active bundle was activated after the session
-started) and empty when no bundle was active. It is reported exposure only; it
+Every capsule the device builds states `skillVersionsState`, next to the
+`skillVersions` list of the signed skill bundles (`bundleId`, `version`, `hash`,
+`scope`) the device verified as active when the session started:
+
+- `observed`: the list names them.
+- `none_installed`: no bundle was active; the list is empty.
+- `activated_after_start`: the active bundle was activated after the session
+  started, so the session may have run with another one. No list.
+- `unverified`: the active bundle failed its hash or signature check. No list.
+- `unsupported_path`: this capture path does not check (for example plan mode,
+  signed task capsules, or a session an older CLI started). No list.
+
+Segment capture reads the active bundle again at every segment, for the
+session's start. Once a segment finds it was activated after the start, that
+segment and the rest of the session say `activated_after_start`; an
+`unverified` check marks only its own segment. A rollback therefore shows up in
+the next session as the older version. The list is reported exposure only; it
 does not make the capsule candidate evidence for that bundle.
 
 ```text

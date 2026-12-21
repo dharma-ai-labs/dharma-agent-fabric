@@ -177,6 +177,33 @@ export function sessionSkillVersions(value: unknown): SessionSkillVersion[] {
   return entries.sort((left, right) => (left.bundleId < right.bundleId ? -1 : left.bundleId > right.bundleId ? 1 : 0));
 }
 
+/**
+ * Why a capsule's `skillVersions` is what it is. Only `observed` (a non-empty list) and
+ * `none_installed` (an empty list) carry a list; the field is never left out silently.
+ */
+export type SessionSkillVersionsState =
+  | 'observed' | 'none_installed' | 'activated_after_start' | 'unverified' | 'unsupported_path';
+
+const SESSION_SKILL_VERSIONS_STATES: readonly SessionSkillVersionsState[] = [
+  'observed', 'none_installed', 'activated_after_start', 'unverified', 'unsupported_path',
+];
+
+/** Checks a state and its list belong together, and returns the capsule fields for them. */
+export function sessionSkillVersionsRecord(state: unknown, versions: unknown): {
+  skillVersionsState: SessionSkillVersionsState; skillVersions?: SessionSkillVersion[];
+} {
+  const invalid = () => new Error('Session skill versions are invalid.');
+  if (!SESSION_SKILL_VERSIONS_STATES.includes(state as SessionSkillVersionsState)) throw invalid();
+  const skillVersionsState = state as SessionSkillVersionsState;
+  if (skillVersionsState === 'observed' || skillVersionsState === 'none_installed') {
+    const skillVersions = sessionSkillVersions(versions);
+    if ((skillVersionsState === 'observed') !== (skillVersions.length > 0)) throw invalid();
+    return { skillVersionsState, skillVersions };
+  }
+  if (versions !== undefined && versions !== null) throw invalid();
+  return { skillVersionsState };
+}
+
 export interface TrajectoryCapsule {
   schema: 'dharma.trajectory-capsule/v2' | 'dharma.trajectory-capsule/v3';
   trajectoryId: string;
@@ -200,7 +227,9 @@ export interface TrajectoryCapsule {
   coverage: { state: 'observed' | 'partial'; admittedSessions: number; excludedSessions: number; missingFields: string[] };
   repoState: Record<string, unknown>;
   skillState: Record<string, unknown>;
-  /** Present only when the device attested the bundles active at session start. */
+  /** Optional only for capsules written before it existed; the builder always writes it. */
+  skillVersionsState?: SessionSkillVersionsState;
+  /** Present only when `skillVersionsState` is `observed` or `none_installed`. */
   skillVersions?: SessionSkillVersion[];
   events: AgentEvent[];
   contentIndex: Array<{ contentId: string; kind: string; bytes: number; uploaded: boolean; availableLocally: boolean; mimeType: string | null; normalizedPath: string | null }>;
@@ -1956,11 +1985,14 @@ export function buildTrajectoryCapsule(input: {
   segment?: { index: number };
   /** Digests (from `excludedValueDigests`) of values omitted from earlier capsules of the same session. */
   excludedValueDigests?: Iterable<string>;
-  /** The signed bundles the device verified as active at session start; omit when it did not check. */
+  /** What the device found about the skill bundles at session start; `unsupported_path` when it did not check. */
+  skillVersionsState?: SessionSkillVersionsState;
+  /** The signed bundles the device verified as active at session start, for `observed` (and [] for `none_installed`). */
   skillVersions?: readonly SessionSkillVersion[] | null;
 }): TrajectoryCapsule {
   assertPolicy(input.policy);
-  const skillVersions = input.skillVersions == null ? null : sessionSkillVersions(input.skillVersions);
+  const skill = sessionSkillVersionsRecord(input.skillVersionsState ?? 'unsupported_path',
+    input.skillVersionsState === 'none_installed' && input.skillVersions == null ? [] : input.skillVersions);
   const captureProvenance = input.captureProvenance ?? {
     sourceClass: 'provider_discovery' as const,
     collectedAt: input.createdAt ?? input.session.endedAt,
@@ -2125,7 +2157,7 @@ export function buildTrajectoryCapsule(input: {
     },
     repoState: {},
     skillState: {},
-    ...(skillVersions ? { skillVersions } : {}),
+    ...skill,
     events,
     contentIndex: [{
       contentId: input.rawContentId,

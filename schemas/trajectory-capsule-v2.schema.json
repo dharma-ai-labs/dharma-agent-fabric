@@ -25,6 +25,7 @@
     "capsuleHash",
     "createdAt"
   ],
+  "dependentRequired": {"skillVersions": ["skillVersionsState"]},
   "properties": {
     "schema": {
       "const": "dharma.trajectory-capsule/v2"
@@ -167,8 +168,12 @@
     "skillState": {
       "type": "object"
     },
+    "skillVersionsState": {
+      "description": "Why skillVersions is what it is. observed: the list names the verified active bundles. none_installed: no bundle was active and the list is empty. activated_after_start: the active bundle was activated after the session started, here or at an earlier segment, so the session may have run with another one. unverified: the active bundle failed its hash or signature check. unsupported_path: this capture path does not check. Only observed and none_installed carry a list.",
+      "enum": ["observed", "none_installed", "activated_after_start", "unverified", "unsupported_path"]
+    },
     "skillVersions": {
-      "description": "Written by the device from the signed skill bundles it verified as active when the session started. Absent: the device did not or could not attest it. Empty: no bundle was active. Reported exposure only, not candidate-evidence attribution.",
+      "description": "Written by the device from the signed skill bundles it verified as active when the session started, next to skillVersionsState. Reported exposure only, not candidate-evidence attribution.",
       "type": "array",
       "maxItems": 16,
       "items": {

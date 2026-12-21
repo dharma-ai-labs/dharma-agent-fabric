@@ -5053,7 +5053,7 @@ async function captureWorkspaceSessionSegments(input: {
       const nativeRoot = await nativeSkillDirectoryForWorkspace({ provider: input.provider, workspaceId });
       const active = await activeSkillAuthorization(input.provider, workspaceId,
         String(input.workspace.repositoryAgentId || ''), config, nativeRoot);
-      if (!active) return [];
+      if (!active) return sessionSkillVersionsAtStart(null, startedAt);
       return sessionSkillVersionsAtStart({ ...active, ...await verifiedActiveSkillVersion(nativeRoot, workspaceId, active) }, startedAt);
     },
     validate: async (capsule) => {

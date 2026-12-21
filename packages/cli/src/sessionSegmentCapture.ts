@@ -6,8 +6,9 @@ import {
   TRAJECTORY_SEGMENT_TOO_LARGE,
   buildTrajectoryCapsule,
   excludedValueDigests,
-  sessionSkillVersions,
+  sessionSkillVersionsRecord,
   type SessionSkillVersion,
+  type SessionSkillVersionsState,
   type TrajectoryCapsule,
 } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import type { OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
@@ -64,7 +65,7 @@ export interface SessionSegmentCaptureInput {
    * Asked once per session, at its first segment; every segment of the session then carries the answer.
    * Null, or a failure: the device cannot say, and the session's segments carry no versions.
    */
-  sessionSkillVersions?: (session: { startedAt: string }) => Promise<SessionSkillVersion[] | null>;
+  sessionSkillVersions?: (session: { startedAt: string }) => Promise<SessionSkillState>;
   validate?: (capsule: TrajectoryCapsule) => Promise<void>;
 }
 
@@ -109,10 +110,18 @@ interface SegmentLedger {
   /** Set when values were collected for an older ledger, until the first segment after it is checked. */
   acceptEarlierHead?: boolean;
   /**
-   * The skill versions read at the session's first segment. Null: the device could not attest them.
-   * Absent: not read (a ledger an older CLI started is never stamped later).
+   * When the session's skill bundles are tracked: its start, set at the first segment a store
+   * records. Absent: not tracked (a ledger an older CLI started is never stamped later).
    */
-  skillVersions?: SessionSkillVersion[] | null;
+  skillSessionStartedAt?: string;
+  /** Set once a segment found the active bundle activated after the session start; the rest say so too. */
+  skillActivatedAfterStart?: true;
+}
+
+/** What the device found about the skill bundles a session started with. */
+export interface SessionSkillState {
+  state: Exclude<SessionSkillVersionsState, 'unverified' | 'unsupported_path'>;
+  versions?: SessionSkillVersion[];
 }
 
 const MAXIMUM_EXCLUDED_VALUE_DIGESTS = 20_000;
@@ -180,20 +189,12 @@ async function readLedger(path: string, expected: Pick<SegmentLedger, 'workspace
       || value.excludedValueDigests.length > MAXIMUM_EXCLUDED_VALUE_DIGESTS
       || value.excludedValueDigests.some((digest) => typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest))))
     || (value.acceptEarlierHead !== undefined && value.acceptEarlierHead !== true)
-    || !validLedgerSkillVersions(value.skillVersions)) {
+    || (value.skillSessionStartedAt !== undefined && (typeof value.skillSessionStartedAt !== 'string'
+      || !Number.isFinite(Date.parse(value.skillSessionStartedAt))))
+    || (value.skillActivatedAfterStart !== undefined && value.skillActivatedAfterStart !== true)) {
     throw new Error('session_segment_ledger_invalid');
   }
   return value;
-}
-
-function validLedgerSkillVersions(value: unknown): boolean {
-  if (value === undefined || value === null) return true;
-  try {
-    sessionSkillVersions(value);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -228,18 +229,20 @@ export async function verifiedActiveSkillVersion(
 
 /**
  * What a session that started at `startedAt` ran with, from the device's verified active bundle:
- * none when no bundle is installed, and unknown (null) when the active bundle was activated after
- * the session started, since the session may have loaded an earlier one.
+ * `none_installed` when no bundle is active, and `activated_after_start` when the active bundle was
+ * activated after the session started, since the session may have loaded an earlier one.
+ * Throws when a date cannot be read, so the caller records `unverified`.
  */
 export function sessionSkillVersionsAtStart(
   active: { bundleId: string; bundleHash: string; version: string; scope: SessionSkillVersion['scope']; activatedAt: string } | null,
   startedAt: string,
-): SessionSkillVersion[] | null {
-  if (!active) return [];
+): SessionSkillState {
+  if (!active) return { state: 'none_installed', versions: [] };
   const activated = Date.parse(active.activatedAt);
   const started = Date.parse(startedAt);
-  if (!Number.isFinite(activated) || !Number.isFinite(started) || activated > started) return null;
-  return [{ bundleId: active.bundleId, version: active.version, hash: active.bundleHash, scope: active.scope }];
+  if (!Number.isFinite(activated) || !Number.isFinite(started)) throw new Error('active_skill_version_unverified');
+  if (activated > started) return { state: 'activated_after_start' };
+  return { state: 'observed', versions: [{ bundleId: active.bundleId, version: active.version, hash: active.bundleHash, scope: active.scope }] };
 }
 
 function validResume(resume: unknown, nextOffset: number): boolean {
@@ -473,6 +476,8 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
       }
     }
 
+    // Sizing builds capsules too; it uses the state of the last segment, and the slack covers the difference.
+    let skill: ReturnType<typeof sessionSkillVersionsRecord> = { skillVersionsState: 'unsupported_path' };
     const build = (units: Unit[], index: number) => {
       const records = units.flatMap((unit) => unit.records);
       const coverage = units.every((unit) => unit.coverage === 'observed') ? 'observed' as const : 'partial' as const;
@@ -490,7 +495,7 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
           excludedValueDigests: ledger.excludedValueDigests ?? [],
           captureProvenance: { sourceClass: input.sourceClass ?? 'provider_discovery', collectedAt: range.endedAt, taskReceiptHash: null },
           segment: { index },
-          skillVersions: ledger.skillVersions ?? null,
+          skillVersionsState: skill.skillVersionsState, skillVersions: skill.skillVersions ?? null,
         });
         return { capsule, raw, rawContentId, bytes: Buffer.byteLength(canonicalize(capsule)) };
       } catch (error) {
@@ -523,23 +528,34 @@ export async function captureSessionSegments(input: SessionSegmentCaptureInput):
     const overflows = (units: Sized[], next: Sized) => estimate([...units, next]) > maximumBytes
       || next.endOffset - units[0]!.startOffset > MAXIMUM_SEGMENT_SOURCE_BYTES;
 
-    const emit = async (units: Unit[]): Promise<void> => {
-      // The session's first segment reads what it started with; later segments repeat it.
-      if (ledger.nextIndex === 0 && ledger.skillVersions === undefined && input.sessionSkillVersions) {
-        const { startedAt } = recordTimeRange(units.flatMap((unit) => unit.records), ledger.previousEnd, source.mtime);
-        try {
-          const versions = await input.sessionSkillVersions({ startedAt });
-          ledger.skillVersions = versions === null ? null : sessionSkillVersions(versions);
-        } catch {
-          // Unknown: this session's segments carry no versions. Never a reason to stop capture.
-        }
+    // Each segment reads the active bundle again, for the session start. Only a run that records
+    // segments reads it: plan mode never does, and a session an older CLI started stays untracked.
+    const segmentSkill = async (units: Unit[]): Promise<ReturnType<typeof sessionSkillVersionsRecord>> => {
+      if (!input.store || !input.sessionSkillVersions) return { skillVersionsState: 'unsupported_path' };
+      if (ledger.skillSessionStartedAt === undefined) {
+        if (ledger.nextIndex !== 0) return { skillVersionsState: 'unsupported_path' };
+        ledger.skillSessionStartedAt = recordTimeRange(units.flatMap((unit) => unit.records), ledger.previousEnd, source.mtime).startedAt;
       }
+      if (ledger.skillActivatedAfterStart) return { skillVersionsState: 'activated_after_start' };
+      try {
+        const found = await input.sessionSkillVersions({ startedAt: ledger.skillSessionStartedAt });
+        const record = sessionSkillVersionsRecord(found.state, found.versions);
+        if (record.skillVersionsState === 'activated_after_start') ledger.skillActivatedAfterStart = true;
+        return record;
+      } catch {
+        // A failed check marks this segment only, and is never a reason to stop capture.
+        return { skillVersionsState: 'unverified' };
+      }
+    };
+    const emit = async (units: Unit[]): Promise<void> => {
+      skill = await segmentSkill(units);
       let built = build(units, ledger.nextIndex);
       while (!built && units.length > 1) {
         // The estimate is conservative; this only guards against a wrong bound.
         const last = units.pop()!;
         await emit(units);
         units = [last];
+        skill = await segmentSkill(units);
         built = build(units, ledger.nextIndex);
       }
       if (!built) throw new StopSession('record_exceeds_capsule_limit');
