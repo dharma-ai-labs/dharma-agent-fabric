@@ -64,6 +64,10 @@ async function compile(context: Record<string, unknown>, lifted: string[]) {
     {timeout: 1000, contextCodeGeneration: {strings: false, wasm: false}}) as Compiled;
 }
 
+// A process leaves 100 ms after each signing control hold before its own next one. A check for a control that is really
+// held waits longer than that, so the gap does not look like a hold.
+const HELD_CHECK_MS = 1_000;
+
 async function fixture(t: {after(fn: () => Promise<void>): void}, turns: Turn[], overrides: Record<string, unknown> = {}, lifted: string[] = []) {
   const root = await fs.realpath(await fs.mkdtemp(resolve(tmpdir(), 'dharma-policy-sync-race-')));
   t.after(() => fs.rm(root, {recursive: true, force: true}));
@@ -77,11 +81,11 @@ async function fixture(t: {after(fn: () => Promise<void>): void}, turns: Turn[],
   const config = {hqUrl: 'https://www.dharma-ai.io', organizationId: ORGANIZATION, deviceId: randomUUID()};
   const signing = <T>(work: () => Promise<T>, timeoutMs?: number) =>
     withDeviceSigningControl({config, ...(timeoutMs ? {timeoutMs} : {})}, work);
-  // The real primitive has no contention hook, so a short first attempt reports it.
+  // The real primitive has no contention hook, so a bounded first attempt reports it.
   const signingWithContention = async <T>(input: Parameters<typeof withDeviceSigningControl>[0], work: () => Promise<T>) => {
     let entered = false;
     const run = () => {entered = true; return work();};
-    try {return await withClientSigningControl({...input, timeoutMs: 50}, run);}
+    try {return await withClientSigningControl({...input, timeoutMs: HELD_CHECK_MS}, run);}
     catch (error) {
       if (entered || (error as Error).message !== 'connection_anchor_busy') throw error;
       hooks.contended?.('device signing control');
@@ -363,7 +367,7 @@ for (const side of ['sync', 'refresh'] as const) {
     const relay = f[side]();
     await probing.promise;
     const held = {refresh: await fs.lstat(`${f.statePath}.refresh.lock`).then(() => 'held', () => 'free'),
-      signing: await f.signing(async () => 'free', 50).catch((error: Error) => error.message)};
+      signing: await f.signing(async () => 'free', HELD_CHECK_MS).catch((error: Error) => error.message)};
     checked.resolve();
     await relay;
     assert.deepEqual(held, {refresh: 'free', signing: 'free'});
@@ -380,7 +384,7 @@ for (const side of ['sync', 'refresh'] as const) {
     const relay = f[side]();
     await reading.promise;
     const held = {refresh: await fs.lstat(`${f.statePath}.refresh.lock`).then(() => 'held', () => 'free'),
-      signing: await f.signing(async () => 'free', 50).catch((error: Error) => error.message)};
+      signing: await f.signing(async () => 'free', HELD_CHECK_MS).catch((error: Error) => error.message)};
     checked.resolve();
     await relay;
     assert.deepEqual(held, {refresh: 'free', signing: 'free'});
