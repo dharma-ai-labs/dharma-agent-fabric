@@ -516,3 +516,30 @@ test('CLI release that lets setup sign beside a busy relay ships with the relay 
   assert.equal(lock.packages['packages/cli'].dependencies['@dharma-ai-labs/agent-fabric-relay-client'], client.version);
   assert.equal(lock.packages['packages/relay-client'].version, client.version);
 });
+
+test('CLI release that keeps connectors out of Codex runs and gives setup 45 minutes ships every package that carries the changes', async () => {
+  const read = async (...path) => JSON.parse(await readFile(resolve(sourceRoot, ...path), 'utf8'));
+  const cli = await read('packages', 'cli', 'package.json');
+  const lock = await read('package-lock.json');
+  const atLeast = (version, floor) => version.localeCompare(floor, undefined, {numeric: true}) >= 0;
+  // The versions just below these are on npm: tasks there start Codex with the account's connectors, write tasks are not
+  // told about their copy, and setup must finish within 15 minutes. Evidence-reduction moves because it pins provider-adapters.
+  for (const [name, floor] of [['provider-adapters', '0.1.52'], ['task-runner', '0.1.57'], ['relay-client', '0.2.46'],
+    ['local-vault', '0.1.55'], ['evidence-reduction', '0.2.56']]) {
+    const manifest = await read('packages', name, 'package.json');
+    assert.ok(atLeast(manifest.version, floor), `${name} ${manifest.version} is already published without the changes`);
+    assert.equal(cli.dependencies[`@dharma-ai-labs/agent-fabric-${name}`], manifest.version);
+    assert.equal(lock.packages[`packages/${name}`].version, manifest.version);
+    assert.equal(lock.packages['packages/cli'].dependencies[`@dharma-ai-labs/agent-fabric-${name}`], manifest.version);
+  }
+  const provider = await read('packages', 'provider-adapters', 'package.json');
+  for (const name of ['task-runner', 'evidence-reduction']) {
+    const manifest = await read('packages', name, 'package.json');
+    assert.equal(manifest.dependencies['@dharma-ai-labs/agent-fabric-provider-adapters'], provider.version);
+    assert.equal(lock.packages[`packages/${name}`].dependencies['@dharma-ai-labs/agent-fabric-provider-adapters'], provider.version);
+  }
+  assert.ok(atLeast(cli.version, '0.2.256'), `CLI ${cli.version} is already published without the changes`);
+  const source = await readFile(resolve(sourceRoot, 'packages', 'cli', 'src', 'index.ts'), 'utf8');
+  assert.deepEqual([...source.matchAll(/^const VERSION = '([^']+)';$/gm)].map(match => match[1]), [cli.version]);
+  assert.equal(lock.packages['packages/cli'].version, cli.version);
+});
