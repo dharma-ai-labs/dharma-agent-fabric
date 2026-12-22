@@ -147,6 +147,10 @@ test('a receipt counts the files the task changed, and shows zero when nothing c
     } });
   assert.equal(edited.status, 'completed');
   assert.equal(Reflect.get(edited, 'changedFileCount'), 2);
+  await f.receiptStore.put(edited);
+  for (const changedFileCount of [-1, 1.5, '2', null]) {
+    await assert.rejects(f.receiptStore.put({ ...edited, changedFileCount } as unknown as typeof edited), /Task receipt is invalid/);
+  }
 });
 
 for (const [name, sandbox, overrides, reason] of [
