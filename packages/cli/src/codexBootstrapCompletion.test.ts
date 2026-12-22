@@ -513,6 +513,23 @@ test('actual CLI producer denies process reuse and policy withdrawal during read
   await assert.rejects(f.observe(f.prepared, f.providerVault, 'no_eligible_history'), /scope_unavailable/);
 });
 
+test('a failed second verification reports its cause once and leaves the first proof to the execution report', async t => {
+  const f = await fixture(t), failures: Readonly<CodexSetupFailureDiagnostic>[] = [];
+  let input: Parameters<typeof createCodexSetupReadinessOwner>[0] | undefined;
+  const compose = await declaration('createCodexBootstrapCompletionOwner', {...f.dependencies, reportCodexSetupFailure,
+    runCodexBootstrapHostScope, assertCodexSetupExecutionLease, withCodexSetupSessionSender, bootstrapFromCodexSetupScope: async () => ({}),
+    createCodexSetupReadinessOwner: (value: typeof input) => {input = value; return {record: async () => {}, verify: async () => false};},
+    observeCodexBootstrapRuntime: async () => {throw new Error('setup_runtime_poll_unconfirmed');},
+  }) as (scope: typeof f.prepared.scope, vault: unknown, observe: (failure: Readonly<CodexSetupFailureDiagnostic>) => void) => Promise<unknown>;
+  await compose(f.prepared.scope, f.vault, failure => {failures.push(failure);});
+  await assert.rejects(input!.observe(f.prepared.intent, f.prepared.scope, undefined, hash), /first_learning_unconfirmed/);
+  assert.deepEqual(failures, []);
+  const retained = {firstLearning: 'no_eligible_history'} as LocalCodexSetupReadiness;
+  await assert.rejects(input!.observe(f.prepared.intent, f.prepared.scope, retained, hash), /poll_unconfirmed/);
+  assert.deepEqual(failures, [{schema: 'dharma.codex-setup-failure-diagnostic/v1', stage: 'completion',
+    category: 'setup_runtime_poll_unconfirmed'}]);
+});
+
 test('actual completion composition denies copied leases and retains the incomplete-execution guard', async t => {
   const f = await fixture(t); let executions = 0;
   const compose = await declaration('createCodexBootstrapCompletionOwner', {...f.dependencies,
