@@ -153,5 +153,5 @@ test('the setup package upload reads the source again and refuses a repository c
   } finally {f.prepared.scope.close();}
   const source = await readFile(new URL('../src/index.ts', import.meta.url), 'utf8');
   const onboard = source.slice(source.indexOf('async function onboard('), source.indexOf('async function evidenceSync('));
-  assert.match(onboard, /await assertSetupUploadSource\(workspace, repositoryIdentity\.fingerprint, repositoryKey\);\s+return await synchronizeRepositoryCandidate\(/);
+  assert.match(onboard, /if \(submitPackage\) await staged\('package_publication', async \(\) => assertSetupUploadSource\(workspace, repositoryIdentity\.fingerprint, repositoryKey\)\);\s+const candidate:/);
 });
