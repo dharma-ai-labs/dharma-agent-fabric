@@ -23,6 +23,36 @@ dharma sessions <subcommand>
 dharma diagnostics <subcommand>
 ```
 
+## Read-Only Named Sessions
+
+A named session starts read-only when the approved policy has no top-level write
+folder. A nested path such as `docs/guide/**` does not count. The session answers
+peer questions and reports readiness. `sessions work` is refused with
+`named_session_workspace_write_not_authorized`. The setup result (under
+`namedSession`), `sessions status` and `sessions readiness` then add `writeAccess`
+with state `read_only`, a fixed reason and a plain message. A session that started
+with a write folder does not report this field. Without `--apply`, `sessions start`
+reports the planned `localWork` as `workspace_write` or `read_only`, or as
+`unconfirmed` when the approved policy cannot be read.
+
+The write folders are fixed when the session starts. A folder approved later has no
+effect until the next start. If a started write folder is removed from the policy,
+new work is refused at once, but the session keeps running and does not report
+`writeAccess`. A turn that is already running is not stopped. At its next start,
+the session is read-only if no top-level folder remains. The session also stops if
+its 30-day binding is within 24 hours of expiry, because it cannot be renewed
+without the folders it started with. The relay supervisor checks about every
+10 seconds and then starts it again.
+
+The replies are defined by `schemas/named-session-status.schema.json` and
+`schemas/named-session-readiness.schema.json`. `writeAccess` is an optional field of
+both v1 contracts. A CLI from before this field refuses a read-only session's
+readiness reply with `named_session_readiness_scope_mismatch`. It does not treat the
+session as ready or writable. Use the CLI version that started the session.
+
+The session's local `health.json` holds the same fields as the status reply, plus
+`pid` and `observedAt`. It is defined by `schemas/named-session-health.schema.json`.
+
 ## Named Session Maintenance
 
 Source-candidate commands require a capable client and running service; they are

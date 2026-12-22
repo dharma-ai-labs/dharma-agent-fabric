@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.dharma-ai.io/named-session-health/v1",
+  "title": "Local named-session health file",
+  "description": "Bounded local observation written by the session owner: the status fields with the process and time of the write.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["ok", "schema", "name", "bindingId", "sessionId", "organizationId", "repositoryBindingId", "workspaceId", "endpointId", "membershipId", "deviceId", "provider", "state", "budget", "queued", "admission", "lastObservation", "lastWork", "pid", "observedAt"],
+  "properties": {
+    "ok": {"$ref": "https://schemas.dharma-ai.io/named-session-status/v1#/properties/ok"},
+    "schema": {"const": "dharma.named-session-health/v1"},
+    "name": {"$ref": "https://schemas.dharma-ai.io/named-session-status/v1#/properties/name"},
+    "bindingId": {"$ref": "https://schemas.dharma-ai.io/named-session-status/v1#/properties/bindingId"},
+    "sessionId": {"$ref": "https://schemas.dharma-ai.io/named-session-status/v1#/properties/sessionId"},
+    "organizationId": {"$ref": "https://schemas.dharma-ai.io/named-session-status/v1#/properties/organizationId"},
+    "repositoryBindingId": {"$ref": "https://schemas.dharma-ai.io/named-session-status/v1#/properties/repositoryBindingId"},
+    "workspaceId": {"$ref": "https://schemas.dharma-ai.io/named-session-status/v1#/properties/workspaceId"},
+    "endpointId": {"$ref": "https://schemas.dharma-ai.io/named-session-status/v1#/properties/endpointId"},
+    "membershipId": {"$ref": "https://schemas.dharma-ai.io/named-session-status/v1#/properties/membershipId"},
+    "deviceId": {"$ref": "https://schemas.dharma-ai.io/named-session-status/v1#/properties/deviceId"},
+    "provider": {"$ref": "https://schemas.dharma-ai.io/named-session-status/v1#/properties/provider"},
+    "state": {"$ref": "https://schemas.dharma-ai.io/named-session-status/v1#/properties/state"},
+    "budget": {"$ref": "https://schemas.dharma-ai.io/named-session-status/v1#/properties/budget"},
+    "queued": {"$ref": "https://schemas.dharma-ai.io/named-session-status/v1#/properties/queued"},
+    "admission": {"$ref": "https://schemas.dharma-ai.io/named-session-status/v1#/properties/admission"},
+    "lastObservation": {"$ref": "https://schemas.dharma-ai.io/named-session-status/v1#/properties/lastObservation"},
+    "lastWork": {"$ref": "https://schemas.dharma-ai.io/named-session-status/v1#/properties/lastWork"},
+    "writeAccess": {"$ref": "https://schemas.dharma-ai.io/named-session-status/v1#/properties/writeAccess"},
+    "taskExports": {"$ref": "https://schemas.dharma-ai.io/named-session-status/v1#/properties/taskExports"},
+    "pid": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+    "observedAt": {"type": "string", "format": "date-time", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$(?![\\s\\S])"}
+  }
+}

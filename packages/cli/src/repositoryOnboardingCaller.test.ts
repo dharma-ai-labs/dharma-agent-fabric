@@ -885,6 +885,19 @@ test('a failed named session cannot produce a complete bootstrap receipt', async
   await assert.rejects((await caller('bootstrap', f.dependencies))(bootstrapFlags(true)), /provider_authentication_required/);
 });
 
+test('a read-only named session completes bootstrap and its notice stays in the setup result', async () => {
+  const f = bootstrapDependencies({ ok: true, stage: 'ready', localStage: 'ready',
+    sharedRepositoryReady: true, workspaceId: 'workspace_fixture' });
+  const respond = f.dependencies.namedSessionCommand as (action: string, flags: Map<string, string | boolean>) => Promise<Record<string, unknown>>;
+  const writeAccess = { state: 'read_only', reason: 'no_approved_top_level_write_folder', message: 'fixed notice' };
+  f.dependencies.namedSessionCommand = async (action: string, flags: Map<string, string | boolean>) => ({
+    ...await respond(action, flags), writeAccess,
+  });
+  const actual = await (await caller('bootstrap', f.dependencies))(bootstrapFlags(true));
+  assert.equal(actual.ok, true); assert.equal(actual.stage, 'complete');
+  assert.deepEqual((actual.namedSession as Record<string, unknown>).writeAccess, writeAccess);
+});
+
 test('a stopped named session keeps an otherwise ready bootstrap incomplete', async () => {
   const f = bootstrapDependencies({ ok: true, stage: 'ready', localStage: 'ready',
     sharedRepositoryReady: true, workspaceId: 'workspace_fixture' });

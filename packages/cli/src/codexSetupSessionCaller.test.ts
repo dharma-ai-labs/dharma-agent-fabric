@@ -18,7 +18,8 @@ import {createNamedSessionChildOwner, currentNamedSessionChildOwner} from './nam
 import {watchOwnedChild} from './ownedChildLifecycle.js';
 import {sendCodexSetupChildStart} from './codexSetupChildStartup.js';
 import {waitForNamedSessionStartup} from './namedSessionStartup.js';
-import {observeNamedSessionStartupChild} from './namedSessionStartupChild.js';
+import {isNamedSessionStartupFailure, observeNamedSessionStartupChild} from './namedSessionStartupChild.js';
+import {classifyCodexSetupFailure} from './codexSetupDiagnostic.js';
 import {NamedSessionTransportFailure, namedSessionReadinessDiagnostic,
   namedSessionReadinessDiagnosticRequested} from './namedSessionTransportDiagnostic.js';
 
@@ -345,3 +346,29 @@ test('actual original sender stages and verifies the standing result without ree
   assert.equal((result as Record<string, unknown>).ok, true); assert.equal(starts, 1);
   complete(); await receiving;
 });
+
+for (const [recorded, expected] of [['named_session_startup_provider_authentication_required', 'named_session_startup_provider_authentication_required'],
+  ['named_session_startup_private_placeholder', 'setup_session_accepted_unconfirmed'], [undefined, 'setup_session_accepted_unconfirmed']] as const) {
+  test(`actual setup sender names a classified session start failure (${recorded ?? 'unclassified'})`, async t => {
+    const f = await fixture(t);
+    const intent = {organizationId: f.request.organizationId, origin: f.request.origin, setupReference: f.request.setupReference,
+      repositoryFingerprint: digest, policyRevision: f.request.policyRevision, recipientMembershipId: f.request.membershipId,
+      operationId: f.request.operationId, scopeDigest: digest, contractDigest: digest, expiresAt: f.request.expiresAt};
+    const scope = {signal: new AbortController().signal, step: async (operation: () => Promise<unknown>) => operation()};
+    const call = await declaration('requestBootstrapNamedSession', {...f.dependencies,
+      process: {platform: 'linux', pid: process.pid, getuid: () => 1000}, assertBootstrapHostSource: async () => {},
+      originalCodexSetupSessionSender: async () => ({intent, vault: {}, lease: {leaseId: uuid(50), intentDigest: digest}}),
+      inspectCodexBootstrapHostPreparation: async () => ({intent, flags: new Map([['workspace', f.root]])}),
+      assertCodexSetupExecutionLease: async () => {}, required: (flags: Map<string, unknown>, key: string) => flags.get(key),
+      isNamedSessionStartupFailure, awaitCodexSetupSession: async () => ({state: 'unconfirmed', code: 'session_start_unconfirmed',
+        ...(recorded ? {category: recorded} : {})}),
+      namedSessionCommand: async () => {throw new Error('unexpected_status_read');}});
+    await assert.rejects(call(scope, new Map<string, string | boolean>([['name', f.request.name],
+      ['workspace-id', f.request.workspaceId], ['apply', true]])), (error: unknown) => {
+      const wrapped = new Error('agent_fabric_onboarding_named_session: PRIVATE', {cause: error});
+      assert.deepEqual(classifyCodexSetupFailure(wrapped, 'bootstrap'), {schema: 'dharma.codex-setup-failure-diagnostic/v1',
+        stage: 'named_session', category: expected});
+      return true;
+    });
+  });
+}

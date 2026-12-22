@@ -11,6 +11,7 @@ import {LocalVault, type LocalCodexSetupSessionRequest} from '@dharma-ai-labs/ag
 import {runCodexSetupChildStartup, type CodexSetupChildScope} from './codexSetupChildStartup.js';
 import {isNamedSessionOwnerReceipt, isNamedSessionReconnectReceipt} from './namedSessionTrust.js';
 import {namedCodexNodeOutputArguments} from './namedCodexNodeOutput.js';
+import {namedSessionWriteRoots} from './namedSessionService.js';
 import {namedSessionStartupPhaseError} from './namedSessionStartupDiagnostic.js';
 import {CODEX_SIGNING_RECOVERY_TOOL_HASH} from './codexSigningRecoveryTool.js';
 
@@ -51,7 +52,7 @@ async function fixture(t: {after(fn: () => Promise<void>): void}) {
     configPath: () => 'synthetic-config-path', currentBootstrapHostScope: () => undefined,
     createNamedSessionTrust: () => ({refresh: async () => {effects.push('trust');}}),
     refreshVerifiedWorkspacePolicyForTransmission: async () => ({tasks: {writePaths: ['src/**']}}),
-    namedCodexEnvironment: () => ({}), namedCodexNodeOutputArguments, namedSessionStartupPhaseError,
+    namedSessionWriteRoots, namedCodexEnvironment: () => ({}), namedCodexNodeOutputArguments, namedSessionStartupPhaseError,
     dharmaHome: () => resolve(root, 'dharma'), homedir: () => resolve(root, 'home'),
     namedCodexFilesystem: async () => ({peer: 'synthetic-peer', work: 'synthetic-work',
       providerExecutable: '/synthetic/verified-provider/codex', environment: {PATH: '/synthetic/verified-node/bin:/synthetic/provider/bin'}}),
@@ -237,3 +238,17 @@ test('actual provider initializer captures an admitted transport before a post-s
   await transport.close();
   assert.equal(f.effects.includes('close-transport'), true); assert.equal(f.effects.includes('thread-start'), false);
 });
+
+for (const [label, writePaths, roots] of [['no folder', [], []], ['only a nested folder', ['docs/guide/**'], []],
+  ['two folders', ['src/**', 'tests/**'], ['src', 'tests']]] as const) {
+  test(`actual provider initializer starts with exactly the approved top-level write folders (${label})`, async t => {
+    const f = await fixture(t), provide = f.dependencies.namedCodexFilesystem as () => Promise<unknown>;
+    let requested: unknown;
+    f.dependencies.refreshVerifiedWorkspacePolicyForTransmission = async () => ({tasks: {writePaths: [...writePaths]}});
+    f.dependencies.namedCodexFilesystem = async (input: {writeRoots: string[]}) => {requested = [...input.writeRoots]; return provide();};
+    const result = await f.run();
+    assert.deepEqual(requested, roots); assert.deepEqual([...result.writeRoots], roots);
+    assert.equal(f.effects.filter(value => value === 'thread-start').length, 1);
+    assert.equal(f.effects.at(-1), 'save-registration');
+  });
+}

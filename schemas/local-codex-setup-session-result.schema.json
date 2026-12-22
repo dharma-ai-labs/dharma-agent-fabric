@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.dharma-ai.io/local-codex-setup-session-result/v1",
+  "title": "Encrypted local setup-session result",
+  "$comment": "category is optional: results stored before local-vault 0.1.54 do not have it. The CLI writes and shows only its fixed startup codes.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "bindingId", "sessionId", "sessionPid", "supervisorPid", "sessionStartTicks", "supervisorStartTicks"],
+      "properties": {
+        "state": {"const": "started"},
+        "bindingId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$(?![\\s\\S])"},
+        "sessionId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$(?![\\s\\S])"},
+        "sessionPid": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+        "supervisorPid": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+        "sessionStartTicks": {"type": "string", "pattern": "^[0-9]{1,30}$(?![\\s\\S])"},
+        "supervisorStartTicks": {"type": "string", "pattern": "^[0-9]{1,30}$(?![\\s\\S])"}
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "code"],
+      "properties": {
+        "state": {"const": "unconfirmed"},
+        "code": {"const": "session_start_unconfirmed"},
+        "category": {"type": "string", "pattern": "^named_session_startup_[a-z_]{1,80}$(?![\\s\\S])"}
+      }
+    }
+  ]
+}

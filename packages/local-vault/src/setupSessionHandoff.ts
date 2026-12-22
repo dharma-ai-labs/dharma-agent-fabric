@@ -14,7 +14,7 @@ export interface LocalCodexSetupSessionRequest {
 }
 export type LocalCodexSetupSessionResult = {state: 'started'; bindingId: string; sessionId: string;
   sessionPid: number; supervisorPid: number; sessionStartTicks: string; supervisorStartTicks: string}
-  | {state: 'unconfirmed'; code: 'session_start_unconfirmed'};
+  | {state: 'unconfirmed'; code: 'session_start_unconfirmed'; category?: string};
 export interface LocalCodexSetupSessionObservation {
   state: 'pending' | 'accepted' | 'withdrawn';
   request: Readonly<LocalCodexSetupSessionRequest>;
@@ -76,9 +76,11 @@ export function parseLocalCodexSetupSessionRequest(value: unknown): Readonly<Loc
 export function parseLocalCodexSetupSessionResult(value: unknown): Readonly<LocalCodexSetupSessionResult> {
   const keys = value && typeof value === 'object' && !types.isProxy(value)
     && Object.getOwnPropertyDescriptor(value, 'state')?.value === 'unconfirmed'
-    ? ['state', 'code'] : ['state', 'bindingId', 'sessionId', 'sessionPid', 'supervisorPid', 'sessionStartTicks', 'supervisorStartTicks'];
+    ? ['state', 'code', ...(Object.hasOwn(value, 'category') ? ['category'] : [])] : ['state', 'bindingId', 'sessionId', 'sessionPid', 'supervisorPid', 'sessionStartTicks', 'supervisorStartTicks'];
   const result = snapshot(value, keys);
-  if (result.state === 'unconfirmed' && result.code === 'session_start_unconfirmed') return Object.freeze(result) as LocalCodexSetupSessionResult;
+  if (result.state === 'unconfirmed' && result.code === 'session_start_unconfirmed'
+    && (!Object.hasOwn(result, 'category') || typeof result.category === 'string'
+      && /^named_session_startup_[a-z_]{1,80}$(?![\s\S])/.test(result.category))) return Object.freeze(result) as LocalCodexSetupSessionResult;
   if (result.state !== 'started' || typeof result.bindingId !== 'string' || !uuid.test(result.bindingId)
     || typeof result.sessionId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$(?![\s\S])/.test(result.sessionId)
     || ['sessionPid', 'supervisorPid'].some(key => !Number.isSafeInteger(result[key]) || Number(result[key]) < 1 || Number(result[key]) > 2147483647)

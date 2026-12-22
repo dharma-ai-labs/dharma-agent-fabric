@@ -25,6 +25,25 @@ export interface NamedSessionRegistration {
   maintenanceFence?: {fenceId:string; generation:string; restartPermitted?:true};
 }
 
+/** The sandbox takes whole top-level folders only, so a nested path such as docs/guide/** is not a write root. */
+export function namedSessionWriteRoots(writePaths: readonly string[]): string[] {
+  return writePaths.filter(path => /^[a-zA-Z0-9_-]+\/\*\*$/.test(path)).map(path => path.slice(0, -3));
+}
+
+/** Reported only by a session that started without a top-level write folder. */
+export const namedSessionReadOnly = Object.freeze({state: 'read_only', reason: 'no_approved_top_level_write_folder',
+  message: 'This session is read-only because no top-level write folder was approved when it started. '
+    + 'It can answer questions and report readiness, but it cannot change files. '
+    + 'To change files, use Codex directly in this repository.'} as const);
+
+/** Accept only the read-only state from the owner socket, and never repeat its text. */
+export function parseNamedSessionWriteAccess(value: unknown): typeof namedSessionReadOnly {
+  if (!value || typeof value !== 'object' || (value as Record<string, unknown>).state !== namedSessionReadOnly.state) {
+    throw new Error('named_session_readiness_scope_mismatch');
+  }
+  return namedSessionReadOnly;
+}
+
 function validateRegistration(value: unknown, name: string): asserts value is NamedSessionRegistration {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('named_session_registration_invalid');
   const record = value as Record<string, unknown>;
@@ -156,15 +175,16 @@ export async function runNamedSessionService(input: {
   const admission = new NamedSessionAdmission();
   let lastObservation: unknown = { state: 'starting' };
   let taskExports: import('./namedSessionTaskExportSync.js').NamedSessionTaskExportSyncResult | undefined;
+  const writeAccess = input.localWriteRoots.length ? {} : { writeAccess: namedSessionReadOnly };
   const status = () => ({ ok: true, schema: 'dharma.named-session-status/v1', name: registration.name,
     bindingId: binding.bindingId, sessionId: binding.sessionId, ...registration.identity,
     state: closing ? 'stopping' : admission.snapshot().state !== 'open' ? admission.snapshot().state
       : admission.snapshot().pending ? 'executing' : 'running', budget: budget.status(),
     queued: admission.snapshot().pending, admission: admission.snapshot(),
-    lastObservation, lastWork: budget.lastWork(), ...(taskExports ? { taskExports } : {}) });
+    lastObservation, lastWork: budget.lastWork(), ...writeAccess, ...(taskExports ? { taskExports } : {}) });
   let healthWrites = Promise.resolve();
   const health = () => {
-    const snapshot = JSON.stringify({ ...status(), pid: process.pid, observedAt: new Date().toISOString() });
+    const snapshot = JSON.stringify({ ...status(), schema: 'dharma.named-session-health/v1', pid: process.pid, observedAt: new Date().toISOString() });
     const write = healthWrites.then(async () => {
       const temporary = `${paths.health}.${randomUUID()}.tmp`;
       await writeFile(temporary, snapshot, { mode: 0o600, flag: 'wx' });
@@ -285,7 +305,7 @@ export async function runNamedSessionService(input: {
               } catch {throw new Error('named_session_readiness_unavailable');}
               if (!await owner!.assertActive()) throw new Error('named_session_readiness_unavailable');
               return {ok: true, schema: 'dharma.named-session-readiness/v1', name: registration.name,
-                bindingId: binding.bindingId, sessionId: binding.sessionId, ...registration.identity, nativeSkill};
+                bindingId: binding.bindingId, sessionId: binding.sessionId, ...registration.identity, nativeSkill, ...writeAccess};
             }
             if (request.action === 'work') {
               if (typeof request.prompt !== 'string' || typeof request.workId !== 'string') throw new Error('named_session_work_invalid');

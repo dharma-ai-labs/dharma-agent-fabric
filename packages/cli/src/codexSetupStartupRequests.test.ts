@@ -15,6 +15,7 @@ import {runCodexSetupChildStartup, sendCodexSetupChildStart, type CodexSetupChil
 import {createNamedSessionChildOwner, currentNamedSessionChildOwner} from './namedSessionChildOwner.js';
 import {isNamedSessionOwnerReceipt, isNamedSessionReconnectReceipt} from './namedSessionTrust.js';
 import {namedCodexNodeOutputArguments} from './namedCodexNodeOutput.js';
+import {namedSessionWriteRoots} from './namedSessionService.js';
 import {namedSessionStartupPhaseError} from './namedSessionStartupDiagnostic.js';
 import {observeNamedSessionStartupChild} from './namedSessionStartupChild.js';
 import {waitForNamedSessionStartup} from './namedSessionStartup.js';
@@ -143,7 +144,7 @@ async function childStartup(t: Cleanup, f: Fixture, server: Server, options: {af
     AgentFabricClient: {open: async () => {effect('fabric-client'); return fabric;}},
     createNamedSessionTrust: () => ({refresh: async () => {effect('trust');}}),
     refreshVerifiedWorkspacePolicyForTransmission: async () => {effect('policy'); return {tasks: {writePaths: ['src/**']}};},
-    namedCodexEnvironment: () => ({}), namedCodexNodeOutputArguments, namedSessionStartupPhaseError, homedir: () => f.root,
+    namedSessionWriteRoots, namedCodexEnvironment: () => ({}), namedCodexNodeOutputArguments, namedSessionStartupPhaseError, homedir: () => f.root,
     namedCodexFilesystem: async () => {effect('filesystem'); return {peer: 'synthetic-peer', work: 'synthetic-work',
       providerExecutable: '/synthetic/codex', environment: {}};},
     openCodexAppServerTransport: async () => {effect('transport'); return {request: async () => {
