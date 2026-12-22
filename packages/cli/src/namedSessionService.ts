@@ -184,7 +184,7 @@ export async function runNamedSessionService(input: {
     lastObservation, lastWork: budget.lastWork(), ...writeAccess, ...(taskExports ? { taskExports } : {}) });
   let healthWrites = Promise.resolve();
   const health = () => {
-    const snapshot = JSON.stringify({ ...status(), pid: process.pid, observedAt: new Date().toISOString() });
+    const snapshot = JSON.stringify({ ...status(), schema: 'dharma.named-session-health/v1', pid: process.pid, observedAt: new Date().toISOString() });
     const write = healthWrites.then(async () => {
       const temporary = `${paths.health}.${randomUUID()}.tmp`;
       await writeFile(temporary, snapshot, { mode: 0o600, flag: 'wx' });

@@ -50,6 +50,9 @@ both v1 contracts. A CLI from before this field refuses a read-only session's
 readiness reply with `named_session_readiness_scope_mismatch`. It does not treat the
 session as ready or writable. Use the CLI version that started the session.
 
+The session's local `health.json` holds the same fields as the status reply, plus
+`pid` and `observedAt`. It is defined by `schemas/named-session-health.schema.json`.
+
 ## Named Session Maintenance
 
 Source-candidate commands require a capable client and running service; they are

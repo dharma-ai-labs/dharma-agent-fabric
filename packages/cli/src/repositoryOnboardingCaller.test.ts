@@ -889,7 +889,7 @@ test('a read-only named session completes bootstrap and its notice stays in the 
   const f = bootstrapDependencies({ ok: true, stage: 'ready', localStage: 'ready',
     sharedRepositoryReady: true, workspaceId: 'workspace_fixture' });
   const respond = f.dependencies.namedSessionCommand as (action: string, flags: Map<string, string | boolean>) => Promise<Record<string, unknown>>;
-  const writeAccess = { state: 'read_only', reason: 'no_approved_write_folder', message: 'fixed notice' };
+  const writeAccess = { state: 'read_only', reason: 'no_approved_top_level_write_folder', message: 'fixed notice' };
   f.dependencies.namedSessionCommand = async (action: string, flags: Map<string, string | boolean>) => ({
     ...await respond(action, flags), writeAccess,
   });
