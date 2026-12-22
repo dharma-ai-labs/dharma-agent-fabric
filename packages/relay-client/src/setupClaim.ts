@@ -378,6 +378,7 @@ export async function claimSetupReference(input: ClaimSetupReferenceInput): Prom
       return { config, scopes: [...SCOPES] };
     }
   } catch {
+    let expiredApproval = false;
     // Observers cannot replace the original sanitized failure or authorize retries.
     try {
       // The approval wait ends locally: its deadline passes with no further request, so no server error exists.
@@ -385,12 +386,15 @@ export async function claimSetupReference(input: ClaimSetupReferenceInput): Prom
         && (serverCode === 'setup_claim_expired' || (now() >= approvalDeadline && failureReason !== 'server_rejected'));
       const reason = scopeSignal?.aborted ? 'canceled' : approvalExpired ? 'approval_expired'
         : failureReason ?? (phase === 'challenge' || phase === 'finalize' ? 'response_invalid' : undefined);
+      expiredApproval = reason === 'approval_expired';
       void Promise.resolve(input.onFailureDiagnostic?.(Object.freeze({
         schema: 'dharma.setup-claim-failure/v1', code: 'setup_claim_failed', phase,
         ...(reason ? {reason} : {}), ...(serverCode ? {serverCode} : {}), ...(correlationId ? {correlationId} : {}),
         ...(reason === 'clock_skew' && clockOffsetSeconds !== undefined ? {clockOffsetSeconds} : {}),
       }))).catch(() => undefined);
     } catch { /* Ignore local diagnostic observer failures. */ }
+    // A fixed cause: the approval ends before a longer setup reference does, so the caller cannot tell from its expiry.
+    if (expiredApproval) throw new Error('setup_claim_failed', {cause: new Error('setup_approval_expired')});
     return fail();
   }
 }

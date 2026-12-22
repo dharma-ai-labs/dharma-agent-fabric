@@ -99,7 +99,7 @@ export function createCodexSetupAdmission(input: Input) {
   const keys = ['schema', 'operationId', 'setupReference', 'organizationId', 'recipientMembershipId', 'origin',
     'repositoryFingerprint', 'policyRevision', 'scopeDigest', 'contractDigest', 'hostContextId', 'issuedAt', 'expiresAt'];
   if (!exact(value, keys) || Object.values(value).some(item => typeof item !== 'string')
-    || !Number.isInteger(responseWaitMs) || responseWaitMs < 1 || responseWaitMs > 900_000) return invalid();
+    || !Number.isInteger(responseWaitMs) || responseWaitMs < 1 || responseWaitMs > 2_700_000) return invalid();
   const intent = Object.freeze({...input.intent});
   let origin: URL; try {origin = new URL(intent.origin);} catch {return invalid();}
   const issued = Date.parse(intent.issuedAt), expires = Date.parse(intent.expiresAt);
@@ -115,7 +115,7 @@ export function createCodexSetupAdmission(input: Input) {
     || ![intent.repositoryFingerprint, intent.scopeDigest, intent.contractDigest].every(item => hash.test(item))
     || origin.protocol !== 'https:' || origin.username || origin.password || origin.origin !== intent.origin
     || !Number.isFinite(issued) || !Number.isFinite(expires) || issued > now() || expires <= now()
-    || expires - issued > 900_000 || expires <= issued
+    || expires - issued > 2_700_000 || expires <= issued
     || new Date(issued).toISOString() !== intent.issuedAt || new Date(expires).toISOString() !== intent.expiresAt) return invalid();
   const digest = `sha256:${createHash('sha256').update(canonicalize({intent, binding})).digest('hex')}`;
   const closed = new AbortController(); const calls = new Set<string>(); let pending = false;

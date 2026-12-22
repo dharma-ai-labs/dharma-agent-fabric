@@ -176,6 +176,15 @@ for (const invalid of ['private-field', 'invalid-path', 'budget', 'getter', 'pro
   });
 }
 
+test('a session request may last 45 minutes, never longer', async () => {
+  await fixture(async f => {
+    const issued = Date.parse(f.request.issuedAt);
+    const lasting = (milliseconds: number) => ({...f.request, expiresAt: new Date(issued + milliseconds).toISOString()});
+    assert.equal(parseLocalCodexSetupSessionRequest(lasting(2_700_000)).operationId, f.request.operationId);
+    assert.throws(() => parseLocalCodexSetupSessionRequest(lasting(2_700_001)), /setup_session_invalid/);
+  });
+});
+
 test('expired handoff cannot be staged or accepted and is not pending work', async t => {
   await fixture(async f => {
     f.vault.stageCodexSetupSession(f.leaseId, digest, f.request);

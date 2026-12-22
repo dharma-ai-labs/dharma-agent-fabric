@@ -99,6 +99,7 @@
         "codex_setup_intent_expired",
         "setup_systemd_user_unavailable",
         "setup_relay_identity_store_unavailable",
+        "setup_approval_expired",
         "workspace_authorization_replay_superseded",
         "workspace_authorization_replay_state_invalid",
         "workspace_authorization_replay_failed",

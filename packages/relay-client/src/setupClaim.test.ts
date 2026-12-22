@@ -480,6 +480,18 @@ test('an unanswered browser approval reports approval_expired at either deadline
     } finally {await rm(f.root,{recursive:true,force:true});}
   });
 });
+test('only an expired approval gives the claim error its fixed cause',async()=>{
+  const causeOf=async(fetcher:(f:Awaited<ReturnType<typeof fixture>>)=>typeof fetch)=>{
+    const f=await fixture(undefined,true);
+    try{
+      const error=await claimSetupReference({...f.input,fetcher:fetcher(f)}).then(()=>undefined,(caught:unknown)=>caught);
+      assert.ok(error instanceof Error); assert.equal(error.message,'setup_claim_failed');
+      return error.cause instanceof Error?error.cause.message:error.cause;
+    } finally {await rm(f.root,{recursive:true,force:true});}
+  };
+  assert.equal(await causeOf(f=>unansweredApproval(f).fetcher),'setup_approval_expired');
+  assert.equal(await causeOf(()=>async()=>{throw new Error('secret-canary');}),undefined);
+});
 test('approval expiry keeps the last server correlation ID',async()=>{
   const f=await fixture(undefined,true); const reports:unknown[]=[];
   const {fetcher}=unansweredApproval(f,{'x-dharma-correlation-id':correlation});

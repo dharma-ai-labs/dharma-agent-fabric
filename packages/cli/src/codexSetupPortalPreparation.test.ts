@@ -61,6 +61,21 @@ test('a replayed intact context cannot extend its fixed expiry', async () => {
   await assert.rejects(requestCodexSetupHostPreparation({...f.input, now: () => now + 900001}));
   assert.equal(f.calls, 1);
 });
+// The browser approval keeps its own 15-minute challenge; the rest of setup needs time after it.
+for (const [minutes, accepted] of [[45, true], [45 + 1 / 60, false]] as const) {
+  test(`a reference that ends ${accepted ? '45 minutes' : 'more than 45 minutes'} after preparation is ${accepted ? 'accepted' : 'refused'}`, async () => {
+    const expiresAt = new Date(now + minutes * 60_000).toISOString();
+    const pin = contextHash({cliVersion: '0.2.190', expiresAt, binding, context});
+    const longer = prompt.replace('2030-01-01T00:15:00.000Z', expiresAt).replace(originalPin, pin);
+    const f = fixture();
+    const run = requestCodexSetupHostPreparation({...f.input, initialUserPrompt: longer,
+      fetcher: (async () => new Response(JSON.stringify({...f.response, expiresAt,
+        promptSha256: createHash('sha256').update(longer).digest('hex'),
+        integrity: {...f.response.integrity, contextSha256: pin}}), {headers: {'content-type': 'application/json'}})) as typeof fetch});
+    if (accepted) assert.equal((await run).intent.expiresAt, expiresAt);
+    else await assert.rejects(run);
+  });
+}
 test('credential-shaped prose is rejected before any network admission', async () => {
   const f = fixture();
   const canary = ['dhab', 'synthetic', 'not-a-real-grant'].join('_');

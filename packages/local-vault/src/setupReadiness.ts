@@ -79,6 +79,6 @@ export function parseLocalCodexSetupReadiness(value: unknown): LocalCodexSetupRe
     return Date.parse(time);
   });
   if (times[0]! > times[1]! || times[1]! - times[0]! > 60_000
-    || times[2]! <= times[1]! || times[2]! - times[1]! > 900_000) return invalid();
+    || times[2]! <= times[1]! || times[2]! - times[1]! > 2_700_000) return invalid();
   return Object.freeze(snapshot) as unknown as LocalCodexSetupReadiness;
 }

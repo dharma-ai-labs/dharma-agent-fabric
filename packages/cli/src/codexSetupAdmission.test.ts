@@ -190,7 +190,7 @@ test('intent schema and runtime deny credential fields, changed home and malform
     assert.equal(f.calls, 0);
   }
   for (const change of [{expiresAt: intent.issuedAt}, {issuedAt: intent.expiresAt},
-    {expiresAt: '2026-10-05T18:16:00.000Z'}]) {
+    {expiresAt: '2026-10-05T18:46:00.000Z'}]) {
     const f = fixture(); assert.throws(() => createCodexSetupAdmission({...f.input, intent: {...intent, ...change}}),
       /^Error: codex_setup_intent_invalid$/);
   }
@@ -404,8 +404,16 @@ test('bounded status withholds readiness while independent verification is pendi
   } finally {owner.close(); release(); await owner.settled;}
 });
 
+test('setup admission accepts a 45-minute intent and response budget, never longer', () => {
+  const f = fixture(), issued = Date.parse(intent.issuedAt);
+  const lasting = (milliseconds: number) => ({...f.input,
+    intent: {...intent, expiresAt: new Date(issued + milliseconds).toISOString()}});
+  createCodexSetupAdmission({...lasting(2_700_000), responseWaitMs: 2_700_000}).close();
+  assert.throws(() => createCodexSetupAdmission(lasting(2_700_001)), /^Error: codex_setup_intent_invalid$/);
+});
+
 test('host response budget is bounded and cannot be selected by model arguments', async () => {
-  for (const responseWaitMs of [0, -1, 0.5, 900001, Number.NaN]) {
+  for (const responseWaitMs of [0, -1, 0.5, 2_700_001, Number.NaN]) {
     const f = fixture();
     assert.throws(() => createCodexSetupAdmission({...f.input, responseWaitMs}), /^Error: codex_setup_intent_invalid$/);
     assert.equal(f.calls, 0); assert.equal(f.claims, 0);
