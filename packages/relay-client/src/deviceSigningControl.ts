@@ -21,6 +21,13 @@ const owners=new AsyncLocalStorage<Owner>();
 // file, which still excludes every other process and still recovers a lock whose owner died.
 const DEVICE_SIGNING_LINE_WAIT_MS=120_000;
 const DEVICE_SIGNING_LOCK_WAIT_MS=10_000;
+// Setup runs beside a standing relay and a named session, whose polling keeps the lock file taken most of the time.
+// It cannot start again without a new prompt, so a caller with a host scope (setup, or signing maintenance under its
+// own deadline) waits longer. A request that waits has not been signed or sent.
+const DEVICE_SIGNING_HOST_LOCK_WAIT_MS=60_000;
+// The lock file has no queue: a waiter in another process only looks again every 25 ms. A process that releases it
+// leaves this gap before its own next root takes it, so that such a waiter gets in. The finished caller does not wait.
+const DEVICE_SIGNING_RELEASE_GAP_MS=100;
 interface Line {tail:Promise<void>;waiting:number;}
 const lines=new Map<string,Line>();
 // A relay workspace loop has no host scope, so its stop signal reaches the line through this store. It only
@@ -76,8 +83,8 @@ export function handBackDeviceSigningControl():void{
 
 /** Resolves with this root's leave() once every root ahead of it has left. A root that gives up, at the
  * deadline, when its host scope is withdrawn or when its relay loop stops, leaves at once, so the roots
- * behind it keep their order. */
-async function waitInLine(namespace:string,deadline:number,fence:HostOperationFence|undefined):Promise<()=>void>{
+ * behind it keep their order. A root that held control leaves with a gap: the next root takes its turn after it. */
+async function waitInLine(namespace:string,deadline:number,fence:HostOperationFence|undefined):Promise<(gapMs?:number)=>void>{
   const line=lines.get(namespace)??{tail:Promise.resolve(),waiting:0};
   lines.set(namespace,line);
   const stop=line.waiting>0?lineSignals.getStore():undefined;
@@ -85,9 +92,11 @@ async function waitInLine(namespace:string,deadline:number,fence:HostOperationFe
   const leaving=new Promise<void>(accept=>{open=accept;});
   line.tail=ahead.then(()=>leaving);
   line.waiting++;
-  const leave=()=>{
-    if(left)return;left=true;open();
-    if(--line.waiting===0&&lines.get(namespace)===line)lines.delete(namespace);
+  const leave=(gapMs=0)=>{
+    if(left)return;left=true;line.waiting--;
+    const next=()=>{open();if(line.waiting===0&&lines.get(namespace)===line)lines.delete(namespace);};
+    // A root that waits here keeps the process alive with its own deadline timer.
+    if(gapMs>0)setTimeout(next,gapMs).unref();else next();
   };
   let timer:NodeJS.Timeout|undefined,onAbort:(()=>void)|undefined,onStop:(()=>void)|undefined;
   try{
@@ -126,9 +135,10 @@ export async function withDeviceSigningControl<T>(input:{config:{hqUrl:string;or
   if((url.protocol!=='https:'&&!(loopback&&url.protocol==='http:'))||url.origin!==input.config.hqUrl
     ||[org,device].some(value=>typeof value!=='string'||value.length<1||value.length>256||/[\x00-\x1f\x7f]/.test(value)))return denied();
   // An explicit timeoutMs bounds the whole wait, in line and for the lock. Without one, a root waits in
-  // line for up to DEVICE_SIGNING_LINE_WAIT_MS and then for up to 10 s for the lock file.
-  const timeout=input.timeoutMs??DEVICE_SIGNING_LOCK_WAIT_MS;
-  if(!Number.isSafeInteger(timeout)||timeout<1||timeout>DEVICE_SIGNING_LOCK_WAIT_MS)return denied();
+  // line for up to DEVICE_SIGNING_LINE_WAIT_MS and then for the lock file: up to 10 s, or 60 s with a host scope.
+  if(input.timeoutMs!==undefined&&(!Number.isSafeInteger(input.timeoutMs)||input.timeoutMs<1
+    ||input.timeoutMs>DEVICE_SIGNING_LOCK_WAIT_MS))return denied();
+  const timeout=input.timeoutMs??(input.hostScope?DEVICE_SIGNING_HOST_LOCK_WAIT_MS:DEVICE_SIGNING_LOCK_WAIT_MS);
   const started=Date.now();
   const user=userInfo(),userHash=hash({home:user.homedir,user:user.username}).slice(7);
   const namespace=hash({origin:url.origin,organizationId:org,deviceId:device,user:userHash});
@@ -157,5 +167,5 @@ export async function withDeviceSigningControl<T>(input:{config:{hqUrl:string;or
     }});
   try{return await owners.run(owner,async()=>{
     await owner.lease.assertHeld();const result=await work(owner.lease);await owner.lease.assertHeld();return result;
-  });}finally{owner.active=false;try{await release();}finally{leaveLine();}}
+  });}finally{owner.active=false;try{await release();}finally{leaveLine(input.hostScope?0:DEVICE_SIGNING_RELEASE_GAP_MS);}}
 }
