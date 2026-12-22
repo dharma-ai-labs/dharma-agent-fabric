@@ -7,15 +7,18 @@ import test from 'node:test';
 import ts from 'typescript';
 import {acquireNamedSessionStartupAdmission} from './index.js';
 
+const sessionIdentity={organizationId:'org_fixture',deviceId:'device',workspaceId:'workspace',repositoryBindingId:'binding',endpointId:'endpoint'};
+
 async function caller(overrides:Record<string,unknown>={}){
   const source=await readFile(new URL('../src/index.ts',import.meta.url),'utf8');
   const ast=ts.createSourceFile('index.ts',source,ts.ScriptTarget.Latest,true);
   const node=ast.statements.find(value=>ts.isFunctionDeclaration(value)&&value.name?.text==='namedSessionCommand')!;
   const compiled=ts.transpileModule(node.getText(ast),{compilerOptions:{target:ts.ScriptTarget.ES2023,module:ts.ModuleKind.CommonJS}});
-  const calls:string[]=[],identity={organizationId:'org_fixture',deviceId:'device',workspaceId:'workspace',repositoryBindingId:'binding',endpointId:'endpoint'};
+  const calls:string[]=[],identity=sessionIdentity;
   let held=false,enabled=false;
   const deps:Record<string,unknown>={process:{platform:'linux',execPath:'/fixture/node',env:{},once:()=>{},removeListener:()=>{}},
     relayChildEnvironment:()=>({}),
+    relayProcessState:async()=>'stopped',
     namedSessionReadinessDiagnosticRequested:()=>false,currentBootstrapHostScope:()=>undefined,
     currentAcceptedSetupSessionScope:()=>undefined,currentNamedSessionChildOwner:()=>undefined,
     dharmaHome:()=>'/fixture/home',required:(flags:Map<string,unknown>,name:string)=>flags.get(name),resolve,
@@ -76,6 +79,38 @@ test('a new-name start releases admission before spawn and direct child admissio
   const f=await caller({readNamedSession:async()=>null});
   assert.deepEqual(await f.run('start',f.flags),{ok:true});assert.equal(f.enabled(),false);
   assert.deepEqual(f.calls,['acquire','release','spawn','wait','dispose']);
+});
+test('a registered session start leaves the process to the running relay, which setup later requires as its owner',async()=>{
+  for(const enabled of [false,true]){
+    let observed=false;
+    const f=await caller({relayProcessState:async()=>'running',readNamedSession:async()=>({identity:sessionIdentity,enabled}),
+      waitForNamedSessionStartup:async(input:{observe():Promise<unknown>;readFailure?:unknown})=>{
+        assert.equal(f.held(),false,'the relay needs this admission to start the session');f.calls.push('wait');
+        assert.equal(input.readFailure,undefined);await assert.rejects(input.observe(),/stopped/);observed=true;return {ok:true};}});
+    assert.deepEqual(await f.run('start',f.flags),{ok:true});assert.equal(observed,true);
+    assert.deepEqual(f.calls,enabled?['acquire','release','wait']:['acquire','enable','release','wait']);
+  }
+});
+test('a start the running relay cannot make still starts its own process',async()=>{
+  const own=['acquire','enable','release','spawn','wait','dispose'];
+  for(const state of ['stopped','unknown']){
+    const f=await caller({relayProcessState:async()=>state});
+    await f.run('start',f.flags);assert.deepEqual(f.calls,own,state);
+  }
+  for(const budget of ['session-budget-cents','turn-budget-cents']){
+    const f=await caller({relayProcessState:async()=>'running'});f.flags.set(budget,'50');
+    await f.run('start',f.flags);assert.deepEqual(f.calls,own,budget);
+  }
+  const unregistered=await caller({relayProcessState:async()=>'running',readNamedSession:async()=>null});
+  await unregistered.run('start',unregistered.flags);
+  assert.deepEqual(unregistered.calls,['acquire','release','spawn','wait','dispose']);
+});
+test('the relay supervisor starts the process itself while its relay is running',async()=>{
+  let owned=0;
+  const f=await caller({relayProcessState:async()=>'running',readNamedSession:async()=>({identity:sessionIdentity,enabled:true}),
+    currentNamedSessionChildOwner:()=>({spawn:async(_name:string,start:()=>unknown)=>{owned++;return start();}})});
+  await f.run('start',f.flags);
+  assert.equal(owned,1);assert.deepEqual(f.calls,['acquire','release','spawn','wait','dispose']);
 });
 test('a session start waits for a short startup operation of the relay instead of failing',async()=>{
   const home=await realpath(await mkdtemp(resolve(tmpdir(),'startup-admission-')));
