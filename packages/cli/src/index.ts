@@ -3097,11 +3097,24 @@ async function observeCodexBootstrapRuntime(prepared: {scope: BootstrapHostScope
     && row.organizationId === intent.organizationId && row.repositoryRemoteHash === intent.repositoryFingerprint && row.status === 'active');
   if (rows.length !== 1 || !rows[0]!.repositoryRole) throw new Error('setup_runtime_repository_unconfirmed');
   const item = rows[0]!, roleScope = repositoryRoleScope(item);
+  // The standing relay renews each authorization about once a minute: it writes the accepted record first, then the
+  // policy file. A read between the two finds an older file, so it is repeated; one that stays older is refused.
+  const currentPolicy = async (path: string, workspaceId: string) => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const loaded = await step(() => loadVerifiedWorkspacePolicy(path, workspaceId));
+        verifyServerAuthorizedPolicy({policy: loaded, publicKeyEd25519: enrollment.serverPublicKeyEd25519,
+          organizationId: intent.organizationId, workspaceId});
+        await step(() => assertWorkspaceAuthorizationCurrent(workspaceId, loaded.serverAuthorization!));
+        return loaded;
+      } catch (error) {
+        if (attempt === 5 || !(error instanceof Error) || error.message !== 'workspace_authorization_replay_superseded') throw error;
+        await new Promise<void>(resolveWait => {setTimeout(resolveWait, 250);});
+      }
+    }
+  };
   const policyPath = resolve(workspace, '.dharma', 'approved-policy.json');
-  const policy = await step(() => loadVerifiedWorkspacePolicy(policyPath, item.workspaceId));
-  verifyServerAuthorizedPolicy({policy, publicKeyEd25519: enrollment.serverPublicKeyEd25519,
-    organizationId: intent.organizationId, workspaceId: item.workspaceId});
-  await step(() => assertWorkspaceAuthorizationCurrent(item.workspaceId, policy.serverAuthorization!));
+  const policy = await currentPolicy(policyPath, item.workspaceId), policyHash = codexSetupSessionPolicyHash(policy);
   if (policy.revision !== intent.policyRevision) throw new Error('setup_runtime_policy_changed');
   const signed = await step(() => activeSkillAuthorization('codex', item.workspaceId, roleScope.repositoryAgentId, config));
   const anchor = await step(() => loadActiveSkillAuthorizationAnchor({config, workspaceId: item.workspaceId,
@@ -3168,10 +3181,7 @@ async function observeCodexBootstrapRuntime(prepared: {scope: BootstrapHostScope
   }
   const startupRoute = canonicalize({workspaceId: startupItem.workspaceId, path: startupItem.path,
     routeHash: startupItem.routeHash, repositoryRemoteHash: startupItem.repositoryRemoteHash, status: startupItem.status});
-  const startupPolicy = await step(() => loadVerifiedWorkspacePolicy(startup.policy!, startupItem.workspaceId));
-  verifyServerAuthorizedPolicy({policy: startupPolicy, publicKeyEd25519: enrollment.serverPublicKeyEd25519,
-    organizationId: intent.organizationId, workspaceId: startupItem.workspaceId});
-  await step(() => assertWorkspaceAuthorizationCurrent(startupItem.workspaceId, startupPolicy.serverAuthorization!));
+  const startupPolicy = await currentPolicy(startup.policy!, startupItem.workspaceId);
   const startupSnapshot = canonicalize(startup), startupStateSnapshot = canonicalize(startupState);
   const startupPolicyHash = codexSetupSessionPolicyHash(startupPolicy);
   const pidFrom = async (path: string) => {
@@ -3255,18 +3265,18 @@ async function observeCodexBootstrapRuntime(prepared: {scope: BootstrapHostScope
       status: currentStartupItem.status}) !== startupRoute
     || !currentConfig || currentConfig.deviceId !== config.deviceId || currentConfig.organizationId !== intent.organizationId
     || normalizeHqUrl(currentConfig.hqUrl) !== intent.origin) throw new Error('setup_runtime_startup_changed');
-  const currentStartupPolicy = await step(() => loadVerifiedWorkspacePolicy(startup.policy!, startupItem.workspaceId));
-  verifyServerAuthorizedPolicy({policy: currentStartupPolicy, publicKeyEd25519: enrollment.serverPublicKeyEd25519,
-    organizationId: intent.organizationId, workspaceId: startupItem.workspaceId});
+  const currentStartupPolicy = await currentPolicy(startup.policy!, startupItem.workspaceId);
   if (codexSetupSessionPolicyHash(currentStartupPolicy) !== startupPolicyHash) throw new Error('setup_runtime_startup_changed');
-  await step(() => assertWorkspaceAuthorizationCurrent(startupItem.workspaceId, currentStartupPolicy.serverAuthorization!));
-  await step(() => assertWorkspaceAuthorizationCurrent(item.workspaceId, policy.serverAuthorization!));
+  // The proof outlasts one renewal, so the authorization loaded first may be superseded by now. Only the same policy
+  // content under a current authorization confirms it; the receipt still ends with the authorization loaded first.
+  const currentItemPolicy = await currentPolicy(policyPath, item.workspaceId);
+  if (codexSetupSessionPolicyHash(currentItemPolicy) !== policyHash) throw new Error('setup_runtime_policy_changed');
   return parseLocalCodexSetupReadiness({schema: 'dharma.local-codex-setup-readiness/v1',
     operationId: intent.operationId, organizationId: intent.organizationId, membershipId: session.identity.membershipId,
     deviceId: config.deviceId, workspaceId: item.workspaceId, repositoryBindingId: roleScope.repositoryBindingId,
     repositoryAgentId: roleScope.repositoryAgentId, endpointId: roleScope.endpointId, sessionBindingId: binding.bindingId,
     sessionId: binding.sessionId, repositoryFingerprint: intent.repositoryFingerprint, policyRevision: policy.revision,
-    policyHash: codexSetupSessionPolicyHash(policy), manifestHash: content.manifestHash, catalogHash: content.catalogHash,
+    policyHash, manifestHash: content.manifestHash, catalogHash: content.catalogHash,
     bundleId: content.bundleId, bundleHash: content.bundleHash, activeReceiptHash: anchor.receiptHash,
     roleRevision: item.repositoryRole!.revision, roleProfileHash: item.repositoryRole!.profileHash, nativeSkillHash: content.skillsHash,
     contractDigest: intent.contractDigest, cliVersion: VERSION, relayPid, relayPolledAt: poll.at,
@@ -3287,8 +3297,14 @@ export async function createCodexBootstrapCompletionOwner(scope: BootstrapHostSc
       const disposition = firstLearning ?? retained?.firstLearning;
       if (!disposition) throw new Error('setup_runtime_first_learning_unconfirmed');
       // Keep the original execution's disposition; reobserve all live state.
-      return runCodexBootstrapHostScope(scope, current => observeCodexBootstrapRuntime(
-        current, vault, disposition, intentDigest, retained === undefined));
+      try {
+        return await runCodexBootstrapHostScope(scope, current => observeCodexBootstrapRuntime(
+          current, vault, disposition, intentDigest, retained === undefined));
+      } catch (error) {
+        // Verification answers only true or false; execution reports the first observation itself.
+        if (retained && observeFailure) reportCodexSetupFailure(observeFailure, error, 'completion');
+        throw error;
+      }
     }});
   return Object.freeze({
     execute: async (lease: Readonly<CodexSetupExecutionLease>) => {
