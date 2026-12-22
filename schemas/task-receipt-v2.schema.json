@@ -21,6 +21,11 @@
     "taskClass": {
       "description": "Present when the task was dispatched as a contained task: no action decision, run only on a Linux host with a usable command sandbox.",
       "const": "contained"
+    },
+    "changedFileCount": {
+      "description": "Files the task had changed in its copy at the last completed check. Absent when no check completed.",
+      "type": "integer",
+      "minimum": 0
     }
   },
   "$defs": {

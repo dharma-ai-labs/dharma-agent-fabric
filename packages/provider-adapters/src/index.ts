@@ -300,6 +300,12 @@ function windowsArgumentUnits(argument: string): number {
   return units;
 }
 
+// The command sandbox limits shell commands only. Codex connectors, plugins and web search run outside
+// it and are on by default, so a task without network would still reach the user's online accounts.
+const CODEX_LOCAL_TOOLS_ONLY = [
+  '-c', 'features.apps=false', '-c', 'features.plugins=false', '-c', 'web_search="disabled"',
+];
+
 export async function executeProviderTask(input: {
   provider: ProviderId;
   workspace: string;
@@ -352,8 +358,8 @@ export async function executeProviderTask(input: {
       '-c', 'mcp_servers.dharma_task_knowledge.enabled_tools=["read_document","catalog_search","catalog_concept"]',
     ] : [];
     argv = input.allowWrites
-      ? ['exec', '--ignore-user-config', '--json', '--ignore-rules', ...(configuredModel ? ['--model', configuredModel] : []), '--color', 'never', '--sandbox', 'workspace-write', '-c', 'sandbox_workspace_write.network_access=false', '-C', input.workspace, '-']
-      : ['exec', '--ignore-user-config', '--json', '--ignore-rules', ...(configuredModel ? ['--model', configuredModel] : []), '--color', 'never', '--sandbox', 'read-only', ...knowledgeConfig, '-C', input.workspace, '-'];
+      ? ['exec', '--ignore-user-config', '--json', '--ignore-rules', ...(configuredModel ? ['--model', configuredModel] : []), '--color', 'never', '--sandbox', 'workspace-write', '-c', 'sandbox_workspace_write.network_access=false', ...CODEX_LOCAL_TOOLS_ONLY, '-C', input.workspace, '-']
+      : ['exec', '--ignore-user-config', '--json', '--ignore-rules', ...(configuredModel ? ['--model', configuredModel] : []), '--color', 'never', '--sandbox', 'read-only', ...CODEX_LOCAL_TOOLS_ONLY, ...knowledgeConfig, '-C', input.workspace, '-'];
   } else if (input.provider === 'claude') {
     command = 'claude';
     const configuredModel = (process.env.DHARMA_CLAUDE_MODEL || '').trim();
