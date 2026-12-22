@@ -21,6 +21,7 @@ import {reportCodexSetupFailure, type CodexSetupFailureDiagnostic} from './codex
 import {startupPreflightFailure} from './relayAutostart.js';
 import {isNamedSessionOwnerReceipt} from './namedSessionTrust.js';
 import {parseNamedCodexSkillObservation} from './namedCodexSkillDiscovery.js';
+import {readCurrentWorkspaceAuthorization} from './workspaceAuthorizationRead.js';
 import {discoverRepositoryRoleMetadata} from './repositoryRoleMetadata.js';
 import {repositoryRelayObservationReady} from './repositoryRelaySupervisor.js';
 import {selectDeviceWorkspace, workspaceIdForDevice} from './onboardingWorkspace.js';
@@ -112,7 +113,7 @@ async function fixture(t: {after(fn: () => Promise<void>): void}) {
     resolve, Date, canonicalize, sha256, codexSetupSessionPolicyHash, selectDeviceWorkspace, parseLocalCodexSetupReadiness, parseNamedCodexSkillObservation,
     isNamedSessionOwnerReceipt, repositoryRelayObservationReady, discoverRepositoryRoleMetadata,
     assertCodexSetupSessionPostCommitAcknowledged: () => {}, clearCodexSetupSessionPostCommitAcknowledgment,
-    ENTRY_URL: 'file:///synthetic/index.js',
+    readCurrentWorkspaceAuthorization, ENTRY_URL: 'file:///synthetic/index.js',
     fileURLToPath: (value: string | URL) => new URL(value).pathname.endsWith('/bin.js') ? resolve(root, 'bin.js') : entry,
     VERSION: '0.2.153',
     process: {platform: 'linux', execPath: 'synthetic-node', getuid: () => 1000},
@@ -734,6 +735,25 @@ test('actual runtime-state reader enforces ownership, private mode, bounds and u
   f.prepared.scope.close();
   await assert.rejects(read('synthetic-owned-state', f.prepared.scope), /scope_unavailable/);
   assert.equal(opens, 3);
+});
+
+test('actual runtime-state reader is not interrupted by the relay replacing its poll file between two scope checks', async t => {
+  const f = await fixture(t), bytes = Buffer.from('{"pid":102}\n');
+  let ino = 2n;
+  const stat = () => ({dev: 1n, ino, nlink: 1n, size: BigInt(bytes.length), mtimeNs: ino, ctimeNs: ino,
+    mode: 0o100600n, uid: 1000n, gid: 1000n, isFile: () => true, isSymbolicLink: () => false});
+  const read = await declaration('readBootstrapRuntimeJson', {Buffer, JSON, fsConstants, process: {getuid: () => 1000},
+    lstat: async () => stat(),
+    open: async () => {
+      const opened = stat();
+      return {stat: async () => opened, close: async () => {},
+        read: async (target: Buffer) => {bytes.copy(target); return {bytesRead: bytes.length};}};
+    }}) as (path: string, scope: typeof f.prepared.scope) => Promise<unknown>;
+  // Each scope check requalifies the host, which takes long enough for the relay to replace the file.
+  const scope = {...f.prepared.scope, step: async <T>(operation: () => Promise<T>) => {
+    const result = await f.prepared.scope.step(operation); ino++; return result;
+  }};
+  assert.deepEqual(await read('synthetic-owned-state', scope), {pid: 102});
 });
 
 for (const withdrawAfterOpen of [false, true]) {
