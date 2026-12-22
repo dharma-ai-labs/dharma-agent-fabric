@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.dharma-ai.io/named-session-readiness/v1",
+  "title": "Named-session readiness from its local owner",
+  "$comment": "writeAccess was added to v1 as an optional field. Only a session that started without a top-level write folder sends it; every other reply is unchanged.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["ok", "schema", "name", "bindingId", "sessionId", "organizationId", "repositoryBindingId", "workspaceId", "endpointId", "membershipId", "deviceId", "provider", "nativeSkill"],
+  "properties": {
+    "ok": {"const": true},
+    "schema": {"const": "dharma.named-session-readiness/v1"},
+    "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,47}$(?![\\s\\S])"},
+    "bindingId": {"type": "string", "format": "uuid"},
+    "sessionId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$(?![\\s\\S])"},
+    "organizationId": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$(?![\\s\\S])"},
+    "repositoryBindingId": {"type": "string", "format": "uuid"},
+    "workspaceId": {"type": "string", "format": "uuid"},
+    "endpointId": {"type": "string", "format": "uuid"},
+    "membershipId": {"type": "string", "format": "uuid"},
+    "deviceId": {"type": "string", "format": "uuid"},
+    "provider": {"const": "codex"},
+    "nativeSkill": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "nativeDiscovered", "bundleId", "bundleHash", "catalogHash", "manifestHash", "skillsHash", "observedAt"],
+      "properties": {
+        "schema": {"const": "dharma.named-codex-skill-observation/v1"},
+        "nativeDiscovered": {"const": true},
+        "bundleId": {"type": "string", "format": "uuid"},
+        "bundleHash": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$(?![\\s\\S])"},
+        "catalogHash": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$(?![\\s\\S])"},
+        "manifestHash": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$(?![\\s\\S])"},
+        "skillsHash": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$(?![\\s\\S])"},
+        "observedAt": {"type": "string", "format": "date-time"}
+      }
+    },
+    "writeAccess": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "reason", "message"],
+      "properties": {
+        "state": {"const": "read_only"},
+        "reason": {"const": "no_approved_top_level_write_folder"},
+        "message": {
+          "const": "This session is read-only because no top-level write folder was approved when it started. It can answer questions and report readiness, but it cannot change files. To change files, use Codex directly in this repository."
+        }
+      }
+    }
+  }
+}

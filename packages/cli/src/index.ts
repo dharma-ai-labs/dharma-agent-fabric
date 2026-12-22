@@ -140,7 +140,7 @@ import { createDemoWatchHealthRecorder } from './demoWatchHealth.js';
 import { demoWatchStatus, disableDemoWatch, enableDemoWatch, inspectDemoWatchSupervisor,
   type DemoWatchControlDependencies } from './demoWatchControl.js';
 import { namedSessionPaths, namedSessionRequest, readNamedSession, saveNamedSession,
-  parseNamedSessionWriteAccess, runNamedSessionService, type NamedSessionRegistration } from './namedSessionService.js';
+  namedSessionWriteRoots, parseNamedSessionWriteAccess, runNamedSessionService, type NamedSessionRegistration } from './namedSessionService.js';
 import {NamedSessionTransportFailure, namedSessionReadinessDiagnostic,
   namedSessionReadinessDiagnosticRequested} from './namedSessionTransportDiagnostic.js';
 import { queueNamedSessionEvidence } from './namedSessionEvidence.js';
@@ -6088,8 +6088,13 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
     catch { return { ok: true, name, state: 'stopped', enabled: false }; }
   }
   if (!['start', 'serve'].includes(action)) throw new Error('named_session_action_invalid');
-  if (!flags.has('apply')) return { ok: true, planned: true, name, workspaceId,
-    provider: 'codex', localWork: 'workspace_write', peerQuestions: 'read_only', network: 'deny' };
+  if (!flags.has('apply')) {
+    // The plan reads the local approved policy; --apply refreshes and verifies it before the start.
+    const localWork = await loadOrganizationPolicy(resolve(item.path, '.dharma', 'approved-policy.json'))
+      .then(policy => namedSessionWriteRoots(policy.tasks.writePaths).length ? 'workspace_write' : 'read_only', () => 'unconfirmed');
+    return { ok: true, planned: true, name, workspaceId,
+      provider: 'codex', localWork, peerQuestions: 'read_only', network: 'deny' };
+  }
   await step(async () => verifyNamedSessionVisibleSkill(
     await verifyAgentFabricSkillInstallation({ provider: 'codex', workspace: item.path }),
     await repositorySharedReady(item)));
@@ -6184,8 +6189,7 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
     startupPhase = 'policy';
     const policyPath = resolve(item.path, '.dharma', 'approved-policy.json');
     const policy = await startupStep(() => refreshVerifiedWorkspacePolicyForTransmission(policyPath, workspaceId, fabric));
-    const writeRoots = policy.tasks.writePaths.filter(path => /^[a-zA-Z0-9_-]+\/\*\*$/.test(path))
-      .map(path => path.slice(0, -3));
+    const writeRoots = namedSessionWriteRoots(policy.tasks.writePaths);
     // An empty list is valid: both sandboxes stay read-only and authorizeLocalWork refuses every task.
     startupPhase = 'registration';
     let registration = existing, pending: NamedSessionRegistration | undefined;

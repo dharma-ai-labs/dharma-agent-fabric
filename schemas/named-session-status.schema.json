@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.dharma-ai.io/named-session-status/v1",
+  "title": "Running named-session status from its local owner",
+  "$comment": "writeAccess was added to v1 as an optional field. Only a session that started without a top-level write folder sends it; every other reply is unchanged.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["ok", "schema", "name", "bindingId", "sessionId", "organizationId", "repositoryBindingId", "workspaceId", "endpointId", "membershipId", "deviceId", "provider", "state", "budget", "queued", "admission", "lastObservation", "lastWork"],
+  "properties": {
+    "ok": {"const": true},
+    "schema": {"const": "dharma.named-session-status/v1"},
+    "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,47}$(?![\\s\\S])"},
+    "bindingId": {"type": "string", "format": "uuid"},
+    "sessionId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$(?![\\s\\S])"},
+    "organizationId": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$(?![\\s\\S])"},
+    "repositoryBindingId": {"type": "string", "format": "uuid"},
+    "workspaceId": {"type": "string", "format": "uuid"},
+    "endpointId": {"type": "string", "format": "uuid"},
+    "membershipId": {"type": "string", "format": "uuid"},
+    "deviceId": {"type": "string", "format": "uuid"},
+    "provider": {"const": "codex"},
+    "state": {"enum": ["running", "executing", "stopping", "quiescing", "resuming", "quiesced", "draining"]},
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["maximumCents", "reservedCents", "actualCents"],
+      "properties": {
+        "maximumCents": {"type": "integer", "minimum": 1, "maximum": 10000},
+        "reservedCents": {"type": "integer", "minimum": 0},
+        "actualCents": {"type": "null"}
+      }
+    },
+    "queued": {"type": "integer", "minimum": 0, "maximum": 8},
+    "admission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["generation", "fenceId", "state", "pending"],
+      "properties": {
+        "generation": {"type": "string", "format": "uuid"},
+        "fenceId": {"anyOf": [{"type": "string", "format": "uuid"}, {"type": "null"}]},
+        "state": {"enum": ["open", "quiescing", "resuming", "stopping", "quiesced", "draining"]},
+        "pending": {"type": "integer", "minimum": 0, "maximum": 8}
+      }
+    },
+    "lastObservation": {
+      "$comment": "Diagnostic record of the last inbox poll. Its other fields depend on state and are not part of this contract.",
+      "type": "object",
+      "required": ["state"],
+      "properties": {"state": {"type": "string", "pattern": "^[a-z_]{1,64}$(?![\\s\\S])"}}
+    },
+    "lastWork": {
+      "anyOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["workId", "state", "receiptHash", "updatedAt"],
+          "properties": {
+            "workId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$(?![\\s\\S])"},
+            "state": {"enum": ["executing", "completed", "failed", "interrupted"]},
+            "receiptHash": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$(?![\\s\\S])"},
+            "updatedAt": {"type": "string", "format": "date-time"}
+          }
+        }
+      ]
+    },
+    "writeAccess": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "reason", "message"],
+      "properties": {
+        "state": {"const": "read_only"},
+        "reason": {"const": "no_approved_top_level_write_folder"},
+        "message": {
+          "const": "This session is read-only because no top-level write folder was approved when it started. It can answer questions and report readiness, but it cannot change files. To change files, use Codex directly in this repository."
+        }
+      }
+    },
+    "taskExports": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "pending", "delivered", "acceptedLearningObservation"],
+      "properties": {
+        "state": {"enum": ["idle", "delivered", "pending", "blocked"]},
+        "pending": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+        "delivered": {"type": "integer", "minimum": 0},
+        "code": {"type": "string"},
+        "lastReceipt": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ok", "organizationId", "correlationId", "receipt"],
+          "properties": {
+            "ok": {"const": true},
+            "organizationId": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$(?![\\s\\S])"},
+            "correlationId": {"type": "string"},
+            "receipt": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "status", "exportHash", "contentExpiresAt", "acceptedLearningObservation"],
+              "properties": {
+                "id": {"type": "string"},
+                "status": {"enum": ["retained", "duplicate"]},
+                "exportHash": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$(?![\\s\\S])"},
+                "contentExpiresAt": {"type": "string", "format": "date-time"},
+                "acceptedLearningObservation": {"const": false}
+              }
+            }
+          }
+        },
+        "acceptedLearningObservation": {"const": false}
+      }
+    }
+  }
+}

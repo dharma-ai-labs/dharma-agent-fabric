@@ -95,7 +95,7 @@ test('the readiness command reports a read-only session with fixed text and refu
     namedSessionRequest: async () => ({ok: true, schema: 'dharma.named-session-readiness/v1', name: 'reviewer',
       bindingId: 'binding', sessionId: 'session', ...identity, nativeSkill: nativeSkill(), ...extra}),
     NamedSessionTransportFailure: class extends Error {}, parseNamedCodexSkillObservation,
-    parseNamedSessionWriteAccess: Reflect.get(service, 'parseNamedSessionWriteAccess'),
+    parseNamedSessionWriteAccess: service.parseNamedSessionWriteAccess,
   }) as (action: string, flags: Map<string, string | boolean>) => Promise<Record<string, unknown>>;
   const flags = new Map<string, string | boolean>([['name', 'reviewer'], ['workspace-id', 'workspace']]);
   assert.equal(Object.hasOwn(await run('readiness', flags), 'writeAccess'), false);
@@ -124,7 +124,7 @@ test('a planned start reports the access the approved policy gives', async () =>
         assert.equal(path, resolve('/fixture/repository', '.dharma', 'approved-policy.json'));
         if (!writePaths) throw new Error('PRIVATE_POLICY_FAILURE');
         return {tasks: {writePaths: [...writePaths]}};
-      }, namedSessionWriteRoots: Reflect.get(service, 'namedSessionWriteRoots'),
+      }, namedSessionWriteRoots: service.namedSessionWriteRoots,
     }) as (action: string, flags: Map<string, string | boolean>) => Promise<Record<string, unknown>>;
     assert.deepEqual(await run('start', new Map([['name', 'reviewer'], ['workspace-id', 'workspace']])), {ok: true, planned: true,
       name: 'reviewer', workspaceId: 'workspace', provider: 'codex', localWork, peerQuestions: 'read_only', network: 'deny'});

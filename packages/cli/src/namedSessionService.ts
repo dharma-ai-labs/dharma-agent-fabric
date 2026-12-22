@@ -25,9 +25,14 @@ export interface NamedSessionRegistration {
   maintenanceFence?: {fenceId:string; generation:string; restartPermitted?:true};
 }
 
-/** Reported only by a session whose policy approves no top-level write folder. */
-export const namedSessionReadOnly = Object.freeze({state: 'read_only', reason: 'no_approved_write_folder',
-  message: 'This session is read-only because no write folder is approved for this repository. '
+/** The sandbox takes whole top-level folders only, so a nested path such as docs/guide/** is not a write root. */
+export function namedSessionWriteRoots(writePaths: readonly string[]): string[] {
+  return writePaths.filter(path => /^[a-zA-Z0-9_-]+\/\*\*$/.test(path)).map(path => path.slice(0, -3));
+}
+
+/** Reported only by a session that started without a top-level write folder. */
+export const namedSessionReadOnly = Object.freeze({state: 'read_only', reason: 'no_approved_top_level_write_folder',
+  message: 'This session is read-only because no top-level write folder was approved when it started. '
     + 'It can answer questions and report readiness, but it cannot change files. '
     + 'To change files, use Codex directly in this repository.'} as const);
 
