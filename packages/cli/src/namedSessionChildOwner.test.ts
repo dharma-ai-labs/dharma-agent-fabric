@@ -173,3 +173,22 @@ test('actual supervisor declaration drains its fresh C-only session child before
   await supervise(signal.signal);
   assert.ok(child); assert.ok(child.exitCode !== null || child.signalCode !== null);
 });
+
+test('the standing supervisor keeps the cause of a failed session start for the person who asked for it', async () => {
+  const source = await readFile(new URL('../src/index.ts', import.meta.url), 'utf8');
+  const ast = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true);
+  const node = ast.statements.find(value => ts.isFunctionDeclaration(value) && value.name?.text === 'superviseNamedSessions')!;
+  const output = ts.transpileModule(node.getText(ast), {compilerOptions: {target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.CommonJS}});
+  const signal = new AbortController(), failure = new Error('named_session_startup_failed'), recorded: unknown[] = [];
+  const dependencies = {process: {platform: 'linux', stderr: {write: () => {}}}, createNamedSessionChildOwner,
+    resolve, dharmaHome: () => '/fixture', setTimeout, clearTimeout,
+    access: async () => {throw new Error('synthetic vault absent');},
+    readdir: async () => [{name: 'reviewer', isDirectory: () => true}],
+    readNamedSession: async () => ({enabled: true, name: 'reviewer', identity: {workspaceId: 'synthetic_workspace'}}),
+    recordNamedSessionStartFailure: async (...args: unknown[]) => {recorded.push(args); throw new Error('synthetic disk full');},
+    namedSessionCommand: async () => {signal.abort(); throw failure;}};
+  const supervise = compileFunction(output.outputText + '\nreturn superviseNamedSessions;', ['exports', ...Object.keys(dependencies)])(
+    {}, ...Object.values(dependencies));
+  await supervise(signal.signal);
+  assert.deepEqual(recorded, [['/fixture', 'reviewer', failure]]);
+});
