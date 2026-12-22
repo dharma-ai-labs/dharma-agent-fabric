@@ -235,6 +235,16 @@ for (const queueFailure of [false, true]) for (const failWork of [false, true]) 
         `https://schemas.dharma-ai.io/named-session-${kind}/v1`, value)).ok;
       assert.equal(await contract('readiness', readiness), true);
       assert.equal(await contract('status', await namedSessionRequest(home, 'implementer', {action: 'status'})), true);
+      // The health file must match the closed schema that its own identifier names.
+      const checkHealth = async (value: Record<string, unknown>) => {
+        const valid = async (candidate: unknown) => (await validateContract(join(import.meta.dirname, 'schemas'),
+          `https://schemas.dharma-ai.io/${String(value.schema).replace(/^dharma\./, '')}`, candidate)).ok;
+        assert.equal(await valid(value), true, `the health file does not match ${String(value.schema)}`);
+        assert.equal(value.schema, 'dharma.named-session-health/v1');
+        for (const invalid of [{private: 'PRIVATE_CANARY'}, {pid: 0}, {observedAt: '2026-09-26'},
+          {schema: 'dharma.named-session-status/v1'}]) assert.equal(await valid({...value, ...invalid}), false);
+      };
+      await checkHealth(idleHealth!);
       assert.deepEqual((await namedSessionRequest(home, 'implementer', {action: 'status'})).budget, beforeReadinessBudget);
       await assert.rejects(namedSessionRequest(home, 'implementer', {action: 'readiness', prompt: 'foreign authority'}),
         /named_session_readiness_unavailable/);
@@ -267,6 +277,7 @@ for (const queueFailure of [false, true]) for (const failWork of [false, true]) 
         controller.abort();
         await service;
         const health = JSON.parse(await readFile(namedSessionPaths(home, 'implementer').health, 'utf8'));
+        await checkHealth(health);
         assert.equal(health.lastWork.state, 'failed');
         assert.equal(health.lastWork.workId, failedId);
         assert.equal(health.budget.reservedCents, 50);
@@ -352,6 +363,7 @@ for (const queueFailure of [false, true]) for (const failWork of [false, true]) 
       assert.equal(turns.length, 3);
       assert.equal((await vault.listPendingCapsuleSyncs()).length, queueFailure ? 0 : 2);
       const health = JSON.parse(await readFile(namedSessionPaths(home, 'implementer').health, 'utf8'));
+      await checkHealth(health);
       assert.equal(health.budget.reservedCents, 75);
       assert.equal(JSON.stringify(health).includes('RAW_CAPTURE_ONLY_TEST_CANARY'), false);
       assert.equal(JSON.stringify(health).includes('RAW_QUEUE_FAILURE_DIAGNOSTIC_MUST_NOT_LEAK'), false);
