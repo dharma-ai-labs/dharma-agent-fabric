@@ -341,6 +341,24 @@ test('complete bootstrap rejects discovered evidence without a synchronization r
   );
 });
 
+test('a first learning sync that stopped on a coded error keeps the code in its reason and as its cause', async () => {
+  const stopped = async (error: Error) => {
+    const result = await synchronizeBootstrapEvidence(async () => { throw error; });
+    try { requireCompletedBootstrapEvidence(result, 1); } catch (failure) { return { result, failure: failure as Error }; }
+    return assert.fail('an incomplete synchronization was accepted');
+  };
+  const busy = await stopped(new Error('connection_anchor_busy'));
+  assert.equal(busy.result.errorCode, 'connection_anchor_busy');
+  assert.match(busy.failure.message, /capture_unavailable:connection_anchor_busy/);
+  assert.equal((busy.failure.cause as Error).message, 'connection_anchor_busy');
+  const late = await stopped(Object.assign(new Error('Relay response timed out.'), { code: 'relay_response_timeout' }));
+  assert.equal((late.failure.cause as Error).message, 'relay_response_timeout');
+  // A message or a code that is not a plain code never becomes one.
+  const text = await stopped(Object.assign(new Error('privatetokenplaceholder'), { code: 'Private Value' }));
+  assert.equal(text.result.errorCode, 'evidence_capture_failed');
+  assert.equal(`${text.failure.message}${(text.failure.cause as Error).message}`.includes('private'), false);
+});
+
 test('complete bootstrap accepts an empty discovery set or synchronized evidence', () => {
   assert.doesNotThrow(() => requireCompletedBootstrapEvidence({
     state: 'deferred',

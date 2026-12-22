@@ -193,3 +193,74 @@ test('control: a stopping loop with nobody ahead of it still signs, as before th
   const run=api(),inLoop=lineSignal(),scope=input(),loop=new AbortController();loop.abort();
   assert.equal(await inLoop(loop.signal,()=>run(scope,async lease=>{await lease.assertHeld();return 'signed';})),'signed');
 });
+
+// Setup runs next to a standing relay and a named session, which take the control again and again. At intervals, a
+// process that has just released it leaves a short gap before its own next root, so that a waiter in another process can take it.
+test('after a hold, this process leaves a gap before its next root takes signing control, and the caller does not wait for it',async()=>{
+  const run=api(),scope=input();
+  const started=Date.now();await run(scope,async()=>'first');const first=Date.now();
+  await run(scope,async()=>'second');const second=Date.now();
+  assert.ok(second-first>=80,`the next root waited ${second-first} ms`);
+  assert.ok(second-first<5_000);
+  assert.ok(first-started<5_000);
+});
+
+test('a run of requests pays for a gap at most once in each interval, not after each hold',async()=>{
+  const run=api(),scope=input(),started=Date.now();
+  for(let hold=0;hold<30;hold++)await run(scope,async()=>undefined);
+  // A gap after each hold would take 2.9 s before the last one could start.
+  const took=Date.now()-started;
+  assert.ok(took<2_500,`30 holds took ${took} ms`);
+});
+
+test('a setup hold leaves no gap, so setup is not slowed between its own requests',async()=>{
+  const run=api(),scope=input(),setup={...scope,hostScope:{signal:new AbortController().signal,current:async()=>true}};
+  let left=0;await run(setup,async()=>{left=Date.now();});
+  let entered=0;await run(setup,async()=>{entered=Date.now();});
+  assert.ok(entered-left<80,`the next setup root waited ${entered-left} ms`);
+});
+
+test('control: a stopping relay loop with nobody ahead of it still finishes its request during the gap',async()=>{
+  const run=api(),inLoop=lineSignal(),scope=input(),loop=new AbortController();
+  await run(scope,async()=>undefined);loop.abort();
+  assert.equal(await settle(inLoop(loop.signal,()=>run(scope,async()=>'finished'))),'finished');
+});
+
+test('a setup waiter is admitted within seconds while another process takes signing control back to back',async()=>{
+  const run=api(),scope=input(),module=new URL('./index.js',import.meta.url).href;
+  // Two loops, as a relay with two workspaces has: one of them is always ready when the other releases.
+  const child=spawn(process.execPath,['--input-type=module','-e',`import {withDeviceSigningControl} from ${JSON.stringify(module)};
+const config=JSON.parse(process.argv[1]),wait=ms=>new Promise(accept=>setTimeout(accept,ms));let holds=0;
+const loop=async()=>{for(;;){try{await withDeviceSigningControl({config},()=>wait(60));if(++holds===3)process.stdout.write('busy;');}
+catch(error){if(error.message!=='connection_anchor_busy')throw error;}}};
+await Promise.all([loop(),loop()]);`,JSON.stringify(scope.config)],{stdio:['ignore','pipe','inherit'],windowsHide:true});
+  const exited=new Promise(accept=>child.once('exit',accept));
+  try{
+    await new Promise<void>((accept,reject)=>{child.stdout!.once('data',()=>accept());child.once('exit',()=>reject(Error('child exited')));});
+    const waits:number[]=[];
+    for(let request=0;request<5;request++){
+      const started=Date.now();
+      // Setup checks its scope before and after every step of taking the lock, and each check takes a moment.
+      const answer=await settle(run({...scope,hostScope:{signal:new AbortController().signal,
+        current:async()=>{await delay(3);return true;}}},async()=>'admitted'));
+      assert.equal(answer,'admitted');waits.push(Date.now()-started);
+    }
+    assert.ok(Math.max(...waits)<5_000,`waits ${waits.join(', ')} ms`);
+  }finally{child.kill('SIGKILL');await exited;}
+});
+
+test('a setup waiter outlasts the 10 s lock wait of another process, and an ordinary one still gives up after it',async()=>{
+  const run=api(),scope=input(),other=childHolder(scope),controller=new AbortController();
+  try{
+    await other.saw('held');
+    const setup=settle(run({...scope,config:{...scope.config},hostScope:{signal:controller.signal,current:async()=>!controller.signal.aborted}},
+      async()=>'admitted'));
+    await delay(11_000);other.child.stdin!.end('go');await other.saw('released');
+    assert.equal(await setup,'admitted');
+  }finally{controller.abort();other.child.kill();}
+  const next=childHolder(scope);
+  try{
+    await next.saw('held');
+    assert.equal(await settle(run(scope,async()=>assert.fail('admitted while another process holds'))),'connection_anchor_busy');
+  }finally{next.child.kill();}
+});
