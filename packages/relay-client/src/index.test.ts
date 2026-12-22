@@ -4,7 +4,7 @@ import { createHash, createPublicKey, generateKeyPairSync, randomUUID, verify, t
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import {
   AgentFabricClient, RELAY_ACKNOWLEDGEMENT_TIMEOUT_MS,
   AgentFabricRequestError,
@@ -40,6 +40,18 @@ import {
 import type { SecureSecretStore } from '@dharma-ai-labs/agent-fabric-secure-store';
 // The relay client that v0.2.225 ships, at the exact version it pins, for the earlier-version tests.
 import { AgentFabricClient as EarlierReleaseClient } from 'agent-fabric-relay-client-v0.2.38';
+
+// A process leaves 100 ms after each signing control hold before its next one, and that gap is a timeout too. It has to
+// end on real timers before a test mocks them, and a hold released under the mock has to end its gap before the reset.
+const SIGNING_GAP_MS = 100;
+async function mockTimeouts(t: TestContext) {
+  await new Promise(accept => setTimeout(accept, SIGNING_GAP_MS + 50));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+}
+function restoreTimeouts(t: TestContext) {
+  t.mock.timers.tick(SIGNING_GAP_MS);
+  t.mock.timers.reset();
+}
 
 function memoryStore(): SecureSecretStore {
   const values = new Map<string, string>();
@@ -1804,14 +1816,14 @@ test('a relay that never acknowledges fails with the stable relay_response_timeo
   Object.defineProperty(globalThis, 'WebSocket', { configurable: true, value: SilentSocket, writable: true });
   try {
     const client = await AgentFabricClient.open({ configPath, statePath: resolve(root, 'state.json'), store });
-    t.mock.timers.enable({ apis: ['setTimeout'] });
+    await mockTimeouts(t);
     await assert.rejects(client.openSession(), (error: Error & { code?: unknown }) => {
       assert.equal(error.code, 'relay_response_timeout');
       assert.equal(error.message, 'Relay response timed out.');
       return true;
     });
   } finally {
-    t.mock.timers.reset();
+    restoreTimeouts(t);
     Object.defineProperty(globalThis, 'WebSocket', { configurable: true, value: originalWebSocket, writable: true });
   }
 });
@@ -1912,10 +1924,10 @@ test('a relay that never accepts the connection fails at the connect limit, send
   const relay = scriptedRelay({ onCreate: () => t.mock.timers.tick(limit) });
   await withRelaySocket(relay.Socket, async () => {
     const client = await AgentFabricClient.open({ configPath: f.configPath, statePath: f.statePath, store: f.store });
-    t.mock.timers.enable({ apis: ['setTimeout'] });
+    await mockTimeouts(t);
     try {
       await assert.rejects(client.openSession(), isConnectTimeout);
-    } finally { t.mock.timers.reset(); }
+    } finally { restoreTimeouts(t); }
   });
   assert.equal(relay.sockets.length, 1);
   assert.equal(relay.sockets[0]!.sent.length, 0, 'a connect timeout means the request was never sent');
@@ -1937,10 +1949,10 @@ test('a connection accepted just inside the limit keeps the full acknowledgement
   });
   await withRelaySocket(relay.Socket, async () => {
     const client = await AgentFabricClient.open({ configPath: f.configPath, statePath: f.statePath, store: f.store });
-    t.mock.timers.enable({ apis: ['setTimeout'] });
+    await mockTimeouts(t);
     try {
       assert.deepEqual(await client.openSession(), { ok: true });
-    } finally { t.mock.timers.reset(); }
+    } finally { restoreTimeouts(t); }
   });
   assert.equal(relay.sockets[0]!.sent.length, 1);
   assert.equal(await storedPending(f.statePath), null);
@@ -1952,10 +1964,10 @@ test('a socket that opens after the connect limit never sends the request', asyn
   const relay = scriptedRelay({ onCreate: () => t.mock.timers.tick(limit) });
   await withRelaySocket(relay.Socket, async () => {
     const client = await AgentFabricClient.open({ configPath: f.configPath, statePath: f.statePath, store: f.store });
-    t.mock.timers.enable({ apis: ['setTimeout'] });
+    await mockTimeouts(t);
     try {
       await assert.rejects(client.openSession(), isConnectTimeout);
-    } finally { t.mock.timers.reset(); }
+    } finally { restoreTimeouts(t); }
   });
   relay.sockets[0]!.open();
   await new Promise(accept => setImmediate(accept));
@@ -1971,10 +1983,10 @@ test('retrying a request that hit the connect limit sends the original signed re
   });
   await withRelaySocket(relay.Socket, async () => {
     const client = await AgentFabricClient.open({ configPath: f.configPath, statePath: f.statePath, store: f.store });
-    t.mock.timers.enable({ apis: ['setTimeout'] });
+    await mockTimeouts(t);
     try {
       await assert.rejects(client.openSession(), isConnectTimeout);
-    } finally { t.mock.timers.reset(); }
+    } finally { restoreTimeouts(t); }
     const pending = await storedPending(f.statePath);
     assert.ok(pending, 'the signed request is kept after a connect timeout');
     assert.deepEqual(await client.signedPost('/agent-fabric/sessions', JSON.parse(pending.body)), { ok: true });
@@ -2001,15 +2013,15 @@ test('a kept request already sent before a connect timeout is sent again unchang
   });
   await withRelaySocket(relay.Socket, async () => {
     const client = await AgentFabricClient.open({ configPath: f.configPath, statePath: f.statePath, store: f.store });
-    t.mock.timers.enable({ apis: ['setTimeout'] });
+    await mockTimeouts(t);
     try {
       await assert.rejects(client.openSession(), (error: Error & { code?: unknown }) => error.code === 'relay_response_timeout');
-    } finally { t.mock.timers.reset(); }
+    } finally { restoreTimeouts(t); }
     const pending = (await storedPending(f.statePath))!;
-    t.mock.timers.enable({ apis: ['setTimeout'] });
+    await mockTimeouts(t);
     try {
       await assert.rejects(client.signedPost('/agent-fabric/sessions', JSON.parse(pending.body)), isConnectTimeout);
-    } finally { t.mock.timers.reset(); }
+    } finally { restoreTimeouts(t); }
     assert.deepEqual(await client.signedPost('/agent-fabric/sessions', JSON.parse(pending.body)), { ok: true });
     const sends = relay.sockets.flatMap(socket => socket.sent)
       .map(serialized => JSON.parse(serialized) as { headers: Record<string, string> });
