@@ -118,10 +118,18 @@ test('actual bootstrap continuation reports fixed owner diagnostics while preser
 test('runtime classifications agree with the closed schema and reject private fields', async () => {
   const schema = JSON.parse(await readFile(new URL('../../../schemas/codex-setup-failure-diagnostic.schema.json', import.meta.url), 'utf8'));
   const validate = new Ajv2020({strict: true}).compile(schema);
+  // A startup code is accepted only in the form a startup preflight refusal reports.
+  const refusalOnly: string[] = [];
   for (const category of schema.properties.category.anyOf[1].enum) {
-    const event = classifyCodexSetupFailure(new Error(category), 'completion');
+    let event = classifyCodexSetupFailure(new Error(category), 'completion');
+    if (event.category !== category) {
+      refusalOnly.push(category);
+      event = classifyCodexSetupFailure(new Error(`startup_preflight:${category}`), 'completion');
+    }
     assert.equal(event.category, category); assert.equal(validate(event), true);
   }
+  assert.deepEqual(refusalOnly, ['autostart_conflict', 'relay_runtime_upgrade_required', 'relay_workspace_conflict',
+    'wsl_host_startup_unavailable', 'startup_preflight_unavailable']);
   for (const stage of schema.properties.stage.enum) {
     const event = classifyCodexSetupFailure(new Error(`agent_fabric_onboarding_${stage}: private-placeholder`),
       stage === 'completion' ? 'completion' : 'bootstrap');
@@ -156,4 +164,19 @@ test('setup codes that name their own fix are classified and allowed by the clos
     const diagnostic = classifyCodexSetupFailure(new Error('private-placeholder', {cause: new Error(category)}), 'bootstrap');
     assert.equal(diagnostic.category, category); assert.equal(validate(diagnostic), true, category);
   }
+});
+
+test('startup codes are classified only from a startup preflight refusal, never from a later failure', async () => {
+  const schema = JSON.parse(await readFile(new URL('../../../schemas/codex-setup-failure-diagnostic.schema.json', import.meta.url), 'utf8'));
+  const validate = new Ajv2020({strict: true}).compile(schema);
+  for (const code of ['autostart_conflict', 'relay_runtime_upgrade_required', 'relay_workspace_conflict',
+    'wsl_host_startup_unavailable', 'startup_preflight_unavailable']) {
+    const refused = classifyCodexSetupFailure(new Error(`startup_preflight:${code}`), 'completion');
+    assert.equal(refused.category, code); assert.equal(validate(refused), true, code);
+    const late = classifyCodexSetupFailure(new Error('agent_fabric_onboarding_autostart: private-placeholder',
+      {cause: new Error(code)}), 'bootstrap');
+    assert.equal(late.stage, 'autostart'); assert.equal(late.category, 'setup_runtime_unclassified', code);
+  }
+  assert.equal(classifyCodexSetupFailure(new Error('startup_preflight:private_placeholder'), 'completion').category,
+    'setup_runtime_unclassified');
 });

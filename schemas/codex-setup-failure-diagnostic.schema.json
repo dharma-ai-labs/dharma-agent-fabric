@@ -98,7 +98,12 @@
         "named_session_os_transport_invalid",
         "codex_setup_intent_expired",
         "setup_systemd_user_unavailable",
-        "setup_relay_identity_store_unavailable"
+        "setup_relay_identity_store_unavailable",
+        "autostart_conflict",
+        "relay_runtime_upgrade_required",
+        "relay_workspace_conflict",
+        "wsl_host_startup_unavailable",
+        "startup_preflight_unavailable"
         ]}
       ]
     }
