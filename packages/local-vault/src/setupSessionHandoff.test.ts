@@ -443,7 +443,7 @@ test('session outcome parser refuses raw diagnostics, hidden fields and invalid 
     {state: 'unconfirmed', code: 'session_start_unconfirmed'});
 });
 
-test('an unconfirmed outcome may add only a fixed startup category', () => {
+test('an unconfirmed outcome may add only a fixed startup category', async () => {
   const unconfirmed = {state: 'unconfirmed', code: 'session_start_unconfirmed'};
   const classified = {...unconfirmed, category: 'named_session_startup_provider_authentication_required'};
   assert.deepEqual(parseLocalCodexSetupSessionResult(classified), classified);
@@ -452,4 +452,12 @@ test('an unconfirmed outcome may add only a fixed startup category', () => {
     assert.throws(() => parseLocalCodexSetupSessionResult({...unconfirmed, category}), /setup_session_invalid/);
   }
   assert.throws(() => parseLocalCodexSetupSessionResult({...outcome, category: classified.category}), /setup_session_invalid/);
+  const valid = async (value: unknown) => (await validateContract(resolve(import.meta.dirname, '../../../schemas'),
+    'https://schemas.dharma-ai.io/local-codex-setup-session-result/v1', value)).ok;
+  for (const value of [outcome, unconfirmed, classified]) assert.equal(await valid(value), true);
+  for (const value of [{...classified, category: 'private-canary'}, {...classified, category: 'named_session_startup_failed\n'},
+    {...outcome, category: classified.category}, {...unconfirmed, error: 'private-canary'}, {...outcome, sessionPid: 0},
+    {...unconfirmed, code: 'private-canary'}]) {
+    assert.equal(await valid(value), false); assert.throws(() => parseLocalCodexSetupSessionResult(value), /setup_session_invalid/);
+  }
 });

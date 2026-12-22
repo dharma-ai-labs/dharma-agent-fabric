@@ -424,7 +424,11 @@ test('CLI pins provider-adapters published with the Codex 0.179 profile readback
   assert.ok(atLeast(provider.version, '0.1.51'), `provider-adapters ${provider.version} rejects Codex 0.179 profiles`);
   assert.ok(atLeast(evidence.version, '0.2.55'), `evidence-reduction ${evidence.version} is published with the old pin`);
   assert.ok(atLeast(runner.version, '0.1.56'), `task-runner ${runner.version} is published with the old pin`);
-  assert.ok(atLeast(vault.version, '0.1.53'), `local-vault ${vault.version} is published with the old pin`);
+  // local-vault 0.1.53 is on npm and refuses a setup-session result that names its startup category.
+  assert.ok(atLeast(vault.version, '0.1.54'), `local-vault ${vault.version} is published without the setup failure category`);
+  const lock = JSON.parse(await readFile(resolve(sourceRoot, 'package-lock.json'), 'utf8'));
+  assert.equal(lock.packages['packages/local-vault'].version, vault.version);
+  assert.equal(lock.packages['packages/cli'].dependencies[vault.name], vault.version);
   assert.ok(atLeast(cli.version, '0.2.249'), `CLI ${cli.version} is published with the old pins`);
   for (const consumer of [cli, runner, evidence]) assert.equal(consumer.dependencies[provider.name], provider.version);
   for (const consumer of [cli, vault, lifecycle]) assert.equal(consumer.dependencies[evidence.name], evidence.version);

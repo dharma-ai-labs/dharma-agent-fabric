@@ -231,6 +231,10 @@ for (const queueFailure of [false, true]) for (const failWork of [false, true]) 
       for (const key of Object.keys(identity) as Array<keyof typeof identity>) assert.equal(readiness[key], identity[key]);
       assert.equal((readiness.nativeSkill as typeof nativeSkill).bundleHash, nativeSkill.bundleHash);
       assert.equal(nativeReads, 1); assert.equal(turns.length, 0);
+      const contract = async (kind: string, value: unknown) => (await validateContract(join(import.meta.dirname, 'schemas'),
+        `https://schemas.dharma-ai.io/named-session-${kind}/v1`, value)).ok;
+      assert.equal(await contract('readiness', readiness), true);
+      assert.equal(await contract('status', await namedSessionRequest(home, 'implementer', {action: 'status'})), true);
       assert.deepEqual((await namedSessionRequest(home, 'implementer', {action: 'status'})).budget, beforeReadinessBudget);
       await assert.rejects(namedSessionRequest(home, 'implementer', {action: 'readiness', prompt: 'foreign authority'}),
         /named_session_readiness_unavailable/);
@@ -356,6 +360,7 @@ for (const queueFailure of [false, true]) for (const failWork of [false, true]) 
         'https://schemas.dharma-ai.io/provider-session-completion/v1', completion)).ok, true);
       assert.equal((await namedSessionRequest(home, 'implementer', { action: 'status' })).sessionId, binding.sessionId);
       const current = await namedSessionRequest(home, 'implementer', {action:'status'});
+      assert.equal(await contract('status', current), true, 'a status with completed work and an answered question matches its schema');
       const generation = (current.admission as {generation:string}).generation, fenceId = randomUUID();
       const failedFence = randomUUID(), registrationRoot = namedSessionPaths(home, 'implementer').root;
       await chmod(registrationRoot,0o500);
@@ -373,6 +378,7 @@ for (const queueFailure of [false, true]) for (const failWork of [false, true]) 
       const quiesced = await namedSessionRequest(home, 'implementer', {action:'quiesce', fenceId, generation});
       assert.equal(quiesced.state, 'quiesced'); assert.equal(quiesced.pending, 0);
       assert.equal(quiesced.automaticRestartEnabled, false);
+      assert.equal(await contract('status', await namedSessionRequest(home, 'implementer', {action:'status'})), true);
       assert.equal((await readNamedSession(home, 'implementer'))?.enabled, false);
       assert.deepEqual((await readNamedSession(home,'implementer'))?.maintenanceFence,{fenceId,generation});
       assert.equal((await validateContract(join(import.meta.dirname, 'schemas'),

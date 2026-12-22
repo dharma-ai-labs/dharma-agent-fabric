@@ -6,16 +6,18 @@ import {join, resolve} from 'node:path';
 import test from 'node:test';
 import {compileFunction} from 'node:vm';
 import ts from 'typescript';
-import {signCanonicalObject} from '@dharma-ai-labs/agent-fabric-contracts';
+import {signCanonicalObject, validateContract} from '@dharma-ai-labs/agent-fabric-contracts';
 import {LocalVault, type LocalProviderSessionBinding} from '@dharma-ai-labs/agent-fabric-local-vault';
 import {parseNamedCodexSkillObservation} from './namedCodexSkillDiscovery.js';
 import * as service from './namedSessionService.js';
 
 const {namedSessionRequest, runNamedSessionService, saveNamedSession} = service;
-const notice = {state: 'read_only', reason: 'no_approved_write_folder',
-  message: 'This session is read-only because no write folder is approved for this repository. '
+const notice = {state: 'read_only', reason: 'no_approved_top_level_write_folder',
+  message: 'This session is read-only because no top-level write folder was approved when it started. '
     + 'It can answer questions and report readiness, but it cannot change files. '
     + 'To change files, use Codex directly in this repository.'};
+const contract = async (kind: 'status' | 'readiness', value: unknown) => (await validateContract(
+  join(import.meta.dirname, 'schemas'), `https://schemas.dharma-ai.io/named-session-${kind}/v1`, value)).ok;
 const nativeSkill = () => ({schema: 'dharma.named-codex-skill-observation/v1' as const, nativeDiscovered: true as const,
   bundleId: '00000008-1111-4111-8111-111111111111', bundleHash: `sha256:${'a'.repeat(64)}`,
   catalogHash: `sha256:${'b'.repeat(64)}`, manifestHash: `sha256:${'c'.repeat(64)}`,
@@ -70,7 +72,7 @@ test('a session with approved folders keeps its rule: every folder must still be
   assert.equal(await session.work(), false); assert.equal(await session.lifetime(), false);
 });
 
-test('a write list that becomes empty while running stops both work and the session', async () => {
+test('a write list that becomes empty while running refuses new work and the next lifetime renewal', async () => {
   const policy = {writePaths: ['src/**']}, session = await authorization(['src'], policy);
   assert.equal(await session.work(), true); assert.equal(await session.lifetime(), true);
   policy.writePaths = [];
@@ -102,6 +104,30 @@ test('the readiness command reports a read-only session with fixed text and refu
   for (const invalid of [{writeAccess: {state: 'workspace_write'}}, {writeAccess: null}, {foreign: true}]) {
     extra = invalid;
     await assert.rejects(run('readiness', flags), /named_session_readiness_scope_mismatch/);
+  }
+});
+
+test('a planned start reports the access the approved policy gives', async () => {
+  const {ast, node} = await command();
+  const identity = {organizationId: 'org_fixture', deviceId: 'device', workspaceId: 'workspace',
+    repositoryBindingId: 'repository', endpointId: 'endpoint'};
+  for (const [writePaths, localWork] of [[['src/**'], 'workspace_write'], [['docs/guide/**', 'src/**'], 'workspace_write'],
+    [[], 'read_only'], [['docs/guide/**'], 'read_only'], [null, 'unconfirmed']] as const) {
+    const run = compile(`${node.getText(ast)}\nreturn namedSessionCommand;`, {process: {platform: 'linux'}, resolve,
+      namedSessionReadinessDiagnosticRequested: () => false, currentBootstrapHostScope: () => undefined,
+      currentAcceptedSetupSessionScope: () => undefined, currentNamedSessionChildOwner: () => undefined,
+      dharmaHome: () => '/fixture/home', namedSessionPaths: () => ({root: '/fixture/home/sessions/reviewer'}),
+      required: (flags: Map<string, unknown>, name: string) => flags.get(name),
+      registry: async () => [{path: '/fixture/repository', ...identity}], readDeviceConfig: async () => identity,
+      assertBootstrapHostSource: async () => {}, repositoryRoleScope: () => identity, readNamedSession: async () => null,
+      loadOrganizationPolicy: async (path: string) => {
+        assert.equal(path, resolve('/fixture/repository', '.dharma', 'approved-policy.json'));
+        if (!writePaths) throw new Error('PRIVATE_POLICY_FAILURE');
+        return {tasks: {writePaths: [...writePaths]}};
+      }, namedSessionWriteRoots: Reflect.get(service, 'namedSessionWriteRoots'),
+    }) as (action: string, flags: Map<string, string | boolean>) => Promise<Record<string, unknown>>;
+    assert.deepEqual(await run('start', new Map([['name', 'reviewer'], ['workspace-id', 'workspace']])), {ok: true, planned: true,
+      name: 'reviewer', workspaceId: 'workspace', provider: 'codex', localWork, peerQuestions: 'read_only', network: 'deny'});
   }
 });
 
@@ -179,6 +205,12 @@ test('a session without write folders runs, says why it is read-only, answers a 
       assert.equal(status.ok, true); assert.deepEqual(status.writeAccess, notice);
       const readiness = await namedSessionRequest(home, 'reviewer', {action: 'readiness'});
       assert.equal(readiness.ok, true); assert.deepEqual(readiness.writeAccess, notice);
+      assert.equal(await contract('status', status), true); assert.equal(await contract('readiness', readiness), true);
+      for (const invalid of [{private: 'PRIVATE_CANARY'}, {writeAccess: {...notice, state: 'workspace_write'}},
+        {writeAccess: {...notice, path: 'PRIVATE_CANARY'}}, {writeAccess: {...notice, message: 'PRIVATE_CANARY'}}]) {
+        assert.equal(await contract('status', {...status, ...invalid}), false);
+        assert.equal(await contract('readiness', {...readiness, ...invalid}), false);
+      }
       await assert.rejects(namedSessionRequest(home, 'reviewer', {action: 'work', workId: randomUUID(), prompt: 'Edit the README.'}),
         {message: 'named_session_workspace_write_not_authorized'});
       assert.deepEqual(turns, []);

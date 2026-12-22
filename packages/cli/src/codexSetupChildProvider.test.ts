@@ -11,6 +11,7 @@ import {LocalVault, type LocalCodexSetupSessionRequest} from '@dharma-ai-labs/ag
 import {runCodexSetupChildStartup, type CodexSetupChildScope} from './codexSetupChildStartup.js';
 import {isNamedSessionOwnerReceipt, isNamedSessionReconnectReceipt} from './namedSessionTrust.js';
 import {namedCodexNodeOutputArguments} from './namedCodexNodeOutput.js';
+import * as namedSessionService from './namedSessionService.js';
 import {namedSessionStartupPhaseError} from './namedSessionStartupDiagnostic.js';
 import {CODEX_SIGNING_RECOVERY_TOOL_HASH} from './codexSigningRecoveryTool.js';
 
@@ -51,6 +52,7 @@ async function fixture(t: {after(fn: () => Promise<void>): void}) {
     configPath: () => 'synthetic-config-path', currentBootstrapHostScope: () => undefined,
     createNamedSessionTrust: () => ({refresh: async () => {effects.push('trust');}}),
     refreshVerifiedWorkspacePolicyForTransmission: async () => ({tasks: {writePaths: ['src/**']}}),
+    namedSessionWriteRoots: Reflect.get(namedSessionService, 'namedSessionWriteRoots'),
     namedCodexEnvironment: () => ({}), namedCodexNodeOutputArguments, namedSessionStartupPhaseError,
     dharmaHome: () => resolve(root, 'dharma'), homedir: () => resolve(root, 'home'),
     namedCodexFilesystem: async () => ({peer: 'synthetic-peer', work: 'synthetic-work',
