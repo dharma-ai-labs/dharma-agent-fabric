@@ -140,14 +140,14 @@ import { demoWatchRegistrationKey, listDemoWatchRegistrations, type DemoWatchReg
 import { createDemoWatchHealthRecorder } from './demoWatchHealth.js';
 import { demoWatchStatus, disableDemoWatch, enableDemoWatch, inspectDemoWatchSupervisor,
   type DemoWatchControlDependencies } from './demoWatchControl.js';
-import { namedSessionPaths, namedSessionRequest, readNamedSession, saveNamedSession,
+import { namedSessionPaths, namedSessionRequest, readNamedSession, readNamedSessionStartFailure, recordNamedSessionStartFailure, saveNamedSession,
   namedSessionWriteRoots, parseNamedSessionWriteAccess, runNamedSessionService, type NamedSessionRegistration } from './namedSessionService.js';
 import {NamedSessionTransportFailure, namedSessionReadinessDiagnostic,
   namedSessionReadinessDiagnosticRequested} from './namedSessionTransportDiagnostic.js';
 import { queueNamedSessionEvidence } from './namedSessionEvidence.js';
 import { fileExcludedValueStore } from './excludedValueStore.js';
 import {waitForNamedSessionStartup} from './namedSessionStartup.js';
-import {isNamedSessionStartupFailure, observeNamedSessionStartupChild} from './namedSessionStartupChild.js';
+import {isNamedSessionStartupFailure, observeNamedSessionStartupChild, type NamedSessionStartupFailure} from './namedSessionStartupChild.js';
 import {namedSessionStartupPhaseError, type NamedSessionStartupPhase} from './namedSessionStartupDiagnostic.js';
 import {verifiedCliProcessArguments} from './cliProcessIdentity.js';
 import { retainNamedSessionRepositoryState } from './namedSessionRepositoryState.js';
@@ -1234,6 +1234,17 @@ export async function relayProcessState(home = dharmaHome()): Promise<'running' 
 
 export async function relaySupervisorProcessState(home = dharmaHome()): Promise<'running' | 'stopped' | 'unknown'> {
   return pidProcessState(resolve(home, 'relay', 'supervisor.pid'));
+}
+
+/** Only a supervisor of standard repositories runs the loop that starts named sessions. Its receiver, a relay started in
+ * the foreground and a demo supervisor never do. */
+export async function relayStartsNamedSessions(home = dharmaHome()): Promise<boolean> {
+  if (await relaySupervisorProcessState(home) !== 'running') return false;
+  const read = (file: string) => readFile(resolve(home, 'relay', file), 'utf8');
+  const [pid, binding] = await Promise.all([read('supervisor.pid').then(value => Number(value.trim())),
+    read('supervisor-workspace.json').then(value => JSON.parse(value) as {pid?: unknown; standardRepositories?: unknown} | null)])
+    .catch(() => [null, null] as const);
+  return pid !== null && binding?.pid === pid && binding.standardRepositories === true;
 }
 
 /** A legacy runtime may not participate in the new signing mutex. Require all
@@ -2814,7 +2825,9 @@ async function superviseNamedSessions(signal: AbortSignal) {
           await namedSessionCommand('start', new Map<string, string | boolean>([
             ['name', registration.name], ['workspace-id', registration.identity.workspaceId], ['apply', true],
           ]));
-        } catch {
+        } catch (error) {
+          // A person may be waiting for this start, and this process may have no log.
+          await recordNamedSessionStartFailure(dharmaHome(), entry.name, error).catch(() => {});
           process.stderr.write(`${JSON.stringify({ event: 'named_session_reconnect_pending', name: entry.name })}\n`);
         }
       }
@@ -6209,13 +6222,18 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
       }
     }
     try { return await step(() => namedSessionRequest(dharmaHome(), name, { action: 'status' })); } catch { /* Start an owned worker below. */ }
-    // The running relay starts every registered session on its next pass, and setup accepts only a session the relay
-    // owns. A process started here would win that race. The relay passes no budget options, so those start here.
+    // The relay supervisor starts every registered session on its next pass, and setup accepts only a session it owns.
+    // A process started here could win that race. The supervisor passes no budget options, so those start here.
     if (existing && !hostScope && !supervisorOwner && !setupSessionScope
-      && !flags.has('session-budget-cents') && !flags.has('turn-budget-cents') && await relayProcessState() === 'running') {
+      && !flags.has('session-budget-cents') && !flags.has('turn-budget-cents') && await relayStartsNamedSessions()) {
+      const began = Date.now();
+      let failure: NamedSessionStartupFailure | undefined;
       await releaseStartupAdmission();
-      return await waitForNamedSessionStartup({step, assertActive: async () => {},
-        observe: () => namedSessionRequest(dharmaHome(), name, {action: 'status'})});
+      return await waitForNamedSessionStartup({step, assertActive: async () => {}, readFailure: () => failure,
+        observe: async () => {
+          failure = await readNamedSessionStartFailure(dharmaHome(), name, began);
+          return namedSessionRequest(dharmaHome(), name, {action: 'status'});
+        }});
     }
     const args = [fileURLToPath(import.meta.url), 'sessions', 'serve', '--name', name,
       '--workspace-id', workspaceId, '--apply'];

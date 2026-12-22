@@ -55,14 +55,16 @@ The session's local `health.json` holds the same fields as the status reply, plu
 
 ## Who Starts a Named Session
 
-While the relay runs, `sessions start --apply` leaves a registered session to the
-relay, which checks about every 10 seconds, and waits up to two minutes for it to
-answer. It starts the process itself when the relay does not run, when the session
-is new, or when a budget option is given, because the relay passes no budget options.
+While the background relay (`relay supervise`) runs, `sessions start --apply` leaves a
+registered session to it. The relay checks about every 10 seconds. The command waits
+up to two minutes for the session to answer and reports the relay's start failure, if
+any. It starts the process itself when only a foreground `relay start` or no relay
+runs, when the session is new, or when a budget option is given, because the relay
+passes no budget options.
 
 Codex setup accepts only a session that the relay started. Otherwise it reports
 `named_session_startup_not_relay_owned`. Stop that session, start it again without
-budget options while the relay runs, then paste a fresh setup prompt.
+budget options while the background relay runs, then paste a fresh setup prompt.
 
 ## Named Session Maintenance
 
