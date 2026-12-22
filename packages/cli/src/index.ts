@@ -2073,7 +2073,11 @@ function bootstrapEvidenceErrorCode(error: unknown): string {
   if (isDefinitiveSecretDisclosureRejection(error)) return 'secret_disclosure_forbidden';
   const message = String((error as { message?: unknown } | null)?.message || error || '');
   const candidate = message.match(/(?:^|\n)([a-z][a-z0-9_]{2,80})(?=:)/)?.[1];
-  return candidate || 'evidence_capture_failed';
+  if (candidate) return candidate;
+  // A message that is only a code, or the error's own code. Anything else stays private.
+  const code = (error as { code?: unknown } | null)?.code;
+  return [message, code].find((value): value is string => typeof value === 'string' && value.length <= 80
+    && /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/.test(value)) || 'evidence_capture_failed';
 }
 
 // HQ's capsule validator codes. A definitive one means the server will never accept this exact capsule.
@@ -2154,6 +2158,7 @@ export function requireCompletedBootstrapEvidence(
   throw new Error(
     `Bootstrap evidence synchronization did not complete${detail ? ` (${detail})` : ''}. `
     + 'Enrollment and repository setup were preserved; rerun bounded evidence synchronization after the service is available.',
+    result.errorCode ? { cause: new Error(result.errorCode) } : undefined,
   );
 }
 
