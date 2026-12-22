@@ -96,7 +96,7 @@ export async function requestCodexSetupHostPreparation(input: {
       || prepared.promptSha256 !== promptSha256 || !Number.isFinite(at)
       || new Date(issued).toISOString() !== prepared.preparedAt
       || new Date(expires).toISOString() !== prepared.expiresAt
-      || issued - at > 5000 || expires <= at || expires <= issued || expires - issued > 900000) return fail();
+      || issued - at > 5000 || expires <= at || expires <= issued || expires - issued > 2_700_000) return fail();
     const binding = captureCodexSetupPromptBinding(prepared.binding);
     const intent: Readonly<CodexSetupIntent> = Object.freeze({
       schema: 'dharma.codex-setup-intent/v1', ...prepared.context,

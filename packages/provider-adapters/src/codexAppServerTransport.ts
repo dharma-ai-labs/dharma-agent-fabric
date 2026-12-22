@@ -39,7 +39,7 @@ export async function openCodexAppServerTransport(input: {
     || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000
     || !Number.isInteger(toolCallTimeoutMs) || toolCallTimeoutMs < 1 || toolCallTimeoutMs > 60_000
     || (input.setupApprovalTimeoutMs !== undefined && (input.experimentalApi !== true
-      || !Number.isInteger(input.setupApprovalTimeoutMs) || input.setupApprovalTimeoutMs < 1 || input.setupApprovalTimeoutMs > 900_000))
+      || !Number.isInteger(input.setupApprovalTimeoutMs) || input.setupApprovalTimeoutMs < 1 || input.setupApprovalTimeoutMs > 2_700_000))
     || !Number.isInteger(maximumFrameBytes) || maximumFrameBytes < 1_024 || maximumFrameBytes > 5_000_000) {
     throw new Error('codex_app_server_launch_invalid');
   }

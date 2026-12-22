@@ -36,7 +36,7 @@ export async function openCodexSetupOwnedConnection(input: {
     writeRoots: []});
   await assert();
   const transport = await openCodexAppServerTransport({command: filesystem.providerExecutable, cwd: input.workspace,
-    environment: filesystem.environment, experimentalApi: true, toolCallTimeoutMs: 60_000, setupApprovalTimeoutMs: 900_000,
+    environment: filesystem.environment, experimentalApi: true, toolCallTimeoutMs: 60_000, setupApprovalTimeoutMs: 2_700_000,
     argv: ['-c', 'allow_login_shell=false', '-c', 'apps._default.enabled=false', '-c', 'default_permissions="dharma_bridge"',
       '-c', `permissions.dharma_bridge.filesystem=${filesystem.peer}`,
       '-c', 'permissions.dharma_bridge.network={enabled=false}', 'app-server']});
