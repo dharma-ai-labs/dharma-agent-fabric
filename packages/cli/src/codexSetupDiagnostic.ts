@@ -29,6 +29,9 @@ const categories = new Set(['codex_setup_host_scope_unavailable', 'codex_setup_h
   'autostart_pending', 'repository_source_authorization_required', 'approve_device',
   'setup_secure_store_unavailable', 'setup_vault_unavailable', 'named_session_os_transport_invalid',
   'codex_setup_intent_expired', 'setup_systemd_user_unavailable', 'setup_relay_identity_store_unavailable']);
+// Their fixes say that setup claimed nothing, so only a refusal reported as startup_preflight:<code> gets them.
+const startupRefusals = new Set(['autostart_conflict', 'relay_runtime_upgrade_required', 'relay_workspace_conflict',
+  'wsl_host_startup_unavailable', 'startup_preflight_unavailable'].map(code => `startup_preflight:${code}`));
 
 export interface CodexSetupFailureDiagnostic {
   readonly schema: 'dharma.codex-setup-failure-diagnostic/v1';
@@ -54,6 +57,9 @@ export function classifyCodexSetupFailure(error: unknown,
       }
       if (category === 'setup_runtime_unclassified'
         && (categories.has(message.value) || isNamedSessionStartupPhaseFailure(message.value))) category = message.value;
+      if (category === 'setup_runtime_unclassified' && startupRefusals.has(message.value)) {
+        category = message.value.slice('startup_preflight:'.length);
+      }
     }
     const cause = Object.getOwnPropertyDescriptor(error, 'cause');
     error = cause && Object.hasOwn(cause, 'value') ? cause.value : undefined;

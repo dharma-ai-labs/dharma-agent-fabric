@@ -18,6 +18,7 @@ import {assertBootstrapHostSource, currentBootstrapHostScope, inspectCodexBootst
 import {assertCodexSetupExecutionLease, createCodexSetupAdmission} from './codexSetupAdmission.js';
 import {createCodexSetupReadinessOwner} from './codexSetupReadiness.js';
 import {reportCodexSetupFailure, type CodexSetupFailureDiagnostic} from './codexSetupDiagnostic.js';
+import {startupPreflightFailure} from './relayAutostart.js';
 import {isNamedSessionOwnerReceipt} from './namedSessionTrust.js';
 import {parseNamedCodexSkillObservation} from './namedCodexSkillDiscovery.js';
 import {discoverRepositoryRoleMetadata} from './repositoryRoleMetadata.js';
@@ -502,12 +503,13 @@ for (const disposition of ['complete', 'package-pending', 'foreign-recipient', '
       required: (flags: Map<string, unknown>, key: string) => {
         const value = flags.get(key); assert.equal(typeof value, 'string'); return value;
       },
+      startupPreflightFailure,
       bootstrapGrantMode: () => 'reference', realpath: async (path: string) => path,
       readDeviceConfig: async () => effect('device-config', config),
       preflightBootstrapWorkspaceIdentity: async () => effect('source', source),
       assertRelayStartupOwnership: async () => {
         effect('startup-preflight', undefined);
-        if (disposition === 'startup-conflict') throw new Error('autostart_conflict: synthetic startup owner');
+        if (disposition === 'startup-conflict') throw new Error('autostart_conflict: private-placeholder');
       },
       isLocalProviderId: (provider: string) => provider === 'codex',
       process: {platform: 'linux', env: {}, stderr: {write() {throw new Error('fixture_unexpected_output');}}},
@@ -561,11 +563,14 @@ for (const disposition of ['complete', 'package-pending', 'foreign-recipient', '
       runCodexBootstrapHostScope, createCodexSetupReadinessOwner, assertCodexSetupExecutionLease, withCodexSetupSessionSender,
       observeCodexBootstrapRuntime: f.observe,
       bootstrapFromCodexSetupScope: continueFromScope,
-    }) as (scope: typeof f.prepared.scope, suppliedVault: typeof vault) => Promise<{
+    }) as (scope: typeof f.prepared.scope, suppliedVault: typeof vault,
+      observe?: (failure: Readonly<CodexSetupFailureDiagnostic>) => void) => Promise<{
       execute: (lease: {leaseId: string; intentDigest: string}) => Promise<unknown>;
       verify: ReturnType<typeof createCodexSetupReadinessOwner>['verify'];
     }>;
-    const completion = await compose(f.prepared.scope, vault);
+    const failures: Readonly<CodexSetupFailureDiagnostic>[] = [];
+    const completion = await compose(f.prepared.scope, vault,
+      disposition === 'startup-conflict' ? failure => {failures.push(failure);} : undefined);
     const active = {connectionId: id(20), threadId: 'synthetic_thread', turnId: 'synthetic_turn', hostContextId: id(4)};
     const admission = createCodexSetupAdmission({...active, intent: f.prepared.intent,
       current: async () => ({...active, mode: 'setup'}), qualifyHost: async () => true,
@@ -587,6 +592,9 @@ for (const disposition of ['complete', 'package-pending', 'foreign-recipient', '
         // device afterward so checkout preparation cannot hide context drift.
         assert.deepEqual(effects, ['device-config', 'source', 'device-config', 'startup-preflight']);
         assert.equal(onboards, 0); assert.equal(starts, 0);
+        // The session answer stays unconfirmed; the fixed code reaches the outer command through the diagnostics.
+        assert.deepEqual(failures, [{schema: 'dharma.codex-setup-failure-diagnostic/v1', stage: 'completion',
+          category: 'autostart_conflict'}]);
       }
       if (claims) assert.ok(effects.indexOf('startup-preflight') < effects.indexOf('claim'));
       assert.equal(onboards, effects.filter(stage => stage === 'onboard').length);
