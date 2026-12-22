@@ -140,13 +140,13 @@ import { createDemoWatchHealthRecorder } from './demoWatchHealth.js';
 import { demoWatchStatus, disableDemoWatch, enableDemoWatch, inspectDemoWatchSupervisor,
   type DemoWatchControlDependencies } from './demoWatchControl.js';
 import { namedSessionPaths, namedSessionRequest, readNamedSession, saveNamedSession,
-  runNamedSessionService, type NamedSessionRegistration } from './namedSessionService.js';
+  parseNamedSessionWriteAccess, runNamedSessionService, type NamedSessionRegistration } from './namedSessionService.js';
 import {NamedSessionTransportFailure, namedSessionReadinessDiagnostic,
   namedSessionReadinessDiagnosticRequested} from './namedSessionTransportDiagnostic.js';
 import { queueNamedSessionEvidence } from './namedSessionEvidence.js';
 import { fileExcludedValueStore } from './excludedValueStore.js';
 import {waitForNamedSessionStartup} from './namedSessionStartup.js';
-import {observeNamedSessionStartupChild} from './namedSessionStartupChild.js';
+import {isNamedSessionStartupFailure, observeNamedSessionStartupChild} from './namedSessionStartupChild.js';
 import {namedSessionStartupPhaseError, type NamedSessionStartupPhase} from './namedSessionStartupDiagnostic.js';
 import {verifiedCliProcessArguments} from './cliProcessIdentity.js';
 import { retainNamedSessionRepositoryState } from './namedSessionRepositoryState.js';
@@ -5906,7 +5906,9 @@ async function requestBootstrapNamedSession(hostScope: BootstrapHostScope,
       issuedAt: new Date().toISOString(), expiresAt: new Date(Math.min(Date.parse(intent.expiresAt),
         Date.parse(policy.serverAuthorization!.expiresAt))).toISOString()}});
   await step(() => assertCodexSetupExecutionLease(sender.lease, intent));
-  if (result.state !== 'started') throw new Error('setup_session_accepted_unconfirmed');
+  if (result.state !== 'started') {
+    throw new Error(isNamedSessionStartupFailure(result.category) ? result.category : 'setup_session_accepted_unconfirmed');
+  }
   const status = await step(() => namedSessionCommand('status', new Map<string, string | boolean>([
     ['name', name], ['workspace-id', workspaceId]]))) as Record<string, unknown>;
   if (status.ok !== true || status.bindingId !== result.bindingId || status.sessionId !== result.sessionId
@@ -6014,13 +6016,16 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
       if (diagnostic && error instanceof NamedSessionTransportFailure) return namedSessionReadinessDiagnostic(existing,error);
       throw error;
     }
-    if (Object.keys(result).sort().join(',') !== 'bindingId,deviceId,endpointId,membershipId,name,nativeSkill,ok,organizationId,provider,repositoryBindingId,schema,sessionId,workspaceId'
+    // Only a read-only session adds this field; its text is rebuilt here from the fixed notice.
+    const {writeAccess, ...observed} = result;
+    if (Object.keys(observed).sort().join(',') !== 'bindingId,deviceId,endpointId,membershipId,name,nativeSkill,ok,organizationId,provider,repositoryBindingId,schema,sessionId,workspaceId'
       || result.schema !== 'dharma.named-session-readiness/v1' || result.name !== name || result.bindingId !== existing.bindingId
       || typeof result.sessionId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$(?![\s\S])/.test(result.sessionId)
       || Object.entries(existing.identity).some(([key, value]) => result[key] !== value)) {
       throw new Error('named_session_readiness_scope_mismatch');
     }
-    return {...result, nativeSkill: parseNamedCodexSkillObservation(result.nativeSkill)};
+    return {...observed, nativeSkill: parseNamedCodexSkillObservation(result.nativeSkill),
+      ...(Object.hasOwn(result, 'writeAccess') ? {writeAccess: parseNamedSessionWriteAccess(writeAccess)} : {})};
   }
   if (action === 'work') return namedSessionRequest(dharmaHome(), name, { action: 'work',
     workId: String(flags.get('work-id') || randomUUID()), prompt: required(flags, 'prompt') });
@@ -6181,7 +6186,7 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
     const policy = await startupStep(() => refreshVerifiedWorkspacePolicyForTransmission(policyPath, workspaceId, fabric));
     const writeRoots = policy.tasks.writePaths.filter(path => /^[a-zA-Z0-9_-]+\/\*\*$/.test(path))
       .map(path => path.slice(0, -3));
-    if (!writeRoots.length) throw new Error('named_session_workspace_write_not_authorized');
+    // An empty list is valid: both sandboxes stay read-only and authorizeLocalWork refuses every task.
     startupPhase = 'registration';
     let registration = existing, pending: NamedSessionRegistration | undefined;
     let ownerReceipt: Record<string, unknown>;
@@ -6393,6 +6398,8 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
             catalogHash: taskState.packageContent.catalogHash, skillsHash: taskState.packageContent.skillsHash } };
       },
       authorizeLocalWork: async () => {
+        // every() is true for an empty list, so a read-only session must refuse here.
+        if (!writeRoots.length) return false;
         const current = await refreshVerifiedWorkspacePolicyForTransmission(policyPath, workspaceId, fabric);
         return writeRoots.every(root => current.tasks.writePaths.includes(`${root}/**`));
       },

@@ -23,6 +23,16 @@ dharma sessions <subcommand>
 dharma diagnostics <subcommand>
 ```
 
+## Read-Only Named Sessions
+
+A named session starts read-only when the approved policy has no top-level write
+folder. It answers peer questions and reports readiness. `sessions work` is refused
+with `named_session_workspace_write_not_authorized`. The setup result (under
+`namedSession`), `sessions status` and `sessions readiness` then add `writeAccess`
+with state `read_only`, a fixed reason and a plain message. A session with an
+approved write folder does not report this field. The write folders are fixed when
+the session starts.
+
 ## Named Session Maintenance
 
 Source-candidate commands require a capable client and running service; they are

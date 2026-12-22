@@ -8,7 +8,8 @@ import {currentBootstrapHostScope, inspectCodexBootstrapHostPreparation, type Bo
 import {assertCodexSetupExecutionLease, type CodexSetupExecutionLease, type CodexSetupIntent} from './codexSetupAdmission.js';
 import {currentNamedSessionChildOwner, type NamedSessionChildOwner} from './namedSessionChildOwner.js';
 import type {OrganizationPolicy} from '@dharma-ai-labs/agent-fabric-policy';
-import {reportCodexSetupFailure, type CodexSetupFailureObserver} from './codexSetupDiagnostic.js';
+import {classifyCodexSetupFailure, reportCodexSetupFailure, type CodexSetupFailureObserver} from './codexSetupDiagnostic.js';
+import {isNamedSessionStartupFailure} from './namedSessionStartupChild.js';
 
 export function codexSetupSessionPolicyHash(policy: OrganizationPolicy): string {
   if (!policy.serverAuthorization) throw new Error('setup_session_scope_changed');
@@ -246,7 +247,10 @@ export async function consumeCodexSetupSessions(input: {vault: ReceiverVault; ow
       // Unconfirmed cleanup must not be masked by a recorded disposition.
       await cleanup.stopFresh();
       assertOwner();
-      try {acceptance.record({state: 'unconfirmed', code: 'session_start_unconfirmed'});}
+      // Setup may name a fixed startup category; every other failure stays unclassified for it.
+      const {category} = classifyCodexSetupFailure(error, 'bootstrap');
+      try {acceptance.record({state: 'unconfirmed', code: 'session_start_unconfirmed',
+        ...(isNamedSessionStartupFailure(category) ? {category} : {})});}
       catch (recordError) {
         // Expiry can win after acceptance while the owned startup is being
         // drained. The accepted row is already the durable no-retry fence;
