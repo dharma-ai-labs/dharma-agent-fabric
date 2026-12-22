@@ -238,6 +238,68 @@ test('actual final startup readback re-verifies a tampered renewable signature',
   await assert.rejects(policies.observe(f.prepared,f.providerVault,'no_eligible_history'));
 });
 
+/** The real currency check against a stored record, as the relay's own refresh advances it each minute. */
+async function relayRenewalFixture(f: Awaited<ReturnType<typeof fixture>>) {
+  const sibling = await siblingAnchor(f), policies = await signedReadinessFixture(f);
+  let selected = policies.initial, recorded = policies.initial.serverAuthorization!;
+  f.dependencies.verifyServerAuthorizedPolicy = (input: Parameters<typeof verifyServerAuthorizedPolicy>[0]) => {
+    if (input.workspaceId === f.row.workspaceId) verifyServerAuthorizedPolicy(input);
+  };
+  f.dependencies.loadVerifiedWorkspacePolicy = async (path: string) => path === f.startup.policy ? sibling.policy : selected;
+  const current = await declaration('assertWorkspaceAuthorizationCurrent', {structuredClone,
+    currentBootstrapHostScope: () => f.prepared.scope, workspaceAuthorizationStatePath: (value: string) => value,
+    readFile: async () => JSON.stringify({issuedAt: recorded.issuedAt, signature: recorded.signature})}) as
+    (workspaceId: string, authorization: NonNullable<OrganizationPolicy['serverAuthorization']>) => Promise<void>;
+  f.dependencies.assertWorkspaceAuthorizationCurrent = async (workspaceId: string,
+    authorization: NonNullable<OrganizationPolicy['serverAuthorization']>) => {
+    if (workspaceId === f.row.workspaceId) await current(workspaceId, authorization);
+  };
+  const observe = await declaration('observeCodexBootstrapRuntime', f.dependencies) as typeof f.observe;
+  return {...policies, observe, record(policy: OrganizationPolicy) {recorded = policy.serverAuthorization!;},
+    write(policy: OrganizationPolicy) {selected = policy;}};
+}
+
+test('final readback accepts the authorization the relay renewed while the proof was running', async t => {
+  const f = await fixture(t), relay = await relayRenewalFixture(f);
+  let reads = 0;
+  f.mutations.process = () => {if (++reads === 4) {relay.record(relay.renewed); relay.write(relay.renewed);}};
+  const result = await relay.observe(f.prepared, f.providerVault, 'no_eligible_history');
+  assert.equal(result.policyHash, codexSetupSessionPolicyHash(relay.initial));
+  assert.equal(result.expiresAt, relay.initial.serverAuthorization!.expiresAt);
+});
+
+for (const read of [1, 4] as const) {
+  test(`readback waits for a relay renewal caught between its two writes (process read ${read})`, async t => {
+    const f = await fixture(t), relay = await relayRenewalFixture(f);
+    const renew = () => {relay.record(relay.renewed); setTimeout(() => relay.write(relay.renewed), 50);};
+    let reads = 0;
+    if (read === 1) renew(); else f.mutations.process = () => {if (++reads === read) renew();};
+    const result = await relay.observe(f.prepared, f.providerVault, 'no_eligible_history');
+    assert.equal(result.policyHash, codexSetupSessionPolicyHash(relay.initial));
+  });
+}
+
+test('final readback still rejects a policy file that stays older than the accepted authorization', async t => {
+  const f = await fixture(t), relay = await relayRenewalFixture(f);
+  let reads = 0;
+  f.mutations.process = () => {if (++reads === 4) relay.record(relay.renewed);};
+  await assert.rejects(relay.observe(f.prepared, f.providerVault, 'no_eligible_history'),
+    {message: 'workspace_authorization_replay_superseded'});
+});
+
+for (const change of ['permissions', 'signature'] as const) {
+  test(`final readback rejects a renewal that changes the selected repository's ${change}`, async t => {
+    const f = await fixture(t), relay = await relayRenewalFixture(f);
+    const changed = structuredClone(relay.renewed);
+    if (change === 'permissions') changed.tasks.writePaths = ['foreign/**'];
+    if (change === 'signature') changed.serverAuthorization!.signature = 'tampered';
+    let reads = 0;
+    f.mutations.process = () => {if (++reads === 4) {relay.record(changed); relay.write(changed);}};
+    await assert.rejects(relay.observe(f.prepared, f.providerVault, 'no_eligible_history'),
+      change === 'permissions' ? {message: 'setup_runtime_policy_changed'} : /signature/i);
+  });
+}
+
 test('actual CLI producer joins the IPC-started child to its exact encrypted handoff result', async t => {
   const f = await fixture(t); f.enableHandoff();
   assert.equal((await f.observe(f.prepared, f.providerVault, 'no_eligible_history', hash)).sessionId, f.binding.sessionId);

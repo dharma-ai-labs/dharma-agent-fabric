@@ -61,6 +61,18 @@ test('every fixed completion runtime gate preserves its category without leaking
   }
 });
 
+test('a proof stopped by the authorization record, the session handoff or the native skill names its cause', async () => {
+  const schema = JSON.parse(await readFile(new URL('../../../schemas/codex-setup-failure-diagnostic.schema.json', import.meta.url), 'utf8'));
+  const validate = new Ajv2020({strict: true}).compile(schema);
+  for (const category of ['workspace_authorization_replay_superseded', 'workspace_authorization_replay_state_invalid',
+    'workspace_authorization_replay_failed', 'setup_session_post_commit_unconfirmed', 'setup_session_timing_unavailable',
+    'named_session_native_skill_invalid']) {
+    const diagnostic = classifyCodexSetupFailure(new Error(category), 'completion');
+    assert.equal(diagnostic.category, category);
+    assert.equal(validate(diagnostic), true);
+  }
+});
+
 test('diagnostics do not invoke accessors, proxies or cyclic causes', () => {
   let reads = 0;
   const accessor = Object.defineProperties({}, {message: {get() {reads++; throw new Error('private');}},
