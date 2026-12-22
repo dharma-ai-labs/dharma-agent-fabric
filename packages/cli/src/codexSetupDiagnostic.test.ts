@@ -73,6 +73,33 @@ test('a proof stopped by the authorization record, the session handoff or the na
   }
 });
 
+test('a named-session step names every fixed code its start and readiness can refuse with', async () => {
+  const ast = ts.createSourceFile('index.ts', await readFile(new URL('../src/index.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
+  const command = ast.statements.find(value => ts.isFunctionDeclaration(value) && value.name?.text === 'namedSessionCommand');
+  assert.ok(command);
+  // The two lock waits pass their code as an argument, so they are listed here.
+  const codes = new Set(['named_session_startup_busy', 'named_session_already_running']);
+  const visit = (node: ts.Node) => {
+    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Error'
+      && node.arguments?.[0] && ts.isStringLiteral(node.arguments[0])
+      && /^(?:named|codex)_session_/.test(node.arguments[0].text)) codes.add(node.arguments[0].text);
+    ts.forEachChild(node, visit);
+  };
+  visit(command);
+  assert.ok(codes.has('named_session_registration_invalid'));
+  const schema = JSON.parse(await readFile(new URL('../../../schemas/codex-setup-failure-diagnostic.schema.json', import.meta.url), 'utf8'));
+  const validate = new Ajv2020({strict: true}).compile(schema);
+  const unnamed: string[] = [];
+  for (const code of codes) {
+    let wrapped: unknown;
+    try {await withOnboardingStage('named_session', 'synthetic-workspace', 'sensitive-command-placeholder',
+      async () => {throw new Error(code);});} catch (error) {wrapped = error;}
+    const diagnostic = classifyCodexSetupFailure(wrapped, 'bootstrap');
+    if (diagnostic.stage !== 'named_session' || diagnostic.category !== code || !validate(diagnostic)) unnamed.push(code);
+  }
+  assert.deepEqual(unnamed, []);
+});
+
 test('diagnostics do not invoke accessors, proxies or cyclic causes', () => {
   let reads = 0;
   const accessor = Object.defineProperties({}, {message: {get() {reads++; throw new Error('private');}},
