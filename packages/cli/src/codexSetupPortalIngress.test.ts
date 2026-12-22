@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {mkdtemp, readFile, rm} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join, posix} from 'node:path';
 import {compileFunction} from 'node:vm';
@@ -72,6 +72,7 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin', overrides: Recor
     startupPreflightFailure: startup.startupPreflightFailure,
     startupPreflightCodes: Reflect.get(startup, 'startupPreflightCodes'),
     relayUpgradeSetupFix: Reflect.get(startup, 'relayUpgradeSetupFix'),
+    pidProcessState: async () => 'stopped', readNamedSession: async () => null,
     setupRelayIdentityStoreFixForHost: async () => 'HOST_STORE_FIX: the relay service could not read the device key',
     readCodexSetupPublicStdin: async () => {counts.inputs++; return prepared.initialUserPrompt;},
     requestCodexSetupHostPreparation: async (input: any) => {
@@ -562,7 +563,13 @@ async function relayDevice(t: {after(fn: () => Promise<void>): void}, input: {
     registry: async () => input.registered === false ? [] : [row],
     loadOrganizationPolicy: async () => ({serverAuthorization: {workspaceId: row.workspaceId}}),
     loadVerifiedWorkspacePolicy: async () => ({})});
-  return {receipt: join(host.home, 'relay', 'autostart.json'), dependencies: {VERSION, inspectOwnedRelayAutostart,
+  // Reads the temporary home; the text names the synthetic one.
+  const relayUpgradeSetupFix = async (anchor: unknown, options: {home: string}) => {
+    const text = await (Reflect.get(startup, 'relayUpgradeSetupFix') as (...input: unknown[]) => unknown)(anchor, {...options, home: host.home});
+    return typeof text === 'string' ? text.replaceAll(host.home, options.home) : text;
+  };
+  return {home: host.home, receipt: join(host.home, 'relay', 'autostart.json'), dependencies: {VERSION, inspectOwnedRelayAutostart,
+    relayUpgradeSetupFix,
     assertBootstrapStartupAnchor, assertRelayStartupOwnership: (options: {home: string; version: string}) =>
       startup.assertRelayStartupOwnership(real(options))}};
 }
@@ -573,7 +580,82 @@ const upgradeFix = "This device's background relay runs CLI 0.2.251 and this set
   + " && DHARMA_HOME='/home/synthetic/device' CODEX_HOME='/home/synthetic/recorded-provider'"
   + ' npm exec --yes --umask=077 -- @dharma-ai-labs/agent-fabric@0.2.252'
   + " relay upgrade --workspace '/fixtures/owned repo'\\''s checkout' --apply"
-  + ' When it reports "state": "completed", paste a fresh setup prompt.';
+  + ' When it reports "state": "completed", paste a fresh setup prompt.'
+  + ' For any other result, run systemctl --user start dharma-agent-fabric.service to start the relay again,'
+  + ' then resolve the reported error before you run setup again.';
+
+const sessionId = '66666666-6666-4666-8666-666666666666';
+const liveSession = {pidProcessState: async () => 'running',
+  readNamedSession: async (_home: string, name: string) => ({name, enabled: true, identity: {workspaceId: sessionId}})};
+const launcher = "DHARMA_HOME='/home/synthetic/device' CODEX_HOME='/home/synthetic/recorded-provider'"
+  + " '/fixtures/owned repo'\\''s checkout/.dharma/bin/dharma'";
+
+test('a live named session is stopped before the relay and started again after the upgrade', async t => {
+  const relay = await relayDevice(t, {installed: '0.2.251'});
+  await mkdir(join(relay.home, 'sessions', 'reviewer'), {recursive: true});
+  const f = await fixture('portal', {...relay.dependencies, ...liveSession}), result = await f.ingress(f.flags);
+  assert.deepEqual(f.counts, untouched);
+  assert.equal(result.fix, upgradeFix
+    .replace('Let any task the relay is running finish', 'Let any task the relay and its named sessions are running finish')
+    .replace('run this command: ', `run this command: ${launcher} sessions stop --name reviewer --workspace-id '${sessionId}' --apply && `)
+    .replace('"completed", paste', `"completed", run this command to start the named sessions again: ${launcher} sessions start --name reviewer`
+      + ` --workspace-id '${sessionId}' --apply Then paste`)
+    .replace('start the relay again,', 'start the relay again, start the named sessions with the same command,'));
+});
+
+test('an unfinished relay upgrade is given its rollback command from the release that recorded it', async t => {
+  for (const state of ['prepared', 'installed', 'rollback_failed']) {
+    const relay = await relayDevice(t, {installed: '0.2.251'}), f = await fixture('portal', relay.dependencies);
+    await writeFile(join(relay.home, 'relay', 'runtime-upgrade.json'),
+      JSON.stringify({state, version: '0.2.250', workspace: "/fixtures/owned repo's checkout"}));
+    const result = await f.ingress(f.flags);
+    assert.deepEqual(f.counts, untouched);
+    assert.equal(result.fix, "This device's background relay runs CLI 0.2.251 and this setup needs CLI 0.2.252."
+      + ' An earlier relay upgrade to CLI 0.2.250 did not finish.'
+      + ' Let any task the relay is running finish, then run this command:'
+      + " DHARMA_HOME='/home/synthetic/device' npm exec --yes --umask=077 -- @dharma-ai-labs/agent-fabric@0.2.250"
+      + " relay upgrade --workspace '/fixtures/owned repo'\\''s checkout' --rollback --apply"
+      + ' When it reports "state": "rolled_back", paste a fresh setup prompt.'
+      + ' For any other result, run systemctl --user start dharma-agent-fabric.service to start the relay again,'
+      + ' then resolve the reported error before you run setup again.');
+  }
+});
+
+test('a finished upgrade record keeps the command; a state the upgrade would refuse gets no command', async t => {
+  const workspace = "/fixtures/owned repo's checkout";
+  const cases: [string, unknown, Record<string, unknown>, boolean][] = [
+    ['completed record', {state: 'completed', version: '0.2.251', workspace}, {}, true],
+    ['rolled back record', {state: 'rolled_back', version: '0.2.251', workspace}, {}, true],
+    ['foreign record', {state: 'completed', version: '0.2.251', workspace: '/fixtures/other'}, {}, false],
+    ['unknown record', {state: 'private-placeholder', version: '0.2.251', workspace}, {}, false],
+    ['unsafe version', {state: 'prepared', version: '0.2.251; private-placeholder', workspace}, {}, false],
+    ['unknown session process', undefined, {...liveSession, pidProcessState: async () => 'unknown'}, false],
+    ['unregistered session', undefined, {...liveSession, readNamedSession: async () => null}, false],
+    ['fenced session', undefined, {...liveSession, readNamedSession: async () => ({name: 'reviewer', enabled: false,
+      maintenanceFence: {fenceId: sessionId, generation: sessionId}, identity: {workspaceId: sessionId}})}, false]];
+  for (const [name, record, sessions, command] of cases) {
+    const relay = await relayDevice(t, {installed: '0.2.251'}), f = await fixture('portal', {...relay.dependencies, ...sessions});
+    if (record) await writeFile(join(relay.home, 'relay', 'runtime-upgrade.json'), JSON.stringify(record));
+    else await mkdir(join(relay.home, 'sessions', 'reviewer'), {recursive: true});
+    const result = await f.ingress(f.flags);
+    assert.deepEqual(f.counts, untouched, name); assert.equal(result.code, 'relay_runtime_upgrade_required', name);
+    if (command) assert.equal(result.fix, upgradeFix, name);
+    else {
+      assert.match(result.fix, /supported same-device update flow/, name);
+      assert.doesNotMatch(result.fix, /npm exec|systemctl|private-placeholder/, name);
+    }
+  }
+});
+
+test('a WSL host failure after the claim is not reported as a startup refusal', async () => {
+  const f = await fixture('portal');
+  const late = classifyCodexSetupFailure(new Error('agent_fabric_onboarding_autostart: private-placeholder',
+    {cause: new Error('wsl_host_startup_unavailable')}), 'bootstrap');
+  f.setCompletion(undefined); f.setHostDiagnostics([late]);
+  const result = await f.ingress(f.flags);
+  assert.equal(late.stage, 'autostart'); assert.equal(result.code, 'codex_setup_ingress_readiness_unconfirmed');
+  assert.equal(result.fix, undefined); assert.doesNotMatch(JSON.stringify(result), /has not redeemed authority/);
+});
 
 test('an older registered relay stops setup with the exact upgrade command before any portal request', async t => {
   for (const mode of ['stdin', 'portal'] as const) {
@@ -644,11 +726,11 @@ test('a startup refusal inside the owned session reaches the outer result with i
     ['startup_preflight_unavailable', /Startup ownership could not be verified/]] as const) {
     // The registration changed after the preflight, so only the owned session saw the refusal.
     const f = await fixture('portal', {VERSION: '0.2.252', inspectOwnedRelayAutostart: relay.dependencies.inspectOwnedRelayAutostart});
-    const refused = classifyCodexSetupFailure(new Error(code), 'completion');
+    const refused = classifyCodexSetupFailure(new Error(`startup_preflight:${code}`), 'completion');
     f.setCompletion(undefined); f.setHostDiagnostics([refused]);
     const result = await f.ingress(f.flags);
     assert.equal(result.ok, false); assert.equal(result.stage, 'setup_host_unconfirmed'); assert.equal(result.code, code);
-    assert.match(result.fix, fix); assert.match(result.fix, /paste a fresh setup prompt\.$/);
+    assert.match(result.fix, fix); assert.match(result.fix, /paste a fresh setup prompt\./);
     assert.deepEqual(result.diagnostics, [refused]); assert.equal(refused.category, code);
     assert.equal(f.counts.resumes, 0);
   }

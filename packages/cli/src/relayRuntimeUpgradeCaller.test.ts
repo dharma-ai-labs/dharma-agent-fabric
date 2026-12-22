@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +9,8 @@ import ts from 'typescript';
 import { relayRuntimeObservationReady, upgradeRelayRuntime } from './relayRuntimeUpgrade.js';
 import { protectedSetUpProviderDirectories, providerDirectoriesInPathOrder, recordSetUpProviderDirectories, stableRepositoryLauncherContents, verifyRecordedRepositoryLaunchers, verifyRollbackRepositoryLaunchers } from './repositoryLaunchers.js';
 import { enableRelayAutostart } from './relayAutostart.js';
+import * as startupChecks from './relayAutostart.js';
+import { parseCliOptions } from './index.js';
 
 async function fixture() {
   const workspace = '/fixtures/repository', calls: string[] = [];
@@ -69,7 +71,12 @@ async function fixture() {
   const run = () => runInNewContext(`${compiled.outputText}\nrelayUpgrade`, deps,
     { timeout: 1000, contextCodeGeneration: { strings: false, wasm: false } }) as
       (flags: Map<string, string | boolean>) => Promise<unknown>;
-  return { run, deps, calls, startup, flags: new Map<string, string | boolean>([['workspace', workspace]]) };
+  const stopNode = source.statements.filter(node => ts.isFunctionDeclaration(node) && node.name?.text === 'relayStop');
+  assert.equal(stopNode.length, 1);
+  const stopSource = ts.transpileModule(stopNode[0]!.getText(source), {
+    compilerOptions: { target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.None } }).outputText;
+  const stop = () => (runInNewContext(`${stopSource}\nrelayStop`, { ...deps }) as () => Promise<{ ok: boolean }>)();
+  return { run, stop, deps, calls, startup, flags: new Map<string, string | boolean>([['workspace', workspace]]) };
 }
 
 test('actual upgrade caller blocks running relay and named service before mutations', async () => {
@@ -82,6 +89,64 @@ test('actual upgrade caller blocks running relay and named service before mutati
     }
     await assert.rejects(f.run()(f.flags), new RegExp(`relay_upgrade_${kind === 'relay' ? 'runtime' : 'session'}_busy`));
     assert.deepEqual(f.calls, ['lock']);
+  }
+});
+
+// Splits a printed POSIX command: single-quoted text and backslash-escaped quotes only.
+const shellWords = (command: string) => (command.match(/(?:'[^']*'|\\'|[^\s'\\])+/g) ?? [])
+  .map(word => word.replace(/'([^']*)'|\\(')/g, (_all, quoted, escaped) => quoted ?? escaped));
+
+test('the steps setup prints for an older relay pass the real stop and upgrade callers', async t => {
+  for (const mode of ['relay only', 'live session', 'unfinished upgrade']) {
+    const f = await fixture(), root = await mkdtemp(resolve(tmpdir(), 'dharma-printed-steps-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const home = resolve(root, 'profile'), workspaceId = '66666666-6666-4666-8666-666666666666', ran: string[] = [];
+    await mkdir(resolve(home, 'relay'), { recursive: true });
+    if (mode === 'live session') await mkdir(resolve(home, 'sessions', 'reviewer'), { recursive: true });
+    if (mode === 'unfinished upgrade') await writeFile(resolve(home, 'relay', 'runtime-upgrade.json'),
+      JSON.stringify({ state: 'rollback_failed', version: '0.2.117', workspace: f.startup.workspace }));
+    let relayRunning = true, sessionRunning = mode === 'live session';
+    Object.assign(f.deps, { dharmaHome: () => home, readdir, reclaimStoppedRelayMarkers: async () => {},
+      relaySupervisorProcessState: async () => relayRunning ? 'running' : 'stopped',
+      relayProcessState: async () => relayRunning ? 'running' : 'stopped',
+      pidProcessState: async () => sessionRunning ? 'running' : 'stopped' });
+    // The supervisor and its relay stop together; a detached session is not theirs to stop.
+    Object.assign(f.deps.process as object, { kill: (pid: number, signal: string) => {
+      assert.deepEqual([pid, signal], [123, 'SIGTERM']); relayRunning = false;
+    } });
+    f.deps.upgradeRelayRuntime = async (input: { version: string; rollback: boolean; dryRun: boolean },
+      hooks: { assertStopped(): Promise<void>; stop(): Promise<void> }) => {
+      assert.equal(input.dryRun, false); ran.push(`${input.rollback ? 'rollback' : 'upgrade'} ${input.version}`);
+      if (input.rollback) await hooks.stop(); else await hooks.assertStopped();
+      return { state: input.rollback ? 'rolled_back' : 'completed' };
+    };
+    if (mode === 'unfinished upgrade') f.deps.relayStop = async () => { relayRunning = false; return { ok: true }; };
+    if (mode === 'unfinished upgrade') f.deps.readFile = async () => JSON.stringify({ workspaceId: 'workspace' });
+    const fix = await (Reflect.get(startupChecks, 'relayUpgradeSetupFix') as (...input: unknown[]) => unknown)(
+      { ...f.startup, schema: 'dharma.relay-autostart/v3', backend: 'systemd-user', taskName: null },
+      { version: '0.2.118', home, codexHome: '/fixtures/selected-codex', processState: f.deps.pidProcessState,
+        readSession: async (_home: string, name: string) => ({ name, enabled: true, identity: { workspaceId } }) }) as string;
+    const execute = async (command: string) => {
+      for (const step of command.split(' && ')) {
+        const words = shellWords(step), at = words.findIndex(word => word === 'relay' || word === 'sessions');
+        const program = words.find(word => word.startsWith('@dharma-ai-labs/agent-fabric@'));
+        const { positional, flags } = parseCliOptions(words.slice(at));
+        assert.ok(words.includes(`DHARMA_HOME=${home}`));
+        if (program) f.deps.VERSION = program.slice(program.lastIndexOf('@') + 1);
+        if (positional.join(' ') === 'relay stop') assert.equal((await f.stop()).ok, true);
+        else if (positional.join(' ') === 'relay upgrade') await f.run()(flags);
+        else {
+          assert.ok(words.includes(f.startup.launcher), 'session steps use the launcher that matches the relay');
+          assert.deepEqual([...flags], [['name', 'reviewer'], ['workspace-id', workspaceId], ['apply', true]]);
+          sessionRunning = positional.join(' ') === 'sessions start'; ran.push(positional.join(' '));
+        }
+      }
+    };
+    await execute(/then run this command: (.*?--apply) When /.exec(fix)![1]!);
+    const again = /start the named sessions again: (.*?--apply) Then /.exec(fix)?.[1];
+    if (again) await execute(again);
+    assert.deepEqual(ran, ({ 'relay only': ['upgrade 0.2.118'], 'unfinished upgrade': ['rollback 0.2.117'],
+      'live session': ['sessions stop', 'upgrade 0.2.118', 'sessions start'] } as Record<string, string[]>)[mode]);
   }
 });
 
