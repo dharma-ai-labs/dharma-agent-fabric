@@ -29,6 +29,7 @@ const categories = new Set(['codex_setup_host_scope_unavailable', 'codex_setup_h
   'autostart_pending', 'repository_source_authorization_required', 'approve_device',
   'setup_secure_store_unavailable', 'setup_vault_unavailable', 'named_session_os_transport_invalid',
   'codex_setup_intent_expired', 'setup_systemd_user_unavailable', 'setup_relay_identity_store_unavailable',
+  'setup_approval_expired',
   'workspace_authorization_replay_superseded', 'workspace_authorization_replay_state_invalid',
   'workspace_authorization_replay_failed', 'setup_session_post_commit_unconfirmed', 'setup_session_timing_unavailable',
   'named_session_native_skill_invalid', 'connection_anchor_busy', 'connection_anchor_lock_unavailable',

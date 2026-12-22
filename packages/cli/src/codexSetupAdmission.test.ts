@@ -190,7 +190,7 @@ test('intent schema and runtime deny credential fields, changed home and malform
     assert.equal(f.calls, 0);
   }
   for (const change of [{expiresAt: intent.issuedAt}, {issuedAt: intent.expiresAt},
-    {expiresAt: '2026-10-05T18:16:00.000Z'}]) {
+    {expiresAt: '2026-10-05T18:46:00.000Z'}]) {
     const f = fixture(); assert.throws(() => createCodexSetupAdmission({...f.input, intent: {...intent, ...change}}),
       /^Error: codex_setup_intent_invalid$/);
   }

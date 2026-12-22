@@ -3583,6 +3583,8 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
   const namedFixes: Record<string, () => Promise<string>> = {setup_systemd_user_unavailable: async () => systemdUserFix,
     // The relay reads the device key from this host's own store: the Windows vault on WSL.
     setup_relay_identity_store_unavailable: () => setupRelayIdentityStoreFixForHost(),
+    setup_approval_expired: async () => 'This setup was not approved in the browser within 15 minutes;'
+      + ' paste a fresh setup prompt and approve it when the browser page opens.',
     ...Object.fromEntries(startupPreflightCodes.map(code => [code, () => startupFix(new Error(code))]))};
   // The portal's fixed intent window; once it has closed, that is the cause of any later stop.
   let intent: {expiresAt: string} | undefined;
