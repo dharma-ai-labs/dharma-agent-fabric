@@ -173,6 +173,8 @@ import {assertCodexSetupSessionPostCommitAcknowledged, awaitCodexSetupSession,
   clearCodexSetupSessionPostCommitAcknowledgment, codexSetupSessionPolicyHash, consumeCodexSetupSessions,
   currentAcceptedSetupSessionScope, originalCodexSetupSessionSender,
   withCodexSetupSessionSender} from './codexSetupSessionHandoff.js';
+import type {CodexSetupCheckConnection} from './codexSetupCheckConnection.js';
+import type {StartupEffect} from './checkedStartupSequence.js';
 import {receiveCodexSetupChildStart, runCodexSetupChildStartup, sendCodexSetupChildStart,
   type CodexSetupChildMessage, type CodexSetupChildScope} from './codexSetupChildStartup.js';
 import {assertBootstrapHostSource, captureBootstrapHostChild, currentBootstrapHostScope, inspectCodexBootstrapHostPreparation, prepareCodexBootstrapHost, runCodexBootstrapHost, runCodexBootstrapHostScope, type BootstrapHostScope, type CodexBootstrapHostInput} from './bootstrapHostScope.js';
@@ -2795,13 +2797,15 @@ async function superviseNamedSessions(signal: AbortSignal) {
 
 /** Standing owner rechecks the exact approved source/device without adopting
  * a caller PID, changing enrollment or contacting another member's device. */
-async function qualifyCodexSetupSessionRequest(request: Readonly<LocalCodexSetupSessionRequest>): Promise<boolean> {
+async function qualifyCodexSetupSessionRequest(request: Readonly<LocalCodexSetupSessionRequest>,
+  connection?: CodexSetupCheckConnection): Promise<boolean> {
   const owner = currentNamedSessionChildOwner(); if (!owner) return false;
-  try {owner.assert(); const qualified = await qualifyCodexSetupSessionSource(request); owner.assert(); return qualified;}
+  try {owner.assert(); const qualified = await qualifyCodexSetupSessionSource(request, connection); owner.assert(); return qualified;}
   catch {return false;}
 }
 
-async function qualifyCodexSetupSessionSource(request: Readonly<LocalCodexSetupSessionRequest>): Promise<boolean> {
+async function qualifyCodexSetupSessionSource(request: Readonly<LocalCodexSetupSessionRequest>,
+  connection?: CodexSetupCheckConnection): Promise<boolean> {
   try {
     if (process.platform !== 'linux' || request.maximumCostCents !== 1000 || request.maximumTurnCostCents !== 25) return false;
     const config = await readDeviceConfig();
@@ -2827,8 +2831,9 @@ async function qualifyCodexSetupSessionSource(request: Readonly<LocalCodexSetupS
       organizationId: request.organizationId, workspaceId: request.workspaceId});
     await assertWorkspaceAuthorizationCurrent(request.workspaceId, policy.serverAuthorization!);
     if (policy.revision !== request.policyRevision || codexSetupSessionPolicyHash(policy) !== request.policyHash) return false;
-    const fabric = await client();
-    await fetchRepositorySourceAuthorization(fabric, role);
+    // Every check reads the live policy. A startup reuses only the signed session of its own request for that read.
+    if (connection) await connection.read(request, config, () => client(), fabric => fetchRepositorySourceAuthorization(fabric, role));
+    else await fetchRepositorySourceAuthorization(await client(), role);
     const existing = await readNamedSession(dharmaHome(), request.name);
     if (existing && (existing.identity.membershipId !== request.membershipId || existing.identity.deviceId !== request.deviceId
       || existing.identity.organizationId !== request.organizationId || existing.identity.workspaceId !== request.workspaceId
@@ -2837,9 +2842,9 @@ async function qualifyCodexSetupSessionSource(request: Readonly<LocalCodexSetupS
   } catch {return false;}
 }
 
-async function qualifyCodexSetupChildRequest(request: Readonly<LocalCodexSetupSessionRequest>) {
+async function qualifyCodexSetupChildRequest(request: Readonly<LocalCodexSetupSessionRequest>, connection?: CodexSetupCheckConnection) {
   try {
-    if (!await qualifyCodexSetupSessionSource(request)) return false;
+    if (!await qualifyCodexSetupSessionSource(request, connection)) return false;
     const startup = await inspectOwnedRelayAutostart({home: dharmaHome()});
     const parent = await readContainerProcessIdentity(process.ppid);
     // The official container/systemd launcher enters through bin.js; direct
@@ -6135,7 +6140,7 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
       if (hostScope) captureBootstrapHostChild(hostScope, child);
       else {child.on('error', () => {}); child.unref();}
     });
-    return await waitForNamedSessionStartup({step,
+    return await waitForNamedSessionStartup({step, sequence: setupSessionScope?.sequence,
       assertActive: async () => {await hostScope?.assert();},
       observe: () => namedSessionRequest(dharmaHome(), name, {action: 'status'}),
       readFailure: () => startupChild?.readFailure(),
@@ -6160,25 +6165,29 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
     // topology. Release home-wide admission before the long-lived provider loop.
     await releaseStartupAdmission();
     const startProvider = async (childScope?: CodexSetupChildScope) => {
+    // A generator cannot await between two steps, so in a setup scope one check stands between them instead of two.
+    const providerSteps = function* () {
     let startupPhase: NamedSessionStartupPhase = 'client';
     try {
-    const startupStep = <T>(operation: () => Promise<T>) => childScope ? childScope.step(operation) : operation();
+    const startupStep = function* <T>(operation: () => Promise<T>): Generator<StartupEffect, T, unknown> {
+      return (yield operation) as T;
+    };
     if (childScope && existing && existing.identity.membershipId !== childScope.request.membershipId) {
       throw new Error('setup_child_unavailable');
     }
     const hostScope = currentBootstrapHostScope();
-    const fabric = admitSignedRequests(await startupStep(() => AgentFabricClient.open({ configPath: configPath(),
+    const fabric = admitSignedRequests(yield* startupStep(() => AgentFabricClient.open({ configPath: configPath(),
       statePath: resolve(paths.root, 'protocol-state.json'), hostScope })), hostScope);
     if (fabric.config.organizationId !== config.organizationId || fabric.config.deviceId !== config.deviceId
       || fabric.config.publicKeyEd25519 !== config.publicKeyEd25519) throw new Error('named_session_trust_scope_mismatch');
     startupPhase = 'trust';
     const trust = createNamedSessionTrust({ configPath: configPath(), identity: fabric.config });
-    await startupStep(() => trust.refresh());
+    yield* startupStep(() => trust.refresh());
     startupPhase = 'session';
-    await startupStep(() => fabric.openSession(VERSION));
+    yield* startupStep(() => fabric.openSession(VERSION));
     startupPhase = 'policy';
     const policyPath = resolve(item.path, '.dharma', 'approved-policy.json');
-    const policy = await startupStep(() => refreshVerifiedWorkspacePolicyForTransmission(policyPath, workspaceId, fabric));
+    const policy = yield* startupStep(() => refreshVerifiedWorkspacePolicyForTransmission(policyPath, workspaceId, fabric));
     const writeRoots = policy.tasks.writePaths.filter(path => /^[a-zA-Z0-9_-]+\/\*\*$/.test(path))
       .map(path => path.slice(0, -3));
     if (!writeRoots.length) throw new Error('named_session_workspace_write_not_authorized');
@@ -6187,7 +6196,7 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
     let ownerReceipt: Record<string, unknown>;
     // Resolve authenticated ownership before opening any provider transport.
     if (registration) {
-      const response = await startupStep(() => fabric.signedPost('/agent-fabric/provider-sessions', {
+      const response = yield* startupStep(() => fabric.signedPost('/agent-fabric/provider-sessions', {
         schema: 'dharma.provider-session-registration/v1', action: 'inspect', provider: 'codex', mode: 'bridge_owned',
         workspaceId, endpointId: scope.endpointId, repositoryBindingId: scope.repositoryBindingId,
         bindingId: registration!.bindingId, expectedRevision: 0, leaseSeconds: 60,
@@ -6200,7 +6209,7 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
       const maximumCostCents = boundedInteger(flags.get('session-budget-cents'), 1000, 1, 10000, '--session-budget-cents');
       const maximumTurnCostCents = boundedInteger(flags.get('turn-budget-cents'), 25, 1, maximumCostCents, '--turn-budget-cents');
       const bindingId = randomUUID();
-      const response = await startupStep(() => fabric.signedPost('/agent-fabric/provider-sessions', {
+      const response = yield* startupStep(() => fabric.signedPost('/agent-fabric/provider-sessions', {
         schema: 'dharma.provider-session-registration/v1', action: 'attach', provider: 'codex', mode: 'bridge_owned',
         workspaceId, endpointId: scope.endpointId, repositoryBindingId: scope.repositoryBindingId,
         bindingId, expectedRevision: 0, leaseSeconds: 60,
@@ -6225,10 +6234,10 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
     if (environment.XDG_RUNTIME_DIR) privateRoots.push(environment.XDG_RUNTIME_DIR);
     if (environment.DBUS_SESSION_BUS_ADDRESS) privateRoots.push(environment.DBUS_SESSION_BUS_ADDRESS.slice('unix:path='.length).split(',')[0]!);
     startupPhase = 'filesystem';
-    const filesystem = await startupStep(() => namedCodexFilesystem({ environment, workspace: item.path, privateRoots, codexHome,
+    const filesystem = yield* startupStep(() => namedCodexFilesystem({ environment, workspace: item.path, privateRoots, codexHome,
       writeRoots }));
     startupPhase = 'transport';
-    await startupStep(async () => {
+    yield* startupStep(async () => {
     const expectedOwner = registration ?? pending!;
     const ownerConfirmed = registration
       ? isNamedSessionReconnectReceipt(ownerReceipt, expectedOwner.bindingId, expectedOwner.identity)
@@ -6246,24 +6255,35 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
     return transport;
     });
     startupPhase = 'account';
-    const account = await startupStep(() => transport!.request('account/read', { refreshToken: false })) as { account?: unknown };
+    const account = (yield* startupStep(() => transport!.request('account/read', { refreshToken: false }))) as { account?: unknown };
     if (!account.account) throw new Error('named_session_provider_authentication_required');
     if (pending) {
       startupPhase = 'thread';
-      const threadId = await startupStep(() => startNamedCodexThread(transport!, item.path, name));
+      const threadId = yield* startupStep(() => startNamedCodexThread(transport!, item.path, name));
       const declaredRecoveryToolHash = inspectNamedCodexRecoveryToolDeclaration(transport!,threadId);
       if (!declaredRecoveryToolHash) throw new Error('named_session_thread_invalid');
       startupPhase = 'binding';
-      await startupStep(async () => vault.saveProviderSessionBinding({ schema: 'dharma.local-provider-session-binding/v1', ...pending!.identity,
+      yield* startupStep(async () => vault.saveProviderSessionBinding({ schema: 'dharma.local-provider-session-binding/v1', ...pending!.identity,
         bindingId: pending!.bindingId, owner: 'dharma_bridge', sessionId: threadId, workspaceRoot: item.path,
         createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 30 * 86400000).toISOString(),
         maximumProviderCostCents: pending!.maximumTurnCostCents }));
-      await startupStep(async () => vault.saveProviderSessionRecoveryDeclaration(pending!.bindingId,pending!.identity,declaredRecoveryToolHash));
+      yield* startupStep(async () => vault.saveProviderSessionRecoveryDeclaration(pending!.bindingId,pending!.identity,declaredRecoveryToolHash));
       registration = pending;
-      await startupStep(async () => saveNamedSession(dharmaHome(), registration!));
+      yield* startupStep(async () => saveNamedSession(dharmaHome(), registration!));
     }
     return {registration: registration!, filesystem, fabric, trust, policyPath, writeRoots};
     } catch (error) {throw namedSessionStartupPhaseError(startupPhase, error);}
+    };
+    if (childScope) return childScope.sequence(providerSteps);
+    const steps = providerSteps();
+    let next = steps.next();
+    while (!next.done) {
+      let value: unknown;
+      try {value = await next.value();}
+      catch (error) {next = steps.throw(error); continue;}
+      next = steps.next(value);
+    }
+    return next.value;
     };
     const {registration, filesystem, fabric, trust, policyPath, writeRoots} = childMessage
       ? await runCodexSetupChildStartup({vault: vault as LocalVault, message: childMessage, name, workspaceId,
