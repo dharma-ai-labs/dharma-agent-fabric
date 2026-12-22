@@ -365,6 +365,31 @@ export function startupPreflightFailure(error: unknown): { code: string; reason?
     message: `Startup ownership could not be verified. Check that this user's startup service is running (systemd user service on Linux and WSL, launchd on macOS, Task Scheduler on Windows), then run setup again; ${NOT_CHANGED}` };
 }
 
+/** Every code startupPreflightFailure can return. */
+export const startupPreflightCodes: readonly string[] = [...Object.keys(STARTUP_BLOCKERS), 'startup_preflight_unavailable'];
+
+/** The complete command that `relay upgrade` accepts for this owned startup entry, ready to run as printed. A container
+ * image owns its own runtime, so it has no such command. */
+export function relayUpgradeSetupFix(anchor: RelayAutostartRegistration,
+  options: { version: string; home: string; codexHome?: string }): string | null {
+  if (anchor.backend !== 'systemd-user') return null;
+  const [from, to] = [anchor.version, options.version].map(value => value.split('-')[0]!.split('.').map(Number));
+  // Relay upgrade refuses a downgrade.
+  if ((from!.map((part, index) => part - to![index]!).find(difference => difference !== 0) ?? 0) > 0) {
+    return `This device's background relay runs CLI ${anchor.version}, which is newer than this setup's CLI ${options.version}.`
+      + ` Setup does not downgrade it; paste a fresh setup prompt that uses CLI ${anchor.version} or later.`;
+  }
+  const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+  const cli = `npm exec --yes --umask=077 -- @dharma-ai-labs/agent-fabric@${options.version}`;
+  const home = `DHARMA_HOME=${quote(options.home)}`;
+  // The upgrade refuses a CODEX_HOME other than the recorded one, so name it instead of inheriting the caller's.
+  const codexHome = recordedCodexHome(anchor) ?? options.codexHome;
+  return `This device's background relay runs CLI ${anchor.version} and this setup needs CLI ${options.version}.`
+    + ` Let any task the relay is running finish, then run this command: ${home} ${cli} relay stop`
+    + ` && ${home}${codexHome ? ` CODEX_HOME=${quote(codexHome)}` : ''} ${cli} relay upgrade --workspace ${quote(anchor.workspace)} --apply`
+    + ' When it reports "state": "completed", paste a fresh setup prompt.';
+}
+
 // A fresh device home is not a fresh OS-user startup context. Check before
 // enrollment; the existing enable-time guard still protects against races.
 export async function assertRelayStartupOwnership(options: RelayAutostartOptions & { version?: string }): Promise<void> {
