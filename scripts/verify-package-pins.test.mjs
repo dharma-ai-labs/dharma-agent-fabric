@@ -554,3 +554,14 @@ test('CLI release with the shared setup source check and the startup lock wait h
   assert.deepEqual([...source.matchAll(/^const VERSION = '([^']+)';$/gm)].map(match => match[1]), [cli.version]);
   assert.equal(lock.packages['packages/cli'].version, cli.version);
 });
+
+test('CLI release that leaves a session start to the relay supervisor has a version of its own', async () => {
+  const read = async (...path) => JSON.parse(await readFile(resolve(sourceRoot, ...path), 'utf8'));
+  const cli = await read('packages', 'cli', 'package.json');
+  const lock = await read('package-lock.json');
+  // 0.2.257 is on npm: sessions start there can win the race against the relay and leave a session that setup refuses.
+  assert.ok(cli.version.localeCompare('0.2.258', undefined, {numeric: true}) >= 0, `CLI ${cli.version} is already published without the change`);
+  const source = await readFile(resolve(sourceRoot, 'packages', 'cli', 'src', 'index.ts'), 'utf8');
+  assert.deepEqual([...source.matchAll(/^const VERSION = '([^']+)';$/gm)].map(match => match[1]), [cli.version]);
+  assert.equal(lock.packages['packages/cli'].version, cli.version);
+});
