@@ -543,3 +543,14 @@ test('CLI release that keeps connectors out of Codex runs and gives setup 45 min
   assert.deepEqual([...source.matchAll(/^const VERSION = '([^']+)';$/gm)].map(match => match[1]), [cli.version]);
   assert.equal(lock.packages['packages/cli'].version, cli.version);
 });
+
+test('CLI release with the shared setup source check and the startup lock wait has a version of its own', async () => {
+  const read = async (...path) => JSON.parse(await readFile(resolve(sourceRoot, ...path), 'utf8'));
+  const cli = await read('packages', 'cli', 'package.json');
+  const lock = await read('package-lock.json');
+  // 0.2.256 is on npm: setup there reads the git source around every step and gives up on a busy startup lock after 250 ms.
+  assert.ok(cli.version.localeCompare('0.2.257', undefined, {numeric: true}) >= 0, `CLI ${cli.version} is already published without the changes`);
+  const source = await readFile(resolve(sourceRoot, 'packages', 'cli', 'src', 'index.ts'), 'utf8');
+  assert.deepEqual([...source.matchAll(/^const VERSION = '([^']+)';$/gm)].map(match => match[1]), [cli.version]);
+  assert.equal(lock.packages['packages/cli'].version, cli.version);
+});
