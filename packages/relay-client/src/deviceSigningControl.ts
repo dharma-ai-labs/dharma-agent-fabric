@@ -28,6 +28,9 @@ const DEVICE_SIGNING_HOST_LOCK_WAIT_MS=60_000;
 // The lock file has no queue: a waiter in another process only looks again every 25 ms. A process that releases it
 // leaves this gap before its own next root takes it, so that such a waiter gets in. The finished caller does not wait.
 const DEVICE_SIGNING_RELEASE_GAP_MS=100;
+// The line keeps the timers it was loaded with. A test that mocks setTimeout around a request would otherwise freeze the
+// gap between two holds of that request, or the deadline that keeps the process alive during it.
+const {setTimeout,clearTimeout}=globalThis;
 interface Line {tail:Promise<void>;waiting:number;}
 const lines=new Map<string,Line>();
 // A relay workspace loop has no host scope, so its stop signal reaches the line through this store. It only
