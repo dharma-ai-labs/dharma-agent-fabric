@@ -194,8 +194,8 @@ test('control: a stopping loop with nobody ahead of it still signs, as before th
   assert.equal(await inLoop(loop.signal,()=>run(scope,async lease=>{await lease.assertHeld();return 'signed';})),'signed');
 });
 
-// Setup runs next to a standing relay and a named session, which take the control again and again. A process that has
-// just released it leaves a short gap before its own next root, so that a waiter in another process can take it.
+// Setup runs next to a standing relay and a named session, which take the control again and again. At intervals, a
+// process that has just released it leaves a short gap before its own next root, so that a waiter in another process can take it.
 test('after a hold, this process leaves a gap before its next root takes signing control, and the caller does not wait for it',async()=>{
   const run=api(),scope=input();
   const started=Date.now();await run(scope,async()=>'first');const first=Date.now();
@@ -203,6 +203,14 @@ test('after a hold, this process leaves a gap before its next root takes signing
   assert.ok(second-first>=80,`the next root waited ${second-first} ms`);
   assert.ok(second-first<5_000);
   assert.ok(first-started<5_000);
+});
+
+test('a run of requests pays for a gap at most once in each interval, not after each hold',async()=>{
+  const run=api(),scope=input(),started=Date.now();
+  for(let hold=0;hold<30;hold++)await run(scope,async()=>undefined);
+  // A gap after each hold would take 2.9 s before the last one could start.
+  const took=Date.now()-started;
+  assert.ok(took<2_500,`30 holds took ${took} ms`);
 });
 
 test('a setup hold leaves no gap, so setup is not slowed between its own requests',async()=>{

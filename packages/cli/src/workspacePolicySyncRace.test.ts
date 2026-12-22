@@ -64,7 +64,7 @@ async function compile(context: Record<string, unknown>, lifted: string[]) {
     {timeout: 1000, contextCodeGeneration: {strings: false, wasm: false}}) as Compiled;
 }
 
-// A process leaves 100 ms after each signing control hold before its own next one. A check for a control that is really
+// A process can leave 100 ms after a signing control hold before its own next one. A check for a control that is really
 // held waits longer than that, so the gap does not look like a hold.
 const HELD_CHECK_MS = 1_000;
 

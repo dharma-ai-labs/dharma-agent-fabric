@@ -27,7 +27,16 @@ const DEVICE_SIGNING_LOCK_WAIT_MS=10_000;
 const DEVICE_SIGNING_HOST_LOCK_WAIT_MS=60_000;
 // The lock file has no queue: a waiter in another process only looks again every 25 ms. A process that releases it
 // leaves this gap before its own next root takes it, so that such a waiter gets in. The finished caller does not wait.
+// One gap in each interval is enough for a waiter, and it keeps a long run of requests from paying for one each time.
 const DEVICE_SIGNING_RELEASE_GAP_MS=100;
+const DEVICE_SIGNING_RELEASE_GAP_INTERVAL_MS=500;
+const nextGapAt=new Map<string,number>();
+function releaseGap(namespace:string):number{
+  const now=performance.now();
+  if(now<(nextGapAt.get(namespace)??0))return 0;
+  nextGapAt.set(namespace,now+DEVICE_SIGNING_RELEASE_GAP_MS+DEVICE_SIGNING_RELEASE_GAP_INTERVAL_MS);
+  return DEVICE_SIGNING_RELEASE_GAP_MS;
+}
 // The line keeps the timers it was loaded with. A test that mocks setTimeout around a request would otherwise freeze the
 // gap between two holds of that request, or the deadline that keeps the process alive during it.
 const {setTimeout,clearTimeout}=globalThis;
@@ -86,7 +95,7 @@ export function handBackDeviceSigningControl():void{
 
 /** Resolves with this root's leave() once every root ahead of it has left. A root that gives up, at the
  * deadline, when its host scope is withdrawn or when its relay loop stops, leaves at once, so the roots
- * behind it keep their order. A root that held control leaves with a gap: the next root takes its turn after it. */
+ * behind it keep their order. A root that held control can leave with a gap: the next root takes its turn after it. */
 async function waitInLine(namespace:string,deadline:number,fence:HostOperationFence|undefined):Promise<(gapMs?:number)=>void>{
   const line=lines.get(namespace)??{tail:Promise.resolve(),waiting:0};
   lines.set(namespace,line);
@@ -170,5 +179,5 @@ export async function withDeviceSigningControl<T>(input:{config:{hqUrl:string;or
     }});
   try{return await owners.run(owner,async()=>{
     await owner.lease.assertHeld();const result=await work(owner.lease);await owner.lease.assertHeld();return result;
-  });}finally{owner.active=false;try{await release();}finally{leaveLine(input.hostScope?0:DEVICE_SIGNING_RELEASE_GAP_MS);}}
+  });}finally{owner.active=false;try{await release();}finally{leaveLine(input.hostScope?0:releaseGap(namespace));}}
 }
