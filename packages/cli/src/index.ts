@@ -1807,6 +1807,21 @@ async function readBootstrapSourceIdentityForRequalification(workspace: string, 
   return sourceRepositoryFingerprint(remote.stdout.trim() || null);
 }
 
+/** Setup checks its authority around every step, thousands of times. The two git commands are shared for less
+ * than one second; a failed read is never kept. */
+function recentBootstrapSourceIdentity(workspace: string) {
+  let latest: {readAt: number; identity: ReturnType<typeof sourceRepositoryFingerprint>} | undefined;
+  return async (signal: AbortSignal) => {
+    signal.throwIfAborted();
+    const readAt = performance.now();
+    if (latest && readAt - latest.readAt < 1_000) return latest.identity;
+    latest = undefined;
+    const identity = await readBootstrapSourceIdentityForRequalification(workspace, signal);
+    latest = {readAt, identity};
+    return identity;
+  };
+}
+
 export function responseTextFromEvent(value: unknown): string | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const event = value as Record<string, unknown>;
@@ -3661,6 +3676,7 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
       return info.isDirectory() && !info.isSymbolicLink() && info.uid === uid
         && (info.mode & (privateMode ? 0o077 : 0o022)) === 0 && await realpath(path) === path;
     };
+    const sourceIdentity = recentBootstrapSourceIdentity(workspace);
     const current = async () => {
       const qualificationSignal = currentBootstrapHostScope()?.signal ?? controller.signal;
       if (qualificationSignal.aborted || Date.now() >= Date.parse(prepared.intent.expiresAt)
@@ -3671,7 +3687,7 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
         return now.isFile() && !now.isSymbolicLink() && now.dev === runtime.dev && now.ino === runtime.ino
           && now.size === runtime.size && now.mtimeNs === runtime.mtimeNs && now.ctimeNs === runtime.ctimeNs
           && await privateDirectory(home, true) && await privateDirectory(providerHome, false)
-          && (await readBootstrapSourceIdentityForRequalification(workspace, qualificationSignal)).fingerprint === prepared.intent.repositoryFingerprint;
+          && (await sourceIdentity(qualificationSignal)).fingerprint === prepared.intent.repositoryFingerprint;
       } catch {return false;}
     };
     if (!await current() || await detectBootstrapProvider(workspace) !== 'codex') {
