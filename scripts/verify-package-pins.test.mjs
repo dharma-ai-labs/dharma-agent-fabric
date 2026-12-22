@@ -486,3 +486,15 @@ test('CLI release with the shared setup session, relay version check and read-on
   const lock = JSON.parse(await readFile(resolve(sourceRoot, 'package-lock.json'), 'utf8'));
   assert.equal(lock.packages['packages/cli'].version, cli.version);
 });
+
+test('CLI release with setup reads that hold while the relay renews is newer than the published 0.2.253', async () => {
+  const cli = JSON.parse(await readFile(resolve(sourceRoot, 'packages', 'cli', 'package.json'), 'utf8'));
+  // CLI 0.2.253 is on npm refusing a finished setup when the relay renews the authorization or replaces its poll file
+  // during the last checks. The fixes reach users only in a new CLI version.
+  assert.ok(cli.version.localeCompare('0.2.254', undefined, {numeric: true}) >= 0,
+    `CLI ${cli.version} is already published without the setup renewal fixes`);
+  const source = await readFile(resolve(sourceRoot, 'packages', 'cli', 'src', 'index.ts'), 'utf8');
+  assert.deepEqual([...source.matchAll(/^const VERSION = '([^']+)';$/gm)].map(match => match[1]), [cli.version]);
+  const lock = JSON.parse(await readFile(resolve(sourceRoot, 'package-lock.json'), 'utf8'));
+  assert.equal(lock.packages['packages/cli'].version, cli.version);
+});
