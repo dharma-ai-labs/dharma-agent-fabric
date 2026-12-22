@@ -74,6 +74,7 @@ import { currentRepositoryRelayFailure, repositoryRelayObservationReady, runRegi
 import { relayOpenFailureRemedyForHost, setupRelayIdentityStoreCause, setupRelayIdentityStoreFixForHost } from './relayOpenFailure.js';
 import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, discardUnfinishedRelayStartup, enableRelayAutostart, inspectOwnedRelayAutostart, relayAutostartStatus, relayAutostartTelemetry, relayUpgradeSetupFix, startRelayAutostart, startupPreflightCodes, startupPreflightFailure, stopRelayAutostart, systemdUserBusSecureStoreUnavailable, systemdUserManagerUnavailable, type RelayAutostartState } from './relayAutostart.js';
 import { runOwnedContainerEntrypoint, inspectOwnedContainerStartup, readContainerProcessIdentity } from './containerRelayLifecycle.js';
+import { readCurrentWorkspaceAuthorization } from './workspaceAuthorizationRead.js';
 import { readWorkspaceRegistry } from './workspaceRegistry.js';
 import { appendRecoveredWorkspace, applyRegistryRecoveryFile, inspectRegistryRecoveryFile,
   resolveRegistryRecoveryProjection } from './workspaceRegistryRecovery.js';
@@ -2826,10 +2827,13 @@ async function qualifyCodexSetupSessionSource(request: Readonly<LocalCodexSetupS
     const enrollment = await loadDeviceEnrollmentAnchor({config});
     const device = await enrolledDeviceIdentity(config);
     if (device.publicKeyEd25519 !== enrollment.devicePublicKeyEd25519) return false;
-    const policy = await loadVerifiedWorkspacePolicy(resolve(request.workspaceRoot, '.dharma', 'approved-policy.json'), request.workspaceId);
-    verifyServerAuthorizedPolicy({policy, publicKeyEd25519: enrollment.serverPublicKeyEd25519,
-      organizationId: request.organizationId, workspaceId: request.workspaceId});
-    await assertWorkspaceAuthorizationCurrent(request.workspaceId, policy.serverAuthorization!);
+    const policy = await readCurrentWorkspaceAuthorization(async () => {
+      const loaded = await loadVerifiedWorkspacePolicy(resolve(request.workspaceRoot, '.dharma', 'approved-policy.json'), request.workspaceId);
+      verifyServerAuthorizedPolicy({policy: loaded, publicKeyEd25519: enrollment.serverPublicKeyEd25519,
+        organizationId: request.organizationId, workspaceId: request.workspaceId});
+      await assertWorkspaceAuthorizationCurrent(request.workspaceId, loaded.serverAuthorization!);
+      return loaded;
+    });
     if (policy.revision !== request.policyRevision || codexSetupSessionPolicyHash(policy) !== request.policyHash) return false;
     // Every check reads the live policy. A startup reuses only the signed session of its own request for that read.
     if (connection) await connection.read(request, config, () => client(), fabric => fetchRepositorySourceAuthorization(fabric, role));
@@ -3049,28 +3053,32 @@ export async function bootstrapFromCodexSetupScope(scope: BootstrapHostScope,
 type CodexCompletionVault = Pick<ScopedLocalVault, 'recordCodexSetupReadiness' | 'getCodexSetupReadiness'
   | 'getProviderSessionBinding' | 'stageCodexSetupSession' | 'readCodexSetupSession'>;
 
+/** One scope step covers the whole read. The relay replaces its poll file every 30 seconds, and a scope check
+ * requalifies the host, so checks between these reads would let a healthy replacement look like a changed file. */
 async function readBootstrapRuntimeJson(path: string, scope: BootstrapHostScope) {
-  let file: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    const before = await scope.step(() => lstat(path, {bigint: true}));
-    if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n || before.size > 32_768n
-      || before.uid !== BigInt(process.getuid!()) || (before.mode & 0o077n) !== 0n) {
-      throw new Error('setup_runtime_state_unconfirmed');
-    }
-    await scope.step(async () => {file = await open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);});
-    const opened = await scope.step(() => file!.stat({bigint: true}));
-    const bytes = Buffer.alloc(Number(before.size) + 1);
-    const read = await scope.step(() => file!.read(bytes, 0, bytes.length, 0));
-    const after = await scope.step(() => file!.stat({bigint: true}));
-    const current = await scope.step(() => lstat(path, {bigint: true}));
-    if (read.bytesRead !== Number(before.size) || [opened, after, current].some(value => !value.isFile()
-      || value.nlink !== 1n || value.dev !== before.dev || value.ino !== before.ino || value.size !== before.size
-      || value.mtimeNs !== before.mtimeNs || value.ctimeNs !== before.ctimeNs || value.mode !== before.mode
-      || value.uid !== before.uid || value.gid !== before.gid)) {
-      throw new Error('setup_runtime_state_unconfirmed');
-    }
-    return JSON.parse(bytes.subarray(0, read.bytesRead).toString('utf8')) as unknown;
-  } finally {await file?.close();}
+  return scope.step(async () => {
+    let file: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      const before = await lstat(path, {bigint: true});
+      if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n || before.size > 32_768n
+        || before.uid !== BigInt(process.getuid!()) || (before.mode & 0o077n) !== 0n) {
+        throw new Error('setup_runtime_state_unconfirmed');
+      }
+      file = await open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+      const opened = await file.stat({bigint: true});
+      const bytes = Buffer.alloc(Number(before.size) + 1);
+      const read = await file.read(bytes, 0, bytes.length, 0);
+      const after = await file.stat({bigint: true});
+      const current = await lstat(path, {bigint: true});
+      if (read.bytesRead !== Number(before.size) || [opened, after, current].some(value => !value.isFile()
+        || value.nlink !== 1n || value.dev !== before.dev || value.ino !== before.ino || value.size !== before.size
+        || value.mtimeNs !== before.mtimeNs || value.ctimeNs !== before.ctimeNs || value.mode !== before.mode
+        || value.uid !== before.uid || value.gid !== before.gid)) {
+        throw new Error('setup_runtime_state_unconfirmed');
+      }
+      return JSON.parse(bytes.subarray(0, read.bytesRead).toString('utf8')) as unknown;
+    } finally {await file?.close();}
+  });
 }
 
 /** Actual scoped runtime readback. No callback-supplied ready flag or receipt ID. */
@@ -3097,22 +3105,13 @@ async function observeCodexBootstrapRuntime(prepared: {scope: BootstrapHostScope
     && row.organizationId === intent.organizationId && row.repositoryRemoteHash === intent.repositoryFingerprint && row.status === 'active');
   if (rows.length !== 1 || !rows[0]!.repositoryRole) throw new Error('setup_runtime_repository_unconfirmed');
   const item = rows[0]!, roleScope = repositoryRoleScope(item);
-  // The standing relay renews each authorization about once a minute: it writes the accepted record first, then the
-  // policy file. A read between the two finds an older file, so it is repeated; one that stays older is refused.
-  const currentPolicy = async (path: string, workspaceId: string) => {
-    for (let attempt = 1; ; attempt++) {
-      try {
-        const loaded = await step(() => loadVerifiedWorkspacePolicy(path, workspaceId));
-        verifyServerAuthorizedPolicy({policy: loaded, publicKeyEd25519: enrollment.serverPublicKeyEd25519,
-          organizationId: intent.organizationId, workspaceId});
-        await step(() => assertWorkspaceAuthorizationCurrent(workspaceId, loaded.serverAuthorization!));
-        return loaded;
-      } catch (error) {
-        if (attempt === 5 || !(error instanceof Error) || error.message !== 'workspace_authorization_replay_superseded') throw error;
-        await new Promise<void>(resolveWait => {setTimeout(resolveWait, 250);});
-      }
-    }
-  };
+  const currentPolicy = (path: string, workspaceId: string) => readCurrentWorkspaceAuthorization(async () => {
+    const loaded = await step(() => loadVerifiedWorkspacePolicy(path, workspaceId));
+    verifyServerAuthorizedPolicy({policy: loaded, publicKeyEd25519: enrollment.serverPublicKeyEd25519,
+      organizationId: intent.organizationId, workspaceId});
+    await step(() => assertWorkspaceAuthorizationCurrent(workspaceId, loaded.serverAuthorization!));
+    return loaded;
+  });
   const policyPath = resolve(workspace, '.dharma', 'approved-policy.json');
   const policy = await currentPolicy(policyPath, item.workspaceId), policyHash = codexSetupSessionPolicyHash(policy);
   if (policy.revision !== intent.policyRevision) throw new Error('setup_runtime_policy_changed');
@@ -5939,10 +5938,13 @@ async function requestBootstrapNamedSession(hostScope: BootstrapHostScope,
   const item = rows[0]!, role = repositoryRoleScope(item);
   await step(() => assertBootstrapHostSource(workspace, intent.repositoryFingerprint));
   const enrollment = await step(() => loadDeviceEnrollmentAnchor({config, hostScope}));
-  const policy = await step(() => loadVerifiedWorkspacePolicy(resolve(workspace, '.dharma', 'approved-policy.json'), workspaceId));
-  verifyServerAuthorizedPolicy({policy, publicKeyEd25519: enrollment.serverPublicKeyEd25519,
-    organizationId: intent.organizationId, workspaceId});
-  await step(() => assertWorkspaceAuthorizationCurrent(workspaceId, policy.serverAuthorization!));
+  const policy = await readCurrentWorkspaceAuthorization(async () => {
+    const loaded = await step(() => loadVerifiedWorkspacePolicy(resolve(workspace, '.dharma', 'approved-policy.json'), workspaceId));
+    verifyServerAuthorizedPolicy({policy: loaded, publicKeyEd25519: enrollment.serverPublicKeyEd25519,
+      organizationId: intent.organizationId, workspaceId});
+    await step(() => assertWorkspaceAuthorizationCurrent(workspaceId, loaded.serverAuthorization!));
+    return loaded;
+  });
   if (policy.revision !== intent.policyRevision) throw new Error('setup_session_scope_changed');
   const senderProcess = await step(() => readContainerProcessIdentity(process.pid));
   if (senderProcess.uid !== process.getuid!()) throw new Error('setup_session_scope_changed');
