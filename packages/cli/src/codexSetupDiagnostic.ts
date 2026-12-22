@@ -34,7 +34,16 @@ const categories = new Set(['codex_setup_host_scope_unavailable', 'codex_setup_h
   'workspace_authorization_replay_failed', 'setup_session_post_commit_unconfirmed', 'setup_session_timing_unavailable',
   'named_session_native_skill_invalid', 'connection_anchor_busy', 'connection_anchor_lock_unavailable',
   'relay_retry_after_recovery', 'relay_response_timeout', 'relay_connect_timeout',
-  'workspace_policy_materialization_failed', 'workspace_policy_activation_failed', 'evidence_capture_failed']);
+  'workspace_policy_materialization_failed', 'workspace_policy_activation_failed', 'evidence_capture_failed',
+  // Fixed refusals of the named-session start and readiness steps.
+  'codex_session_sandbox_unqualified', 'named_session_action_invalid', 'named_session_already_running',
+  'named_session_audit_scope_mismatch', 'named_session_audit_unavailable', 'named_session_binding_unavailable',
+  'named_session_child_owner_conflict', 'named_session_context_integrity_failed', 'named_session_disabled',
+  'named_session_fence_invalid', 'named_session_maintenance_unavailable', 'named_session_native_skill_unavailable',
+  'named_session_provider_authentication_required', 'named_session_quiesced', 'named_session_registration_invalid',
+  'named_session_repository_state_consent_changed', 'named_session_runtime_version_unavailable',
+  'named_session_scope_mismatch', 'named_session_startup_busy', 'named_session_thread_invalid',
+  'named_session_trust_scope_mismatch', 'named_session_work_invalid']);
 // Their fixes say that setup claimed nothing, so only a refusal reported as startup_preflight:<code> gets them.
 const startupRefusals = new Set(['autostart_conflict', 'relay_runtime_upgrade_required', 'relay_workspace_conflict',
   'wsl_host_startup_unavailable', 'startup_preflight_unavailable'].map(code => `startup_preflight:${code}`));

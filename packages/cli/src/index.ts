@@ -1442,8 +1442,9 @@ export async function withRelayStartupMutation<T>(operation: () => Promise<T>, h
   } finally { await release?.(); }
 }
 
-export async function acquireNamedSessionStartupAdmission(home = dharmaHome()): Promise<() => Promise<void>> {
-  return acquirePidLock(resolve(home, 'autostart-mutation.lock'), 250, 'named_session_startup_busy');
+/** The relay supervisor holds this lock for up to a few seconds on every session check, so a start waits for it. */
+export async function acquireNamedSessionStartupAdmission(home = dharmaHome(), timeoutMs = 10_000): Promise<() => Promise<void>> {
+  return acquirePidLock(resolve(home, 'autostart-mutation.lock'), timeoutMs, 'named_session_startup_busy');
 }
 
 async function assertSigningMaintenanceManagedCohort(home: string, workspace: string): Promise<string> {
@@ -6021,7 +6022,9 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
   };
   try {
   if (['start', 'serve'].includes(action) && flags.has('apply') || action==='reconcile-stopped-lock') {
-    startupAdmission = await step(() => acquireNamedSessionStartupAdmission());
+    // The supervisor's own check runs again on its next pass and must not delay it.
+    startupAdmission = await step(() => supervisorOwner && !setupSessionScope
+      ? acquireNamedSessionStartupAdmission(dharmaHome(), 250) : acquireNamedSessionStartupAdmission());
   }
   let childMessage: Readonly<CodexSetupChildMessage> | undefined;
   if (flags.has('setup-handoff')) {
