@@ -99,3 +99,10 @@ test('only the relay supervisor\'s own retry gives up its startup admission quic
   }
   assert.deepEqual(waits,[[],['/fixture/home',250],[]]);
 });
+test('a setup withdrawn while its start takes the startup admission still releases it',async()=>{
+  const f=await caller({currentNamedSessionChildOwner:()=>({spawn:async()=>{throw Error('UNEXPECTED_SPAWN');}}),
+    currentAcceptedSetupSessionScope:()=>({request:{},step:async(operation:()=>Promise<unknown>)=>{
+      await operation();throw Error('SETUP_WITHDRAWN');}})});
+  await assert.rejects(f.run('start',f.flags),/SETUP_WITHDRAWN/);
+  assert.deepEqual(f.calls,['acquire','release']);assert.equal(f.held(),false);
+});
