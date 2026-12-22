@@ -473,3 +473,16 @@ test('CLI release with the setup intent-expiry code and setup-side activation is
   const lock = JSON.parse(await readFile(resolve(sourceRoot, 'package-lock.json'), 'utf8'));
   assert.equal(lock.packages['packages/cli'].version, cli.version);
 });
+
+test('CLI release with the shared setup session, relay version check and read-only session is newer than the published 0.2.252', async () => {
+  const cli = JSON.parse(await readFile(resolve(sourceRoot, 'packages', 'cli', 'package.json'), 'utf8'));
+  // CLI 0.2.252 is on npm opening a new signed session for every startup check, which can use up setup's 120 seconds.
+  // It also hides an older relay's version and stops setup when a repository has no approved write folder.
+  // The fixes reach users only in a new CLI version.
+  assert.ok(cli.version.localeCompare('0.2.253', undefined, {numeric: true}) >= 0,
+    `CLI ${cli.version} is already published without the setup startup fixes`);
+  const source = await readFile(resolve(sourceRoot, 'packages', 'cli', 'src', 'index.ts'), 'utf8');
+  assert.deepEqual([...source.matchAll(/^const VERSION = '([^']+)';$/gm)].map(match => match[1]), [cli.version]);
+  const lock = JSON.parse(await readFile(resolve(sourceRoot, 'package-lock.json'), 'utf8'));
+  assert.equal(lock.packages['packages/cli'].version, cli.version);
+});
