@@ -500,6 +500,16 @@ test('a relay that cannot read the device key after approval reports its own cod
   assert.deepEqual(result.diagnostics, [relay]); assert.equal(f.counts.resumes, 0);
 });
 
+test('an approval that expired before the setup reference did reports its own code and fix', async () => {
+  const f = await fixture('portal');
+  const claim = classifyCodexSetupFailure(new Error('setup_claim_failed', {cause: new Error('setup_approval_expired')}), 'bootstrap');
+  f.setCompletion(undefined); f.setHostDiagnostics([claim]);
+  const result = await f.ingress(f.flags);
+  assert.equal(result.ok, false); assert.equal(result.code, 'setup_approval_expired');
+  assert.match(result.fix, /not approved in the browser within 15 minutes.*paste a fresh setup prompt/i);
+  assert.deepEqual(result.diagnostics, [claim]); assert.equal(f.counts.resumes, 0);
+});
+
 test('on WSL an absent systemd user manager names the wsl.conf fix, not lingering', async () => {
   for (const stage of ['preflight', 'autostart'] as const) {
     const f = await fixture('portal');
