@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, posix } from 'node:path';
 import { promisify } from 'node:util';
@@ -368,10 +368,39 @@ export function startupPreflightFailure(error: unknown): { code: string; reason?
 /** Every code startupPreflightFailure can return. */
 export const startupPreflightCodes: readonly string[] = [...Object.keys(STARTUP_BLOCKERS), 'startup_preflight_unavailable'];
 
-/** The complete command that `relay upgrade` accepts for this owned startup entry, ready to run as printed. A container
- * image owns its own runtime, so it has no such command. */
-export function relayUpgradeSetupFix(anchor: RelayAutostartRegistration,
-  options: { version: string; home: string; codexHome?: string }): string | null {
+interface RelayUpgradeSetupOptions {
+  version: string; home: string; codexHome?: string;
+  processState(pidPath: string): Promise<'running' | 'stopped' | 'unknown'>;
+  readSession(home: string, name: string): Promise<{ maintenanceFence?: unknown; identity: { workspaceId: string } } | null>;
+}
+
+/** Reads what relay upgrade would refuse only after the relay is stopped: an unfinished upgrade and live named sessions.
+ * Throws for a state that no command given here can pass. */
+async function relayUpgradeObstacles(workspace: string, options: RelayUpgradeSetupOptions) {
+  const absent = (error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return null; throw error; };
+  const saved = await readFile(join(options.home, 'relay', 'runtime-upgrade.json'), 'utf8').catch(absent);
+  const journal = saved === null ? null : JSON.parse(saved) as { state?: unknown; version?: unknown; workspace?: unknown } | null;
+  const finished = saved === null || ['completed', 'rolled_back'].includes(String(journal?.state));
+  if (saved !== null && (!journal || journal.workspace !== workspace || typeof journal.version !== 'string' || !VERSION.test(journal.version)
+    || !finished && !['prepared', 'installed', 'rollback_failed'].includes(String(journal.state)))) {
+    throw new Error('relay_upgrade_journal_invalid');
+  }
+  const sessions: { name: string; workspaceId: string }[] = [];
+  for (const entry of await readdir(join(options.home, 'sessions'), { withFileTypes: true }).catch(absent) ?? []) {
+    if (!entry.isDirectory() || !/^[a-z][a-z0-9-]{0,47}$/.test(entry.name)) continue;
+    const state = await options.processState(join(options.home, 'sessions', entry.name, 'service.lock'));
+    if (state === 'stopped') continue;
+    const registration = await options.readSession(options.home, entry.name);
+    // A fenced session refuses an ordinary stop.
+    if (state !== 'running' || !registration || registration.maintenanceFence) throw new Error('relay_upgrade_session_busy');
+    sessions.push({ name: entry.name, workspaceId: registration.identity.workspaceId });
+  }
+  return { unfinished: finished ? null : journal!.version as string, sessions };
+}
+
+/** The commands that `relay upgrade` accepts for this owned startup entry, ready to run as printed. A container image owns
+ * its own runtime, so it has no such command. */
+export async function relayUpgradeSetupFix(anchor: RelayAutostartRegistration, options: RelayUpgradeSetupOptions): Promise<string | null> {
   if (anchor.backend !== 'systemd-user') return null;
   const [from, to] = [anchor.version, options.version].map(value => value.split('-')[0]!.split('.').map(Number));
   // Relay upgrade refuses a downgrade.
@@ -379,15 +408,31 @@ export function relayUpgradeSetupFix(anchor: RelayAutostartRegistration,
     return `This device's background relay runs CLI ${anchor.version}, which is newer than this setup's CLI ${options.version}.`
       + ` Setup does not downgrade it; paste a fresh setup prompt that uses CLI ${anchor.version} or later.`;
   }
+  const obstacles = await relayUpgradeObstacles(anchor.workspace, options).catch(() => null);
+  if (!obstacles) return null;
+  const { unfinished, sessions } = obstacles;
   const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
-  const cli = `npm exec --yes --umask=077 -- @dharma-ai-labs/agent-fabric@${options.version}`;
   const home = `DHARMA_HOME=${quote(options.home)}`;
   // The upgrade refuses a CODEX_HOME other than the recorded one, so name it instead of inheriting the caller's.
   const codexHome = recordedCodexHome(anchor) ?? options.codexHome;
+  const environment = `${home}${codexHome ? ` CODEX_HOME=${quote(codexHome)}` : ''}`;
+  const cli = (version: string) => `npm exec --yes --umask=077 -- @dharma-ai-labs/agent-fabric@${version}`;
+  // The checkout's launcher always matches the installed relay, before and after the upgrade.
+  const session = (action: 'stop' | 'start') => sessions.map(item => `${environment} ${quote(anchor.launcher)} sessions ${action}`
+    + ` --name ${item.name} --workspace-id ${quote(item.workspaceId)} --apply`);
+  // An unfinished upgrade refuses every new one. Only the release that recorded it can roll it back, and that stops the relay itself.
+  const steps = [...session('stop'), ...(unfinished
+    ? [`${home} ${cli(unfinished)} relay upgrade --workspace ${quote(anchor.workspace)} --rollback --apply`]
+    : [`${home} ${cli(options.version)} relay stop`,
+      `${environment} ${cli(options.version)} relay upgrade --workspace ${quote(anchor.workspace)} --apply`])];
   return `This device's background relay runs CLI ${anchor.version} and this setup needs CLI ${options.version}.`
-    + ` Let any task the relay is running finish, then run this command: ${home} ${cli} relay stop`
-    + ` && ${home}${codexHome ? ` CODEX_HOME=${quote(codexHome)}` : ''} ${cli} relay upgrade --workspace ${quote(anchor.workspace)} --apply`
-    + ' When it reports "state": "completed", paste a fresh setup prompt.';
+    + (unfinished ? ` An earlier relay upgrade to CLI ${unfinished} did not finish.` : '')
+    + ` Let any task the relay ${sessions.length ? 'and its named sessions are' : 'is'} running finish, then run this command: ${steps.join(' && ')}`
+    + ` When it reports "state": "${unfinished ? 'rolled_back' : 'completed'}", `
+    + (sessions.length ? `run this command to start the named sessions again: ${session('start').join(' && ')} Then ` : '')
+    + `paste a fresh setup prompt. For any other result, run systemctl --user start ${UNIT_NAME} to start the relay again,`
+    + (sessions.length ? ' start the named sessions with the same command,' : '')
+    + ' then resolve the reported error before you run setup again.';
 }
 
 // A fresh device home is not a fresh OS-user startup context. Check before

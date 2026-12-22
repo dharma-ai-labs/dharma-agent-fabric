@@ -3295,8 +3295,8 @@ export async function createCodexBootstrapCompletionOwner(scope: BootstrapHostSc
         const workflow = result.workflowReadiness as Record<string, unknown> | undefined;
         if (result.ok !== true || result.stage !== 'complete' || !workflow
           || !['synchronized', 'no_eligible_history', 'denied_disclosure'].includes(String(workflow.firstLearning))) {
-          // A startup refusal names its own fixed code; its stage alone says nothing about the cause.
-          const reported = result.stage === 'startup_preflight' ? result.code : result.stage;
+          // A startup refusal names its own fixed code; the prefix keeps a later failure with the same code apart.
+          const reported = result.stage === 'startup_preflight' ? `startup_preflight:${result.code}` : result.stage;
           if (observeFailure) reportCodexSetupFailure(observeFailure,
             new Error(typeof reported === 'string' ? reported : 'setup_execution_unconfirmed'), 'completion');
           return {state: 'unconfirmed' as const, code: 'setup_execution_unconfirmed' as const};
@@ -3550,7 +3550,8 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
     const {code, message} = startupPreflightFailure(error);
     const anchor = code !== 'relay_runtime_upgrade_required' ? null
       : await inspectOwnedRelayAutostart({home: dharmaHome()}).catch(() => null);
-    return (anchor && relayUpgradeSetupFix(anchor, {version: VERSION, home: dharmaHome(), codexHome: process.env.CODEX_HOME}))
+    return (anchor && await relayUpgradeSetupFix(anchor, {version: VERSION, home: dharmaHome(), codexHome: process.env.CODEX_HOME,
+      processState: pidProcessState, readSession: readNamedSession}))
       ?? `${message} Then paste a fresh setup prompt.`;
   };
   // Causes a setup turn reports with their own fix rather than an unconfirmed readiness.
