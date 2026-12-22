@@ -134,6 +134,13 @@ test('stale, future and expired observations cannot be persisted', async () => {
   });
 });
 
+test('an observation may stay valid for 45 minutes, never longer', () => {
+  const value = observation(), verified = Date.parse(value.verifiedAt);
+  const lasting = (milliseconds: number) => ({...value, expiresAt: new Date(verified + milliseconds).toISOString()});
+  assert.equal(parseLocalCodexSetupReadiness(lasting(2_700_000)).operationId, value.operationId);
+  assert.throws(() => parseLocalCodexSetupReadiness(lasting(2_700_001)), /setup_readiness_invalid/);
+});
+
 test('readiness write fails before storage when SQLite durability is not qualified', async t => {
   await fixture(async (_root, _key, vault) => {
     const leaseId = lease(vault), value = observation(), prepare = DatabaseSync.prototype.prepare;
