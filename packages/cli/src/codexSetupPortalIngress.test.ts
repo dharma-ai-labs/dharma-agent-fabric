@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
-import {posix} from 'node:path';
+import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join, posix} from 'node:path';
 import {compileFunction} from 'node:vm';
 import {spawn, spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
@@ -9,6 +10,8 @@ import test from 'node:test';
 import ts from 'typescript';
 import {commandExitCode, parseCliOptions} from './index.js';
 import {canonicalize} from '@dharma-ai-labs/agent-fabric-contracts';
+import {selectDeviceWorkspace, workspaceIdForDevice} from './onboardingWorkspace.js';
+import * as startup from './relayAutostart.js';
 import {classifyCodexSetupFailure, type CodexSetupFailureDiagnostic} from './codexSetupDiagnostic.js';
 
 async function declaration(name: string, dependencies: Record<string, unknown>) {
@@ -23,9 +26,11 @@ async function declaration(name: string, dependencies: Record<string, unknown>) 
     + `\nreturn ${name};`, ['exports', ...Object.keys(dependencies)])({}, ...Object.values(dependencies)) as (...args: any[]) => Promise<any>;
 }
 
+const deviceId = '55555555-5555-4555-8555-555555555555';
+
 // Actual CLI composition; only filesystem, remote preparation and provider
 // boundaries are synthetic. No enrolled client or model is used by these tests.
-async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
+async function fixture(inputMode: 'stdin' | 'portal' = 'stdin', overrides: Record<string, unknown> = {}) {
   const process_ = Object.assign(new EventEmitter(), {platform: 'linux', getuid: () => 1000,
     cwd: () => '/home/synthetic/source', env: {DHARMA_HOME: '/home/synthetic/device', CODEX_HOME: '/home/synthetic/provider'},
     stdin: {synthetic: true}});
@@ -62,6 +67,12 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
     preflightCodexSetupSecureStore: async () => {storeChecks++; return secureStoreReady;},
     systemdUserManagerUnavailable: async () => {systemdChecks++; return systemdUnavailable;},
     systemdUserBusSecureStoreUnavailable: async () => {unitBusChecks++; return unitBusStoreUnavailable;},
+    assertRelayStartupOwnership: async () => {}, assertBootstrapStartupAnchor: async () => {},
+    inspectOwnedRelayAutostart: async () => {throw new Error('autostart_conflict: private-placeholder');},
+    startupPreflightFailure: startup.startupPreflightFailure,
+    startupPreflightCodes: Reflect.get(startup, 'startupPreflightCodes'),
+    relayUpgradeSetupFix: Reflect.get(startup, 'relayUpgradeSetupFix'),
+    pidProcessState: async () => 'stopped', readNamedSession: async () => null,
     setupRelayIdentityStoreFixForHost: async () => 'HOST_STORE_FIX: the relay service could not read the device key',
     readCodexSetupPublicStdin: async () => {counts.inputs++; return prepared.initialUserPrompt;},
     requestCodexSetupHostPreparation: async (input: any) => {
@@ -100,9 +111,10 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
     },
     reserveCodexSetupLaunch: async (input: any) => {counts.reserves++; return !denyBudget && await input.current();},
     readDeviceConfig: async () => {
-      if (cancelOnConfigRead) process_.emit('SIGINT');
-      if (cancelDuringFinalCurrent) finalCurrentArmed = true;
-      return {organizationId: 'org_fixture', hqUrl: 'https://hq.example',
+      // The startup preflight also reads this config; these cancellations follow the original host.
+      if (cancelOnConfigRead && counts.hosts) process_.emit('SIGINT');
+      if (cancelDuringFinalCurrent && counts.hosts) finalCurrentArmed = true;
+      return {organizationId: 'org_fixture', deviceId, hqUrl: 'https://hq.example',
         setupClaimReference: foreignConfig ? 'foreign' : reference, setupClaimRepositoryFingerprint: prepared.intent.repositoryFingerprint};
     },
     UUID_PATTERN: /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/,
@@ -112,6 +124,7 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin') {
       resumeSignalListeners = ['SIGINT', 'SIGTERM'].map(signal => process_.listenerCount(signal));
       return reconcile ? reconcile() : result;
     },
+    ...overrides,
   });
   const flags = new Map<string, any>([['stdin', true], ['portal-url', 'https://hq.example'], ['organization-id', 'org_fixture'],
     ['setup-reference', reference], ['workspace', '/home/synthetic/source']]);
@@ -514,4 +527,211 @@ test('a dry run keeps the secure-store check and skips only the new host checks'
   const stopped = await locked.ingress(locked.flags);
   assert.equal(stopped.ok, false); assert.equal(stopped.code, 'setup_secure_store_unavailable');
   assert.equal(locked.storeChecks, 1); assert.equal(locked.counts.preparations, 0);
+});
+
+const untouched = {inputs: 0, preparations: 0, accounts: 0, accountCloses: 0, hosts: 0, closes: 0, reserves: 0, resumes: 0};
+
+// The real startup checks over a real owned registration in a temporary user home; only systemctl is synthetic.
+async function relayDevice(t: {after(fn: () => Promise<void>): void}, input: {
+  installed?: string; managerAnswers?: boolean; registered?: boolean} = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'dharma-setup-relay-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const workspace = "/fixtures/owned repo's checkout", policy = `${workspace}/.dharma/approved-policy.json`;
+  let answers = true;
+  const host = {platform: 'linux' as const, home: join(root, 'device'), userHome: root, wslHost: {context: async () => null},
+    run: async (_file: string, args: string[]) => {
+      if (!answers) throw new Error('Failed to connect to bus: No medium found');
+      return {stdout: args.includes('is-enabled') ? 'enabled\n' : ''};
+    }};
+  if (input.installed) {
+    await startup.enableRelayAutostart({...host, workspace, launcher: `${workspace}/.dharma/bin/dharma`, policy,
+      version: input.installed, codexHome: '/home/synthetic/recorded-provider'});
+  }
+  answers = input.managerAnswers ?? true;
+  const real = <T extends {home: string}>(options: T) => {
+    assert.equal(options.home, '/home/synthetic/device'); return {...options, ...host};
+  };
+  const row = {workspaceId: workspaceIdForDevice({organizationId: 'org_fixture', deviceId, path: workspace}),
+    organizationId: 'org_fixture', path: workspace, routeHash: 'route', repositoryRemoteHash: 'remote'};
+  const VERSION = '0.2.252';
+  const inspectOwnedRelayAutostart = (options: {home: string}, inspection?: {allowLegacy?: boolean}) =>
+    startup.inspectOwnedRelayAutostart(real(options), inspection);
+  const assertBootstrapStartupAnchor = await declaration('assertBootstrapStartupAnchor', {VERSION, resolve: posix.resolve,
+    dharmaHome: () => '/home/synthetic/device', selectDeviceWorkspace, inspectOwnedRelayAutostart,
+    relayAutostartStatus: (options: {home: string}) => startup.relayAutostartStatus(real(options)),
+    readDeviceConfig: async () => ({organizationId: 'org_fixture', deviceId}),
+    registry: async () => input.registered === false ? [] : [row],
+    loadOrganizationPolicy: async () => ({serverAuthorization: {workspaceId: row.workspaceId}}),
+    loadVerifiedWorkspacePolicy: async () => ({})});
+  // Reads the temporary home; the text names the synthetic one.
+  const relayUpgradeSetupFix = async (anchor: unknown, options: {home: string}) => {
+    const text = await (Reflect.get(startup, 'relayUpgradeSetupFix') as (...input: unknown[]) => unknown)(anchor, {...options, home: host.home});
+    return typeof text === 'string' ? text.replaceAll(host.home, options.home) : text;
+  };
+  return {home: host.home, receipt: join(host.home, 'relay', 'autostart.json'), dependencies: {VERSION, inspectOwnedRelayAutostart,
+    relayUpgradeSetupFix,
+    assertBootstrapStartupAnchor, assertRelayStartupOwnership: (options: {home: string; version: string}) =>
+      startup.assertRelayStartupOwnership(real(options))}};
+}
+
+const upgradeFix = "This device's background relay runs CLI 0.2.251 and this setup needs CLI 0.2.252."
+  + ' Let any task the relay is running finish, then run this command:'
+  + " DHARMA_HOME='/home/synthetic/device' npm exec --yes --umask=077 -- @dharma-ai-labs/agent-fabric@0.2.252 relay stop"
+  + " && DHARMA_HOME='/home/synthetic/device' CODEX_HOME='/home/synthetic/recorded-provider'"
+  + ' npm exec --yes --umask=077 -- @dharma-ai-labs/agent-fabric@0.2.252'
+  + " relay upgrade --workspace '/fixtures/owned repo'\\''s checkout' --apply"
+  + ' When it reports "state": "completed", paste a fresh setup prompt.'
+  + ' For any other result, run systemctl --user start dharma-agent-fabric.service to start the relay again,'
+  + ' then resolve the reported error before you run setup again.';
+
+const sessionId = '66666666-6666-4666-8666-666666666666';
+const liveSession = {pidProcessState: async () => 'running',
+  readNamedSession: async (_home: string, name: string) => ({name, enabled: true, identity: {workspaceId: sessionId}})};
+const launcher = "DHARMA_HOME='/home/synthetic/device' CODEX_HOME='/home/synthetic/recorded-provider'"
+  + " '/fixtures/owned repo'\\''s checkout/.dharma/bin/dharma'";
+
+test('a live named session is stopped before the relay and started again after the upgrade', async t => {
+  const relay = await relayDevice(t, {installed: '0.2.251'});
+  await mkdir(join(relay.home, 'sessions', 'reviewer'), {recursive: true});
+  const f = await fixture('portal', {...relay.dependencies, ...liveSession}), result = await f.ingress(f.flags);
+  assert.deepEqual(f.counts, untouched);
+  assert.equal(result.fix, upgradeFix
+    .replace('Let any task the relay is running finish', 'Let any task the relay and its named sessions are running finish')
+    .replace('run this command: ', `run this command: ${launcher} sessions stop --name reviewer --workspace-id '${sessionId}' --apply && `)
+    .replace('"completed", paste', `"completed", run this command to start the named sessions again: ${launcher} sessions start --name reviewer`
+      + ` --workspace-id '${sessionId}' --apply Then paste`)
+    .replace('start the relay again,', 'start the relay again, start the named sessions with the same command,'));
+});
+
+test('an unfinished relay upgrade is given its rollback command from the release that recorded it', async t => {
+  for (const state of ['prepared', 'installed', 'rollback_failed']) {
+    const relay = await relayDevice(t, {installed: '0.2.251'}), f = await fixture('portal', relay.dependencies);
+    await writeFile(join(relay.home, 'relay', 'runtime-upgrade.json'),
+      JSON.stringify({state, version: '0.2.250', workspace: "/fixtures/owned repo's checkout"}));
+    const result = await f.ingress(f.flags);
+    assert.deepEqual(f.counts, untouched);
+    assert.equal(result.fix, "This device's background relay runs CLI 0.2.251 and this setup needs CLI 0.2.252."
+      + ' An earlier relay upgrade to CLI 0.2.250 did not finish.'
+      + ' Let any task the relay is running finish, then run this command:'
+      + " DHARMA_HOME='/home/synthetic/device' npm exec --yes --umask=077 -- @dharma-ai-labs/agent-fabric@0.2.250"
+      + " relay upgrade --workspace '/fixtures/owned repo'\\''s checkout' --rollback --apply"
+      + ' When it reports "state": "rolled_back", paste a fresh setup prompt.'
+      + ' For any other result, run systemctl --user start dharma-agent-fabric.service to start the relay again,'
+      + ' then resolve the reported error before you run setup again.');
+  }
+});
+
+test('a finished upgrade record keeps the command; a state the upgrade would refuse gets no command', async t => {
+  const workspace = "/fixtures/owned repo's checkout";
+  const cases: [string, unknown, Record<string, unknown>, boolean][] = [
+    ['completed record', {state: 'completed', version: '0.2.251', workspace}, {}, true],
+    ['rolled back record', {state: 'rolled_back', version: '0.2.251', workspace}, {}, true],
+    ['foreign record', {state: 'completed', version: '0.2.251', workspace: '/fixtures/other'}, {}, false],
+    ['unknown record', {state: 'private-placeholder', version: '0.2.251', workspace}, {}, false],
+    ['unsafe version', {state: 'prepared', version: '0.2.251; private-placeholder', workspace}, {}, false],
+    ['unknown session process', undefined, {...liveSession, pidProcessState: async () => 'unknown'}, false],
+    ['unregistered session', undefined, {...liveSession, readNamedSession: async () => null}, false],
+    ['fenced session', undefined, {...liveSession, readNamedSession: async () => ({name: 'reviewer', enabled: false,
+      maintenanceFence: {fenceId: sessionId, generation: sessionId}, identity: {workspaceId: sessionId}})}, false]];
+  for (const [name, record, sessions, command] of cases) {
+    const relay = await relayDevice(t, {installed: '0.2.251'}), f = await fixture('portal', {...relay.dependencies, ...sessions});
+    if (record) await writeFile(join(relay.home, 'relay', 'runtime-upgrade.json'), JSON.stringify(record));
+    else await mkdir(join(relay.home, 'sessions', 'reviewer'), {recursive: true});
+    const result = await f.ingress(f.flags);
+    assert.deepEqual(f.counts, untouched, name); assert.equal(result.code, 'relay_runtime_upgrade_required', name);
+    if (command) assert.equal(result.fix, upgradeFix, name);
+    else {
+      assert.match(result.fix, /supported same-device update flow/, name);
+      assert.doesNotMatch(result.fix, /npm exec|systemctl|private-placeholder/, name);
+    }
+  }
+});
+
+test('a WSL host failure after the claim is not reported as a startup refusal', async () => {
+  const f = await fixture('portal');
+  const late = classifyCodexSetupFailure(new Error('agent_fabric_onboarding_autostart: private-placeholder',
+    {cause: new Error('wsl_host_startup_unavailable')}), 'bootstrap');
+  f.setCompletion(undefined); f.setHostDiagnostics([late]);
+  const result = await f.ingress(f.flags);
+  assert.equal(late.stage, 'autostart'); assert.equal(result.code, 'codex_setup_ingress_readiness_unconfirmed');
+  assert.equal(result.fix, undefined); assert.doesNotMatch(JSON.stringify(result), /has not redeemed authority/);
+});
+
+test('an older registered relay stops setup with the exact upgrade command before any portal request', async t => {
+  for (const mode of ['stdin', 'portal'] as const) {
+    const relay = await relayDevice(t, {installed: '0.2.251'}), before = await readFile(relay.receipt, 'utf8');
+    const f = await fixture(mode, relay.dependencies);
+    const result = await f.ingress(f.flags);
+    assert.deepEqual(f.counts, untouched); assert.equal(f.dispatched, 0);
+    assert.deepEqual(result, {ok: false, stage: 'startup_preflight', code: 'relay_runtime_upgrade_required',
+      effects: false, fix: upgradeFix});
+    assert.equal(await readFile(relay.receipt, 'utf8'), before, 'the preflight changes no registration');
+    assert.equal(f.process.listenerCount('SIGINT'), 0); assert.equal(f.process.listenerCount('SIGTERM'), 0);
+  }
+});
+
+test('a newer registered relay is not given an upgrade command that would refuse', async t => {
+  const relay = await relayDevice(t, {installed: '0.2.253'}), f = await fixture('portal', relay.dependencies);
+  const result = await f.ingress(f.flags);
+  assert.deepEqual(f.counts, untouched);
+  assert.equal(result.stage, 'startup_preflight'); assert.equal(result.code, 'relay_runtime_upgrade_required');
+  assert.match(result.fix, /runs CLI 0\.2\.253, which is newer than this setup's CLI 0\.2\.252/);
+  assert.match(result.fix, /paste a fresh setup prompt/); assert.doesNotMatch(result.fix, /npm exec/);
+});
+
+test('an older relay the upgrade would refuse reports that cause, not the upgrade command', async t => {
+  const relay = await relayDevice(t, {installed: '0.2.251', registered: false}), f = await fixture('portal', relay.dependencies);
+  const result = await f.ingress(f.flags);
+  assert.deepEqual(f.counts, untouched);
+  assert.equal(result.stage, 'startup_preflight'); assert.equal(result.code, 'relay_workspace_conflict');
+  assert.equal(result.effects, false); assert.match(result.fix, /startup anchor does not match this device/);
+  assert.doesNotMatch(JSON.stringify(result), /npm exec|\/fixtures/);
+});
+
+test('a container relay keeps the fixed upgrade message because its image owns the runtime', async () => {
+  const f = await fixture('portal', {inspectOwnedRelayAutostart: async () => ({backend: 'container-entrypoint', version: '0.2.251'}),
+    assertRelayStartupOwnership: async () => {throw new Error('relay_runtime_upgrade_required: private-placeholder');}});
+  const result = await f.ingress(f.flags);
+  assert.deepEqual(f.counts, untouched); assert.equal(result.code, 'relay_runtime_upgrade_required');
+  assert.match(result.fix, /supported same-device update flow/); assert.doesNotMatch(result.fix, /npm exec|private-placeholder/);
+});
+
+test('no relay, a matching version, an unfinished registration and a dry run proceed as before', async t => {
+  for (const [name, input] of [['no relay', {}], ['matching version', {installed: '0.2.252'}],
+    ['unfinished registration', {installed: '0.2.251', managerAnswers: false}]] as const) {
+    const relay = await relayDevice(t, input), f = await fixture('portal', relay.dependencies);
+    const result = await f.ingress(f.flags);
+    assert.equal(result.ok, true, name); assert.equal(f.counts.hosts, 1, name); assert.equal(f.counts.reserves, 1, name);
+    if (name === 'unfinished registration') await assert.rejects(readFile(relay.receipt), {code: 'ENOENT'});
+  }
+  const planned = await fixture('stdin', (await relayDevice(t, {installed: '0.2.251'})).dependencies);
+  planned.flags.set('dry-run', true);
+  assert.equal((await planned.ingress(planned.flags)).stage, 'setup_host_plan');
+});
+
+test('a device enrolled to another organization keeps its own connection check', async t => {
+  const relay = await relayDevice(t, {installed: '0.2.251'});
+  const f = await fixture('portal', {...relay.dependencies,
+    readDeviceConfig: async () => ({organizationId: 'org_other', deviceId, hqUrl: 'https://hq.example'})});
+  const result = await f.ingress(f.flags);
+  assert.equal(f.counts.hosts, 1); assert.equal(result.stage, 'setup_host_unconfirmed');
+});
+
+test('a startup refusal inside the owned session reaches the outer result with its own code and fix', async t => {
+  const relay = await relayDevice(t, {installed: '0.2.251'});
+  for (const [code, fix] of [['autostart_conflict', /startup entry owned by another installation/],
+    ['relay_runtime_upgrade_required', /relay upgrade --workspace .* --apply/],
+    ['relay_workspace_conflict', /startup anchor does not match this device/],
+    ['wsl_host_startup_unavailable', /WSL host startup owner/],
+    ['startup_preflight_unavailable', /Startup ownership could not be verified/]] as const) {
+    // The registration changed after the preflight, so only the owned session saw the refusal.
+    const f = await fixture('portal', {VERSION: '0.2.252', inspectOwnedRelayAutostart: relay.dependencies.inspectOwnedRelayAutostart});
+    const refused = classifyCodexSetupFailure(new Error(`startup_preflight:${code}`), 'completion');
+    f.setCompletion(undefined); f.setHostDiagnostics([refused]);
+    const result = await f.ingress(f.flags);
+    assert.equal(result.ok, false); assert.equal(result.stage, 'setup_host_unconfirmed'); assert.equal(result.code, code);
+    assert.match(result.fix, fix); assert.match(result.fix, /paste a fresh setup prompt\./);
+    assert.deepEqual(result.diagnostics, [refused]); assert.equal(refused.category, code);
+    assert.equal(f.counts.resumes, 0);
+  }
 });

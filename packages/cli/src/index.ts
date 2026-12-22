@@ -72,7 +72,7 @@ import { currentRepositoryRelayFailure, repositoryRelayObservationReady, runRegi
   isolateRelayEvidenceStage, REPOSITORY_RELAY_FAILURE_CODES, repositoryRelayFailureRemedy, relayCredentialEpoch, wakeRepositoryRelays,
   type RepositoryRelayFailureHistory, type RepositoryRelayObservation } from './repositoryRelaySupervisor.js';
 import { relayOpenFailureRemedyForHost, setupRelayIdentityStoreCause, setupRelayIdentityStoreFixForHost } from './relayOpenFailure.js';
-import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, discardUnfinishedRelayStartup, enableRelayAutostart, inspectOwnedRelayAutostart, relayAutostartStatus, relayAutostartTelemetry, startRelayAutostart, startupPreflightFailure, stopRelayAutostart, systemdUserBusSecureStoreUnavailable, systemdUserManagerUnavailable, type RelayAutostartState } from './relayAutostart.js';
+import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, discardUnfinishedRelayStartup, enableRelayAutostart, inspectOwnedRelayAutostart, relayAutostartStatus, relayAutostartTelemetry, relayUpgradeSetupFix, startRelayAutostart, startupPreflightCodes, startupPreflightFailure, stopRelayAutostart, systemdUserBusSecureStoreUnavailable, systemdUserManagerUnavailable, type RelayAutostartState } from './relayAutostart.js';
 import { runOwnedContainerEntrypoint, inspectOwnedContainerStartup, readContainerProcessIdentity } from './containerRelayLifecycle.js';
 import { readWorkspaceRegistry } from './workspaceRegistry.js';
 import { appendRecoveredWorkspace, applyRegistryRecoveryFile, inspectRegistryRecoveryFile,
@@ -3295,8 +3295,10 @@ export async function createCodexBootstrapCompletionOwner(scope: BootstrapHostSc
         const workflow = result.workflowReadiness as Record<string, unknown> | undefined;
         if (result.ok !== true || result.stage !== 'complete' || !workflow
           || !['synchronized', 'no_eligible_history', 'denied_disclosure'].includes(String(workflow.firstLearning))) {
+          // A startup refusal names its own fixed code; the prefix keeps a later failure with the same code apart.
+          const reported = result.stage === 'startup_preflight' ? `startup_preflight:${result.code}` : result.stage;
           if (observeFailure) reportCodexSetupFailure(observeFailure,
-            new Error(typeof result.stage === 'string' ? result.stage : 'setup_execution_unconfirmed'), 'completion');
+            new Error(typeof reported === 'string' ? reported : 'setup_execution_unconfirmed'), 'completion');
           return {state: 'unconfirmed' as const, code: 'setup_execution_unconfirmed' as const};
         }
         firstLearning = workflow.firstLearning as LocalCodexSetupReadiness['firstLearning'];
@@ -3543,10 +3545,20 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
   const unitBusStoreFix = 'Run an unlocked Secret Service keyring on the systemd user bus (the bus the systemd user'
     + ' manager holds, by default unix:path=/run/user/$(id -u)/bus), such as gnome-keyring started by the systemd user'
     + ' manager; the relay service reads the device key there.';
+  // One startup rule: these are the refusals of the checks bootstrap makes before it claims a setup reference.
+  const startupFix = async (error: unknown) => {
+    const {code, message} = startupPreflightFailure(error);
+    const anchor = code !== 'relay_runtime_upgrade_required' ? null
+      : await inspectOwnedRelayAutostart({home: dharmaHome()}).catch(() => null);
+    return (anchor && await relayUpgradeSetupFix(anchor, {version: VERSION, home: dharmaHome(), codexHome: process.env.CODEX_HOME,
+      processState: pidProcessState, readSession: readNamedSession}))
+      ?? `${message} Then paste a fresh setup prompt.`;
+  };
   // Causes a setup turn reports with their own fix rather than an unconfirmed readiness.
   const namedFixes: Record<string, () => Promise<string>> = {setup_systemd_user_unavailable: async () => systemdUserFix,
     // The relay reads the device key from this host's own store: the Windows vault on WSL.
-    setup_relay_identity_store_unavailable: () => setupRelayIdentityStoreFixForHost()};
+    setup_relay_identity_store_unavailable: () => setupRelayIdentityStoreFixForHost(),
+    ...Object.fromEntries(startupPreflightCodes.map(code => [code, () => startupFix(new Error(code))]))};
   // The portal's fixed intent window; once it has closed, that is the cause of any later stop.
   let intent: {expiresAt: string} | undefined;
   const intentExpired = () => intent !== undefined && !(Date.now() < Date.parse(intent.expiresAt));
@@ -3575,6 +3587,24 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
     if (hostChecks && await systemdUserBusSecureStoreUnavailable({home: dharmaHome()})) {
       return {ok: false, stage: 'setup_secure_store_unavailable', code: 'setup_secure_store_unavailable',
         effects: false, fix: unitBusStoreFix};
+    }
+    // The owned session makes these startup checks too, but only after the prompt, a reservation and a model turn are
+    // spent. A device enrolled elsewhere keeps the connection check that comes before them.
+    const enrolled = hostChecks ? await readDeviceConfig() : null;
+    if (hostChecks && (!enrolled || enrolled.organizationId === organizationId && normalizeHqUrl(enrolled.hqUrl) === origin)) {
+      const anchorCheck = () => assertBootstrapStartupAnchor(organizationId, enrolled?.deviceId ?? null, operation => operation());
+      try {
+        try {await assertRelayStartupOwnership({home: dharmaHome(), version: VERSION});}
+        catch (error) {
+          // Relay upgrade accepts only a verified anchor of this device, so a broken anchor is reported first.
+          if (startupPreflightFailure(error).code === 'relay_runtime_upgrade_required') await anchorCheck();
+          throw error;
+        }
+        await anchorCheck();
+      } catch (error) {
+        const {code, reason} = startupPreflightFailure(error);
+        return {ok: false, stage: 'startup_preflight', code, ...(reason ? {reason} : {}), effects: false, fix: await startupFix(error)};
+      }
     }
     const inputPrompt = portalMode ? undefined : await readCodexSetupPublicStdin(process.stdin, controller.signal);
     const prepared = await requestCodexSetupHostPreparation({origin, organizationId, setupReference,
