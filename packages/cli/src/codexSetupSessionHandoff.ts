@@ -7,6 +7,8 @@ import {parseLocalCodexSetupSessionRequest, parseLocalCodexSetupSessionResult,
 import {currentBootstrapHostScope, inspectCodexBootstrapHostPreparation, type BootstrapHostScope} from './bootstrapHostScope.js';
 import {assertCodexSetupExecutionLease, type CodexSetupExecutionLease, type CodexSetupIntent} from './codexSetupAdmission.js';
 import {currentNamedSessionChildOwner, type NamedSessionChildOwner} from './namedSessionChildOwner.js';
+import {runCheckedStartupSequence, type StartupSequence} from './checkedStartupSequence.js';
+import {createCodexSetupCheckConnection, type CodexSetupCheckConnection} from './codexSetupCheckConnection.js';
 import type {OrganizationPolicy} from '@dharma-ai-labs/agent-fabric-policy';
 import {reportCodexSetupFailure, type CodexSetupFailureObserver} from './codexSetupDiagnostic.js';
 
@@ -175,6 +177,7 @@ export async function awaitCodexSetupSession(input: {vault: SenderVault; scope: 
 export interface AcceptedSetupSessionScope {
   readonly request: Readonly<LocalCodexSetupSessionRequest>;
   step<T>(operation: () => Promise<T>): Promise<T>;
+  sequence<T>(effects: StartupSequence<T>): Promise<T>;
 }
 const receiverContext = new WeakSet<AcceptedSetupSessionScope>();
 const acceptedContext = new AsyncLocalStorage<AcceptedSetupSessionScope>();
@@ -184,7 +187,8 @@ export function currentAcceptedSetupSessionScope() {return acceptedContext.getSt
 /** Only an existing standing owner can consume once. This component does not
  * confer signed policy, enrollment or provider authority on a JSON request. */
 export async function consumeCodexSetupSessions(input: {vault: ReceiverVault; owner: NamedSessionChildOwner;
-  signal: AbortSignal; authorize(request: Readonly<LocalCodexSetupSessionRequest>): Promise<boolean>;
+  signal: AbortSignal;
+  authorize(request: Readonly<LocalCodexSetupSessionRequest>, connection: CodexSetupCheckConnection): Promise<boolean>;
   start(scope: AcceptedSetupSessionScope): Promise<LocalCodexSetupSessionResult>;
   onFailure?: CodexSetupFailureObserver}): Promise<number> {
   const reportFailure = (error: unknown) => reportCodexSetupFailure(input.onFailure,
@@ -207,7 +211,8 @@ export async function consumeCodexSetupSessions(input: {vault: ReceiverVault; ow
       }
     };
     assertLifetime();
-    if (!await input.authorize(request)) {
+    const connection = createCodexSetupCheckConnection(request);
+    if (!await input.authorize(request, connection)) {
       reportFailure(new Error('setup_session_authorization_unconfirmed'));
       continue;
     }
@@ -217,19 +222,29 @@ export async function consumeCodexSetupSessions(input: {vault: ReceiverVault; ow
     if (!acceptance) continue;
     consumed++;
     let active = true;
+    const assertCurrent = () => {
+      if (!active || !receiverContext.has(scope)) throw new Error('setup_session_scope_unavailable');
+      assertLifetime();
+    };
     const scope: AcceptedSetupSessionScope = Object.freeze({request, async step<T>(operation: () => Promise<T>) {
       if (!active || !receiverContext.has(scope)) throw new Error('setup_session_scope_unavailable');
       assertLifetime();
-      if (!await input.authorize(request)) throw new Error('setup_session_scope_unavailable');
+      if (!await input.authorize(request, connection)) throw new Error('setup_session_scope_unavailable');
       // Recheck synchronously after the policy yield and before each effect.
       assertLifetime();
       if (!active || !receiverContext.has(scope)) throw new Error('setup_session_scope_unavailable');
       const value = await operation();
       assertLifetime();
-      if (!active || !receiverContext.has(scope) || !await input.authorize(request)) throw new Error('setup_session_scope_unavailable');
+      if (!active || !receiverContext.has(scope) || !await input.authorize(request, connection)) throw new Error('setup_session_scope_unavailable');
       assertLifetime();
       if (!active || !receiverContext.has(scope)) throw new Error('setup_session_scope_unavailable');
       return value;
+    }, sequence<T>(effects: StartupSequence<T>) {
+      return runCheckedStartupSequence(effects, async () => {
+        assertCurrent();
+        if (!await input.authorize(request, connection)) throw new Error('setup_session_scope_unavailable');
+        assertCurrent();
+      }, assertCurrent);
     }});
     receiverContext.add(scope);
     try {
@@ -256,7 +271,7 @@ export async function consumeCodexSetupSessions(input: {vault: ReceiverVault; ow
         }
       }
       reportFailure(error);
-    } finally {active = false; receiverContext.delete(scope);}
+    } finally {active = false; receiverContext.delete(scope); connection.close();}
   }
   return consumed;
 }

@@ -69,7 +69,7 @@ async function fixture(t: {after(fn: () => Promise<void>): void}, managedCleanup
     loadDeviceEnrollmentAnchor: async () => ({devicePublicKeyEd25519: 'synthetic-public-key'}),
     enrolledDeviceIdentity: async () => ({publicKeyEd25519: 'synthetic-public-key'}),
     loadVerifiedWorkspacePolicy: async () => policy, verifyServerAuthorizedPolicy: () => {},
-    assertWorkspaceAuthorizationCurrent: async () => {}, client: async () => ({}),
+    assertWorkspaceAuthorizationCurrent: async () => {}, client: async () => ({config}),
     fetchRepositorySourceAuthorization: async () => ({}), readNamedSession: async () => null, dharmaHome: () => root};
   const qualify = async () => declaration('qualifyCodexSetupSessionRequest', {...dependencies,
     qualifyCodexSetupSessionSource: await declaration('qualifyCodexSetupSessionSource', dependencies)}) as Promise<(request: LocalCodexSetupSessionRequest) => Promise<boolean>>;
