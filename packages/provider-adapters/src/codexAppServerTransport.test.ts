@@ -144,11 +144,11 @@ test('recipient approval wait is limited to the setup tool and cannot extend pee
 });
 
 test('setup-only approval deadline remains finite and requires the native experimental protocol', async () => {
-  for (const setupApprovalTimeoutMs of [0, -1, 1.5, 900001]) {
+  for (const setupApprovalTimeoutMs of [0, -1, 1.5, 2_700_001]) {
     await assert.rejects(open('normal', {experimentalApi: true, setupApprovalTimeoutMs}), /codex_app_server_launch_invalid/);
   }
-  await assert.rejects(open('normal', {setupApprovalTimeoutMs: 900000}), /codex_app_server_launch_invalid/);
-  const transport = await open('normal', {experimentalApi: true, setupApprovalTimeoutMs: 900000});
+  await assert.rejects(open('normal', {setupApprovalTimeoutMs: 2_700_000}), /codex_app_server_launch_invalid/);
+  const transport = await open('normal', {experimentalApi: true, setupApprovalTimeoutMs: 2_700_000});
   await transport.close();
 });
 

@@ -28,6 +28,14 @@ async function invoke(input: unknown): Promise<any> {
   return entry!(input);
 }
 
+test('a setup may run for 45 minutes after its preparation, never longer', async () => {
+  const input = await fixture(), issued = Date.parse(input.intent.issuedAt);
+  const lasting = (milliseconds: number) => ({...input,
+    intent: {...input.intent, expiresAt: new Date(issued + milliseconds).toISOString()}});
+  prepareCodexBootstrapHost(lasting(2_700_000)).scope.close();
+  assert.throws(() => prepareCodexBootstrapHost(lasting(2_700_001)), /codex_setup_host_scope_invalid/);
+});
+
 test('private preparation read preserves the active original context and does not expose mutable captured flags', async () => {
   const input = await fixture(), prepared = prepareCodexBootstrapHost(input);
   try {
