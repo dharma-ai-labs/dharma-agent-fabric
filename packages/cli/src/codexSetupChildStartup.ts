@@ -6,6 +6,8 @@ import {parseLocalCodexSetupSessionRequest, type LocalCodexSetupSessionRequest}
   from '@dharma-ai-labs/agent-fabric-local-vault/setup-session';
 import type {AcceptedSetupSessionScope} from './codexSetupSessionHandoff.js';
 import type {NamedSessionChildOwner} from './namedSessionChildOwner.js';
+import {runCheckedStartupSequence, type StartupSequence} from './checkedStartupSequence.js';
+import {createCodexSetupCheckConnection, type CodexSetupCheckConnection} from './codexSetupCheckConnection.js';
 
 export interface CodexSetupChildMessage {
   schema: 'dharma.codex-setup-child-start/v1'; operationId: string; intentDigest: string;
@@ -25,7 +27,7 @@ function parse(value: unknown): Readonly<CodexSetupChildMessage> {
 /** Only the standing owner's captured fresh child handle receives public IDs.
  * The IPC message itself grants nothing; the child verifies encrypted state. */
 export async function sendCodexSetupChildStart(input: {owner: NamedSessionChildOwner; child: ChildProcess;
-  scope: AcceptedSetupSessionScope}) {
+  scope: Pick<AcceptedSetupSessionScope, 'request' | 'step'>}) {
   input.owner.assertCaptured(input.scope.request.name, input.child);
   if (input.owner.ownedPid(input.scope.request.name) !== input.child.pid || !input.child.connected || !input.child.send) {
     throw new Error('setup_child_unavailable');
@@ -67,17 +69,19 @@ export async function receiveCodexSetupChildStart(input: {process: IpcProcess; s
 export interface CodexSetupChildScope {
   readonly request: Readonly<LocalCodexSetupSessionRequest>;
   step<T>(operation: () => Promise<T>): Promise<T>;
+  sequence<T>(effects: StartupSequence<T>): Promise<T>;
 }
 /** A one-time child startup continuation, not authority for future work turns. */
 export async function runCodexSetupChildStartup<T>(input: {
   vault: Pick<LocalVault, 'readCodexSetupSession' | 'readCodexSetupOperation'>;
   message: CodexSetupChildMessage; name: string; workspaceId: string; signal: AbortSignal;
-  authorize(request: Readonly<LocalCodexSetupSessionRequest>): Promise<boolean>;
+  authorize(request: Readonly<LocalCodexSetupSessionRequest>, connection: CodexSetupCheckConnection): Promise<boolean>;
 }, operation: (scope: CodexSetupChildScope) => Promise<T>): Promise<T> {
   const message = parse(input.message), initial = input.vault.readCodexSetupSession(message.operationId, message.intentDigest);
   if (!initial || initial.state !== 'accepted' || initial.result) throw new Error('setup_child_unavailable');
   const request = parseLocalCodexSetupSessionRequest(initial.request);
   if (request.name !== input.name || request.workspaceId !== input.workspaceId) throw new Error('setup_child_unavailable');
+  const connection = createCodexSetupCheckConnection(request);
   let active = true;
   const check = () => {
     if (!active || input.signal.aborted || Date.now() < Date.parse(request.issuedAt)
@@ -89,7 +93,7 @@ export async function runCodexSetupChildStartup<T>(input: {
   };
   const current = async () => {
     check();
-    if (!await input.authorize(request)) throw new Error('setup_child_unavailable');
+    if (!await input.authorize(request, connection)) throw new Error('setup_child_unavailable');
     check();
     if (!active || input.signal.aborted || Date.now() >= Date.parse(request.expiresAt)) throw new Error('setup_child_unavailable');
   };
@@ -98,7 +102,7 @@ export async function runCodexSetupChildStartup<T>(input: {
     // No yield between the final lifetime check and the protected effect.
     if (!active || input.signal.aborted) throw new Error('setup_child_unavailable');
     const result = await effect(); await current(); return result;
-  }});
+  }, sequence<T>(effects: StartupSequence<T>) {return runCheckedStartupSequence(effects, current, check);}});
   try {await current(); const result = await operation(scope); await current(); return result;}
-  finally {active = false;}
+  finally {active = false; connection.close();}
 }
