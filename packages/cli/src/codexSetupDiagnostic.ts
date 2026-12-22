@@ -24,6 +24,7 @@ const categories = new Set(['codex_setup_host_scope_unavailable', 'codex_setup_h
   'named_session_startup_provider_authentication_required', 'named_session_startup_workspace_write_not_authorized',
   'named_session_startup_trust_scope_mismatch', 'named_session_startup_sandbox_unqualified',
   'named_session_startup_child_spawn_failed', 'named_session_startup_child_exited', 'named_session_startup_child_failed',
+  'named_session_startup_not_relay_owned',
   'shared_repository_pending', 'shared_repository_blocked', 'named_session_pending',
   'first_learning_pending', 'role_registration_pending', 'synchronization_pending',
   'autostart_pending', 'repository_source_authorization_required', 'approve_device',

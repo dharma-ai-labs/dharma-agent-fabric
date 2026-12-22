@@ -201,7 +201,8 @@ for (const change of ['claim', 'device', 'organization', 'origin', 'fingerprint'
   });
 }
 
-for (const failure of [null, 'named_session_startup_failed', 'private-secret-placeholder']) {
+const notRelayOwned = 'named_session_startup_not_relay_owned';
+for (const failure of [null, 'named_session_startup_failed', 'private-secret-placeholder', notRelayOwned]) {
 test(`actual supervisor consumes an encrypted request, drains its fresh child and sanitizes ${failure ?? 'success'}`, async t => {
   const f = await fixture(t, true), key = randomBytes(32), controller = new AbortController();
   const sender = await LocalVault.open({root: resolve(f.root, 'vault'), masterKey: key});
@@ -225,17 +226,21 @@ test(`actual supervisor consumes an encrypted request, drains its fresh child an
     namedSessionCommand: async () => {
       const scope = currentAcceptedSetupSessionScope(); assert.ok(scope);
       const owner = currentNamedSessionChildOwner(); assert.ok(owner); starts++;
-      child = await owner.spawn(scope.request.name, () => spawn(process.execPath,
+      // A session that someone started by hand answers its status, but the relay has no process for it.
+      if (failure !== notRelayOwned) child = await owner.spawn(scope.request.name, () => spawn(process.execPath,
         ['-e', 'setInterval(()=>{},1000)'], {cwd: f.root, stdio: 'ignore', windowsHide: true}));
-      if (failure) throw new Error(failure);
+      if (failure && failure !== notRelayOwned) throw new Error(failure);
       return {ok: true, ...scope.request, bindingId: uuid(40), sessionId: 'synthetic-session'};
     }, readContainerProcessIdentity: async (pid: number) => ({uid: 1000, parentPid: process.pid,
       startTicks: pid === process.pid ? '20' : '30'}),
     readdir: async () => {controller.abort(); return [];}, readNamedSession: async () => null});
   await supervise(controller.signal);
   assert.equal(starts, 1); assert.equal(closed, 1);
-  assert.ok(child); assert.ok(child.exitCode !== null || child.signalCode !== null);
+  if (failure === notRelayOwned) assert.equal(child, undefined);
+  else {assert.ok(child); assert.ok(child.exitCode !== null || child.signalCode !== null);}
   const observed = sender.readCodexSetupSession(f.request.operationId, digest);
+  if (failure === notRelayOwned) assert.deepEqual(observed?.result,
+    {state: 'unconfirmed', code: 'session_start_unconfirmed', category: notRelayOwned});
   assert.equal(observed?.state, 'accepted'); assert.equal(observed?.result?.state, failure ? 'unconfirmed' : 'started');
   assert.deepEqual(events, failure ? [{event: 'named_session_setup_failure', diagnostic: {
     schema: 'dharma.codex-setup-failure-diagnostic/v1', stage: 'named_session',
@@ -374,6 +379,7 @@ test('actual original sender stages and verifies the standing result without ree
 });
 
 for (const [recorded, expected] of [['named_session_startup_provider_authentication_required', 'named_session_startup_provider_authentication_required'],
+  [notRelayOwned, notRelayOwned],
   ['named_session_startup_private_placeholder', 'setup_session_accepted_unconfirmed'], [undefined, 'setup_session_accepted_unconfirmed']] as const) {
   test(`actual setup sender names a classified session start failure (${recorded ?? 'unclassified'})`, async t => {
     const f = await fixture(t);

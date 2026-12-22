@@ -6,9 +6,9 @@ import {isNamedSessionStartupPhaseFailure, namedSessionStartupErrors as classifi
 export type NamedSessionStartupFailure = typeof classifications[keyof typeof classifications]
   | NamedSessionStartupPhaseFailure
   | 'named_session_startup_child_spawn_failed' | 'named_session_startup_child_exited'
-  | 'named_session_startup_child_failed';
+  | 'named_session_startup_child_failed' | 'named_session_startup_not_relay_owned';
 const codes = new Set<string>([...Object.values(classifications), 'named_session_startup_child_spawn_failed',
-  'named_session_startup_child_exited', 'named_session_startup_child_failed']);
+  'named_session_startup_child_exited', 'named_session_startup_child_failed', 'named_session_startup_not_relay_owned']);
 export function isNamedSessionStartupFailure(value: unknown): value is NamedSessionStartupFailure {
   return typeof value === 'string' && (codes.has(value) || isNamedSessionStartupPhaseFailure(value));
 }

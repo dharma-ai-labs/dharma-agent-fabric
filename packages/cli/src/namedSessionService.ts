@@ -12,6 +12,7 @@ import {readNamedSessionNativeAudit} from './namedSessionNativeAudit.js';
 import { composeNamedSessionRepositoryPrompt } from './namedSessionPackageGate.js';
 import {parseNamedCodexSkillObservation, type NamedCodexSkillObservation} from './namedCodexSkillDiscovery.js';
 import {NamedSessionAdmission} from './namedSessionAdmission.js';
+import {isNamedSessionStartupFailure, type NamedSessionStartupFailure} from './namedSessionStartupChild.js';
 import {NamedSessionTransportFailure} from './namedSessionTransportDiagnostic.js';
 
 export interface NamedSessionRegistration {
@@ -99,6 +100,22 @@ export async function saveNamedSession(home: string, value: NamedSessionRegistra
   const temporary = `${paths.registration}.${randomUUID()}.tmp`;
   await writeFile(temporary, `${JSON.stringify(value)}\n`, { mode: 0o600, flag: 'wx' });
   await rename(temporary, paths.registration);
+}
+
+/** The supervisor's last failed start, as a fixed code only, for a `sessions start` that waits for the supervisor. */
+export async function recordNamedSessionStartFailure(home: string, name: string, error: unknown): Promise<void> {
+  const code = error instanceof Error ? error.message : undefined;
+  if (!isNamedSessionStartupFailure(code)) return;
+  const path = resolve(namedSessionPaths(home, name).root, 'start-failure.json'), temporary = `${path}.${randomUUID()}.tmp`;
+  await writeFile(temporary, `${JSON.stringify({code, at: Date.now()})}\n`, { mode: 0o600, flag: 'wx' });
+  await rename(temporary, path);
+}
+
+export async function readNamedSessionStartFailure(home: string, name: string,
+  since: number): Promise<NamedSessionStartupFailure | undefined> {
+  const value = await readFile(resolve(namedSessionPaths(home, name).root, 'start-failure.json'), 'utf8')
+    .then(text => JSON.parse(text) as {code?: unknown; at?: unknown} | null).catch(() => null);
+  return isNamedSessionStartupFailure(value?.code) && typeof value?.at === 'number' && value.at >= since ? value.code : undefined;
 }
 
 export async function namedSessionRequest(home: string, name: string, request: Record<string, unknown>,

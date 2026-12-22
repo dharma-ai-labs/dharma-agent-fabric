@@ -53,6 +53,19 @@ session as ready or writable. Use the CLI version that started the session.
 The session's local `health.json` holds the same fields as the status reply, plus
 `pid` and `observedAt`. It is defined by `schemas/named-session-health.schema.json`.
 
+## Who Starts a Named Session
+
+While the background relay (`relay supervise`) runs, `sessions start --apply` leaves a
+registered session to it. The relay checks about every 10 seconds. The command waits
+up to two minutes for the session to answer and reports the relay's start failure, if
+any. It starts the process itself when only a foreground `relay start` or no relay
+runs, when the session is new, or when a budget option is given, because the relay
+passes no budget options.
+
+Codex setup accepts only a session that the relay started. Otherwise it reports
+`named_session_startup_not_relay_owned`. Stop that session, start it again without
+budget options while the background relay runs, then paste a fresh setup prompt.
+
 ## Named Session Maintenance
 
 Source-candidate commands require a capable client and running service; they are
