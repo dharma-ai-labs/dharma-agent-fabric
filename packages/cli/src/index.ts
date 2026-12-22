@@ -6023,8 +6023,9 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
   try {
   if (['start', 'serve'].includes(action) && flags.has('apply') || action==='reconcile-stopped-lock') {
     // The supervisor's own check runs again on its next pass and must not delay it.
-    startupAdmission = await step(() => supervisorOwner && !setupSessionScope
-      ? acquireNamedSessionStartupAdmission(dharmaHome(), 250) : acquireNamedSessionStartupAdmission());
+    // Assigned inside the step: a scope withdrawn right after the lock is taken must still release it.
+    await step(async () => {startupAdmission = supervisorOwner && !setupSessionScope
+      ? await acquireNamedSessionStartupAdmission(dharmaHome(), 250) : await acquireNamedSessionStartupAdmission();});
   }
   let childMessage: Readonly<CodexSetupChildMessage> | undefined;
   if (flags.has('setup-handoff')) {
