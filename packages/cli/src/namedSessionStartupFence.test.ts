@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
+import {mkdtemp,readFile,realpath,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
 import {resolve} from 'node:path';
 import {compileFunction} from 'node:vm';
 import test from 'node:test';
 import ts from 'typescript';
+import {acquireNamedSessionStartupAdmission} from './index.js';
 
 async function caller(overrides:Record<string,unknown>={}){
   const source=await readFile(new URL('../src/index.ts',import.meta.url),'utf8');
@@ -74,4 +76,33 @@ test('a new-name start releases admission before spawn and direct child admissio
   const f=await caller({readNamedSession:async()=>null});
   assert.deepEqual(await f.run('start',f.flags),{ok:true});assert.equal(f.enabled(),false);
   assert.deepEqual(f.calls,['acquire','release','spawn','wait','dispose']);
+});
+test('a session start waits for a short startup operation of the relay instead of failing',async()=>{
+  const home=await realpath(await mkdtemp(resolve(tmpdir(),'startup-admission-')));
+  try{
+    const relay=await acquireNamedSessionStartupAdmission(home);
+    const waiting=acquireNamedSessionStartupAdmission(home).then(release=>({release}),(error:Error)=>({error}));
+    await new Promise(done=>setTimeout(done,1500));await relay();
+    const result=await waiting;
+    assert.equal('error' in result?result.error.message:null,null);
+    if('release' in result)await result.release();
+  }finally{await rm(home,{recursive:true,force:true});}
+});
+test('only the relay supervisor\'s own retry gives up its startup admission quickly',async()=>{
+  const waits:unknown[][]=[];
+  const refused=async(...args:unknown[])=>{waits.push(args);throw Error('STARTUP_FENCED');};
+  const owner={spawn:async()=>{throw Error('UNEXPECTED_SPAWN');}};
+  for(const [supervisor,setup] of [[undefined,undefined],[owner,undefined],[owner,{request:{}}]]){
+    const f=await caller({acquireNamedSessionStartupAdmission:refused,currentNamedSessionChildOwner:()=>supervisor,
+      currentAcceptedSetupSessionScope:()=>setup&&{...setup,step:(operation:()=>Promise<unknown>)=>operation()}});
+    await assert.rejects(f.run('start',f.flags),/STARTUP_FENCED/);
+  }
+  assert.deepEqual(waits,[[],['/fixture/home',250],[]]);
+});
+test('a setup withdrawn while its start takes the startup admission still releases it',async()=>{
+  const f=await caller({currentNamedSessionChildOwner:()=>({spawn:async()=>{throw Error('UNEXPECTED_SPAWN');}}),
+    currentAcceptedSetupSessionScope:()=>({request:{},step:async(operation:()=>Promise<unknown>)=>{
+      await operation();throw Error('SETUP_WITHDRAWN');}})});
+  await assert.rejects(f.run('start',f.flags),/SETUP_WITHDRAWN/);
+  assert.deepEqual(f.calls,['acquire','release']);assert.equal(f.held(),false);
 });
