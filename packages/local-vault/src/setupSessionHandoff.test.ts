@@ -442,3 +442,14 @@ test('session outcome parser refuses raw diagnostics, hidden fields and invalid 
   assert.deepEqual(parseLocalCodexSetupSessionResult({state: 'unconfirmed', code: 'session_start_unconfirmed'}),
     {state: 'unconfirmed', code: 'session_start_unconfirmed'});
 });
+
+test('an unconfirmed outcome may add only a fixed startup category', () => {
+  const unconfirmed = {state: 'unconfirmed', code: 'session_start_unconfirmed'};
+  const classified = {...unconfirmed, category: 'named_session_startup_provider_authentication_required'};
+  assert.deepEqual(parseLocalCodexSetupSessionResult(classified), classified);
+  for (const category of [undefined, null, '', 'private-canary', 'named_session_startup_', 'named_session_startup_failed\n',
+    'named_session_startup_Private', `named_session_startup_${'a'.repeat(81)}`]) {
+    assert.throws(() => parseLocalCodexSetupSessionResult({...unconfirmed, category}), /setup_session_invalid/);
+  }
+  assert.throws(() => parseLocalCodexSetupSessionResult({...outcome, category: classified.category}), /setup_session_invalid/);
+});

@@ -237,3 +237,17 @@ test('actual provider initializer captures an admitted transport before a post-s
   await transport.close();
   assert.equal(f.effects.includes('close-transport'), true); assert.equal(f.effects.includes('thread-start'), false);
 });
+
+for (const [label, writePaths, roots] of [['no folder', [], []], ['only a nested folder', ['docs/guide/**'], []],
+  ['two folders', ['src/**', 'tests/**'], ['src', 'tests']]] as const) {
+  test(`actual provider initializer starts with exactly the approved top-level write folders (${label})`, async t => {
+    const f = await fixture(t), provide = f.dependencies.namedCodexFilesystem as () => Promise<unknown>;
+    let requested: unknown;
+    f.dependencies.refreshVerifiedWorkspacePolicyForTransmission = async () => ({tasks: {writePaths: [...writePaths]}});
+    f.dependencies.namedCodexFilesystem = async (input: {writeRoots: string[]}) => {requested = [...input.writeRoots]; return provide();};
+    const result = await f.run();
+    assert.deepEqual(requested, roots); assert.deepEqual([...result.writeRoots], roots);
+    assert.equal(f.effects.filter(value => value === 'thread-start').length, 1);
+    assert.equal(f.effects.at(-1), 'save-registration');
+  });
+}

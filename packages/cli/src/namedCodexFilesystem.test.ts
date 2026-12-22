@@ -325,3 +325,14 @@ test('a missing provider home under a symlink into the workspace is refused', { 
     }
   } finally { await rm(f.root, { recursive: true, force: true }); }
 });
+
+test('no approved write folder leaves both sandboxes identical and without any writable location', { skip: process.platform !== 'linux' }, async () => {
+  const f = await fixture();
+  try {
+    const result = await namedCodexFilesystem({ environment: { PATH: f.bin }, workspace: join(f.root, 'checkout'),
+      privateRoots: [join(f.root, 'private')], writeRoots: [], nodeExecutable: f.node });
+    assert.equal(result.work, result.peer);
+    assert.ok(result.work.includes('":workspace_roots"={"."="read"}'), result.work);
+    assert.ok(!result.work.includes('="write"'), result.work);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});

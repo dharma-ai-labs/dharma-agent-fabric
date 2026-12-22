@@ -652,3 +652,21 @@ test('accepted receiver descendants retain a closed context instead of falling b
     });
   });
 });
+
+test('a classified start failure reaches the setup sender as its fixed category only', async () => {
+  for (const [failure, category] of [
+    ['named_session_startup_provider_authentication_required', 'named_session_startup_provider_authentication_required'],
+    ['named_session_startup_phase_thread_timeout', 'named_session_startup_phase_thread_timeout'],
+    ['named_session_startup_private_placeholder', undefined], ['private-secret-placeholder', undefined]] as const) {
+    await fixture(async f => {
+      f.vault.stageCodexSetupSession(f.leaseId, digest, f.request);
+      const owner = createNamedSessionChildOwner(f.signal);
+      await owner.run(async () => {
+        await consumeCodexSetupSessions({vault: f.vault, owner, signal: f.signal, authorize: async () => true,
+          start: async () => {throw new Error('PRIVATE_WRAPPER', {cause: new Error(failure)});}});
+      });
+      const result = f.vault.readCodexSetupSession(f.request.operationId, digest)?.result;
+      assert.deepEqual(result, category ? {...unconfirmed, category} : unconfirmed);
+    });
+  }
+});
