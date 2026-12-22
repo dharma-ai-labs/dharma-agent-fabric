@@ -18,6 +18,7 @@ for (const parent of ['apps', 'packages']) {
   }
 }
 
+let failed = 0;
 for (const workspace of workspaces) {
   const result = spawnSync(workspace.test, {
     cwd: workspace.directory,
@@ -26,7 +27,8 @@ for (const workspace of workspaces) {
     stdio: 'inherit', windowsHide: true,
   });
   if (result.error) throw result.error;
-  if (result.status !== 0) process.exit(result.status ?? 1);
+  if (result.status !== 0) { failed = result.status ?? 1; process.stdout.write(`WORKSPACE FAILED ${workspace.name}\n`); }
 }
 
+if (failed) process.exit(failed);
 process.stdout.write(`${JSON.stringify({ ok: true, testedWorkspaces: workspaces.length })}\n`);
