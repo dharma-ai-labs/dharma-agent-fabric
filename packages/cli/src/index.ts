@@ -2782,6 +2782,8 @@ async function superviseNamedSessions(signal: AbortSignal) {
             const status = await namedSessionCommand('start', new Map<string, string | boolean>([
               ['name', request.name], ['workspace-id', request.workspaceId], ['apply', true]])) as Record<string, unknown>;
             const pid = owner.ownedPid(request.name);
+            // It answers, but another process started it, so this relay cannot vouch for it.
+            if (!pid && status.ok === true) throw new Error('named_session_startup_not_relay_owned');
             if (!pid || status.ok !== true || status.membershipId !== request.membershipId
               || status.deviceId !== request.deviceId || status.organizationId !== request.organizationId
               || status.workspaceId !== request.workspaceId || status.repositoryBindingId !== request.repositoryBindingId
@@ -6207,6 +6209,14 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
       }
     }
     try { return await step(() => namedSessionRequest(dharmaHome(), name, { action: 'status' })); } catch { /* Start an owned worker below. */ }
+    // The running relay starts every registered session on its next pass, and setup accepts only a session the relay
+    // owns. A process started here would win that race. The relay passes no budget options, so those start here.
+    if (existing && !hostScope && !supervisorOwner && !setupSessionScope
+      && !flags.has('session-budget-cents') && !flags.has('turn-budget-cents') && await relayProcessState() === 'running') {
+      await releaseStartupAdmission();
+      return await waitForNamedSessionStartup({step, assertActive: async () => {},
+        observe: () => namedSessionRequest(dharmaHome(), name, {action: 'status'})});
+    }
     const args = [fileURLToPath(import.meta.url), 'sessions', 'serve', '--name', name,
       '--workspace-id', workspaceId, '--apply'];
     if (setupSessionScope) args.push('--setup-handoff');

@@ -81,6 +81,7 @@
         "named_session_startup_child_spawn_failed",
         "named_session_startup_child_exited",
         "named_session_startup_child_failed",
+        "named_session_startup_not_relay_owned",
         "shared_repository_pending",
         "shared_repository_blocked",
         "named_session_pending",
