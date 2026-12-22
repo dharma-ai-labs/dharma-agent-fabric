@@ -1793,6 +1793,15 @@ export async function preflightBootstrapWorkspaceIdentity(
   return sourceRepositoryFingerprint(remote, explicitKey);
 }
 
+/** The setup fence may share a source read for less than a second. The upload needs its own, so files of a repository
+ * swapped in during that second never leave the device. */
+async function assertSetupUploadSource(workspace: string, fingerprint: string, repositoryKey?: string | null) {
+  if (currentBootstrapHostScope()
+    && (await preflightBootstrapWorkspaceIdentity(workspace, repositoryKey)).fingerprint !== fingerprint) {
+    throw new Error('codex_setup_host_source_mismatch');
+  }
+}
+
 // Requalification is itself the scope fence. Calling gitValue here would
 // re-enter that fence before dispatching either read-only metadata command.
 async function readBootstrapSourceIdentityForRequalification(workspace: string, signal: AbortSignal) {
@@ -7772,6 +7781,7 @@ async function onboard(flags: Map<string, string | boolean>): Promise<Output> {
   const retryBlockedInitial = canonicalPackage.state === 'blocked' && canonicalPackage.generation === 0
     && canonicalPackage.consolidationMode === 'initial_repository';
   const submitPackage = canonicalPackage.state === 'absent' || refreshPolicy || retryBlockedInitial;
+  if (submitPackage) await staged('package_publication', async () => assertSetupUploadSource(workspace, repositoryIdentity.fingerprint, repositoryKey));
   const candidate: Awaited<ReturnType<typeof adoptRepositoryCandidate>> = await staged('package_publication', async () => submitPackage
     ? await synchronizeRepositoryCandidate({ transport: fabric, outboxRoot, scope: candidateScope,
       snapshot: initialSnapshot, initialRepository: canonicalPackage.generation === 0,
