@@ -37,6 +37,11 @@ for (const [file, declaration] of [
     assert.ok(args.includes('permissions.dharma_bridge.network={enabled=false}'));
     assert.ok(args.includes('default_permissions="dharma_bridge"'));
     assert.equal(args.at(-1), 'app-server');
+    for (const setting of ['features.apps=false', 'features.plugins=false', 'web_search="disabled"']) {
+      const position = args.indexOf(setting);
+      assert.ok(position > 0, `${setting} is missing`);
+      assert.equal(args[position - 1], '-c');
+    }
     if (declaration === 'namedSessionCommand') assert.ok(args.includes('permissions.dharma_work.network={enabled=false}'));
   });
 }

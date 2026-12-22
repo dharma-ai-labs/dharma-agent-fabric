@@ -6312,6 +6312,8 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
     transport = await openCodexAppServerTransport({ command: filesystem.providerExecutable, cwd: item.path,
       environment: filesystem.environment, experimentalApi: true, toolCallTimeoutMs: 60_000,
       argv: [...namedCodexNodeOutputArguments(), '-c', 'allow_login_shell=false', '-c', 'default_permissions="dharma_bridge"',
+        // The permission profiles limit shell commands only; connectors, plugins and web search run outside them.
+        '-c', 'features.apps=false', '-c', 'features.plugins=false', '-c', 'web_search="disabled"',
         '-c', `permissions.dharma_bridge.filesystem=${filesystem.peer}`,
         '-c', 'permissions.dharma_bridge.network={enabled=false}',
         '-c', `permissions.dharma_work.filesystem=${filesystem.work}`,
@@ -8641,6 +8643,7 @@ async function executeOneTask(
         catalogBytes: repositoryKnowledge.catalogBytes, manifestBytes: repositoryKnowledge.manifestBytes,
       } } : {}),
       requiredSkillFiles,
+      ...(activeSkill ? { verifiedSkillBundle: { bundleId: activeSkill.bundleId, bundleHash: activeSkill.bundleHash } } : {}),
       ...(serverPublicKeyResolver ? { serverPublicKeyResolver } : {}),
       ...(registeredCommandSandbox ? { registeredCommandSandbox } : {}),
       commandPolicy,
@@ -8664,6 +8667,7 @@ async function executeOneTask(
     startedAt: receipt.startedAt, completedAt: receipt.completedAt,
     // The sandbox the task was admitted with, as the receipt records it (revision 2 receipts only).
     ...(receipt.commandSandbox ? { commandSandbox: receipt.commandSandbox } : {}),
+    ...(receipt.changedFileCount === undefined ? {} : { changedFileCount: receipt.changedFileCount }),
   };
   const collectedAt = receipt.completedAt;
   const prepared = receipt.status === 'completed' && task.skillBundle
