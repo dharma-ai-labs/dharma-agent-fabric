@@ -192,3 +192,18 @@ test('startup codes are classified only from a startup preflight refusal, never 
   assert.equal(classifyCodexSetupFailure(new Error('startup_preflight:private_placeholder'), 'completion').category,
     'setup_runtime_unclassified');
 });
+
+test('a first learning sync that could not send names its cause', async () => {
+  const schema = JSON.parse(await readFile(new URL('../../../schemas/codex-setup-failure-diagnostic.schema.json', import.meta.url), 'utf8'));
+  const validate = new Ajv2020({strict: true}).compile(schema);
+  for (const category of ['connection_anchor_busy', 'connection_anchor_lock_unavailable', 'relay_retry_after_recovery',
+    'relay_response_timeout', 'relay_connect_timeout', 'workspace_policy_materialization_failed',
+    'workspace_policy_activation_failed', 'evidence_capture_failed']) {
+    let wrapped: unknown;
+    try {await withOnboardingStage('first_learning_sync', 'synthetic-workspace', 'sensitive-command-placeholder', async () => {
+      throw new Error('Bootstrap evidence synchronization did not complete.', {cause: new Error(category)});});} catch (error) {wrapped = error;}
+    const diagnostic = classifyCodexSetupFailure(wrapped, 'completion');
+    assert.deepEqual(diagnostic, {schema: 'dharma.codex-setup-failure-diagnostic/v1', stage: 'first_learning_sync', category});
+    assert.equal(validate(diagnostic), true);
+  }
+});
