@@ -498,3 +498,21 @@ test('CLI release with setup reads that hold while the relay renews is newer tha
   const lock = JSON.parse(await readFile(resolve(sourceRoot, 'package-lock.json'), 'utf8'));
   assert.equal(lock.packages['packages/cli'].version, cli.version);
 });
+
+test('CLI release that lets setup sign beside a busy relay ships with the relay client that carries the change', async () => {
+  const read = async (...path) => JSON.parse(await readFile(resolve(sourceRoot, ...path), 'utf8'));
+  const cli = await read('packages', 'cli', 'package.json');
+  const client = await read('packages', 'relay-client', 'package.json');
+  const atLeast = (version, floor) => version.localeCompare(floor, undefined, {numeric: true}) >= 0;
+  // relay-client 0.2.44 and CLI 0.2.254 are on npm. There, a relay retakes signing control at once and a setup beside
+  // it can time out. Both versions have to move, or the new CLI installs the published relay client without the change.
+  assert.ok(atLeast(client.version, '0.2.45'), `relay-client ${client.version} is already published without the release gap`);
+  assert.ok(atLeast(cli.version, '0.2.255'), `CLI ${cli.version} is already published without the signing wait fixes`);
+  assert.equal(cli.dependencies['@dharma-ai-labs/agent-fabric-relay-client'], client.version);
+  const source = await readFile(resolve(sourceRoot, 'packages', 'cli', 'src', 'index.ts'), 'utf8');
+  assert.deepEqual([...source.matchAll(/^const VERSION = '([^']+)';$/gm)].map(match => match[1]), [cli.version]);
+  const lock = await read('package-lock.json');
+  assert.equal(lock.packages['packages/cli'].version, cli.version);
+  assert.equal(lock.packages['packages/cli'].dependencies['@dharma-ai-labs/agent-fabric-relay-client'], client.version);
+  assert.equal(lock.packages['packages/relay-client'].version, client.version);
+});
