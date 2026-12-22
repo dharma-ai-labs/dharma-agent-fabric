@@ -129,7 +129,7 @@ test('the relay records only a fixed start failure, and only a later one is read
     recordNamedSessionStartFailure(home:string,name:string,error:unknown):Promise<void>;
     readNamedSessionStartFailure(home:string,name:string,since:number):Promise<string|undefined>};
   assert.equal(typeof record,'function');assert.equal(typeof read,'function');
-  const home=await realpath(await mkdtemp(resolve(tmpdir(),'start-failure-')));
+  const home=await realpath(await mkdtemp(resolve(process.platform==='darwin'?'/tmp':tmpdir(),'start-failure-')));
   try{
     const folder=resolve(home,'sessions','reviewer');await mkdir(folder,{recursive:true,mode:0o700});
     const began=Date.now(),code='named_session_startup_sandbox_unqualified';
