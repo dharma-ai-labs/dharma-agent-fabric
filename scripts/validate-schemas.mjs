@@ -271,6 +271,7 @@ const sandboxedReceipt = {
 };
 for (const valid of [sandboxedReceipt, { ...sandboxedReceipt, commandSandbox: { state: 'not_used' } },
   { ...sandboxedReceipt, commandSandbox: { state: 'unavailable' } },
+  { ...sandboxedReceipt, changedFileCount: 0 }, { ...sandboxedReceipt, changedFileCount: 2 },
   { ...sandboxedReceipt, commandSandbox: { ...sandboxedReceipt.commandSandbox, host: 'wsl2', bwrapPath: '/bin/bwrap' } }]) {
   if (!validateTaskReceipt?.(valid)) {
     throw new Error(`Task receipt is invalid: ${ajv.errorsText(validateTaskReceipt?.errors)}`);
@@ -281,9 +282,10 @@ for (const override of [{ schema: undefined }, { commandSandbox: undefined }, { 
   { commandSandbox: { ...tuple, bwrapSha256: 'sha256:abc' } }, { commandSandbox: { ...tuple, host: 'darwin' } },
   { commandSandbox: { ...tuple, policy: 'custom' } }, { commandSandbox: { ...tuple, probe: { ...tuple.probe, result: 'failed' } } },
   { commandSandbox: { ...tuple, probe: { ...tuple.probe, checks: [] } } }, { commandSandbox: { ...tuple, layout: {} } },
-  { commandSandbox: { state: 'not_used', bwrapPath: '/usr/bin/bwrap' } }, { deviceSecret: 'never-persist' }]) {
+  { commandSandbox: { state: 'not_used', bwrapPath: '/usr/bin/bwrap' } }, { deviceSecret: 'never-persist' },
+  { changedFileCount: -1 }, { changedFileCount: 1.5 }, { changedFileCount: '2' }]) {
   if (validateTaskReceipt(JSON.parse(JSON.stringify({ ...sandboxedReceipt, ...override })))) {
-    throw new Error('Task receipt schema accepted a receipt without a valid command sandbox, or an unknown field.');
+    throw new Error('Task receipt schema accepted a receipt without a valid command sandbox, with an invalid changed file count, or an unknown field.');
   }
 }
 
