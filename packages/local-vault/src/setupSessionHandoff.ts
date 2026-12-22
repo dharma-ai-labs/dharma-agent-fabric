@@ -67,7 +67,7 @@ export function parseLocalCodexSetupSessionRequest(value: unknown): Readonly<Loc
     || !Number.isSafeInteger(result.maximumTurnCostCents) || Number(result.maximumTurnCostCents) < 1
     || Number(result.maximumTurnCostCents) > Number(result.maximumCostCents)
     || typeof result.issuedAt !== 'string' || typeof result.expiresAt !== 'string'
-    || !Number.isFinite(issued) || !Number.isFinite(expires) || expires <= issued || expires - issued > 900000
+    || !Number.isFinite(issued) || !Number.isFinite(expires) || expires <= issued || expires - issued > 2_700_000
     || new Date(issued).toISOString() !== result.issuedAt || new Date(expires).toISOString() !== result.expiresAt) {
     throw new Error('setup_session_invalid');
   }

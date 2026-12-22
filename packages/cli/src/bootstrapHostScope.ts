@@ -62,7 +62,7 @@ export function prepareCodexBootstrapHost(input: CodexBootstrapHostInput) {
     || ![intent.repositoryFingerprint, intent.scopeDigest, intent.contractDigest].every(value => hash.test(value))
     || origin.protocol !== 'https:' || origin.username || origin.password || origin.origin !== intent.origin
     || !Number.isFinite(issued) || !Number.isFinite(expires) || expires <= issued || issued > Date.now()
-    || expires - issued > 900_000 || expires <= Date.now()
+    || expires - issued > 2_700_000 || expires <= Date.now()
     || new Date(issued).toISOString() !== intent.issuedAt || new Date(expires).toISOString() !== intent.expiresAt) return invalid();
   const withdrawn = new AbortController();
   const signal = AbortSignal.any([outer.signal as AbortSignal, withdrawn.signal, AbortSignal.timeout(Math.max(1, expires - Date.now()))]);
