@@ -1262,7 +1262,9 @@ function assertValidTaskReceipt(value: unknown, expectedTaskId?: string): assert
     || !Array.isArray(receipt.commandResults) || receipt.commandResults.length > 100
     || !Number.isFinite(Date.parse(String(receipt.startedAt || '')))
     || !Number.isFinite(Date.parse(String(receipt.completedAt || '')))
-    || Date.parse(String(receipt.completedAt)) < Date.parse(String(receipt.startedAt))) {
+    || Date.parse(String(receipt.completedAt)) < Date.parse(String(receipt.startedAt))
+    || (receipt.changedFileCount !== undefined
+      && (!Number.isSafeInteger(receipt.changedFileCount) || receipt.changedFileCount < 0))) {
     throw new Error('Task receipt is invalid.');
   }
   for (const result of receipt.commandResults) {
