@@ -21,6 +21,7 @@ import {reportCodexSetupFailure, type CodexSetupFailureDiagnostic} from './codex
 import {startupPreflightFailure} from './relayAutostart.js';
 import {isNamedSessionOwnerReceipt} from './namedSessionTrust.js';
 import {parseNamedCodexSkillObservation} from './namedCodexSkillDiscovery.js';
+import {readCurrentWorkspaceAuthorization} from './workspaceAuthorizationRead.js';
 import {discoverRepositoryRoleMetadata} from './repositoryRoleMetadata.js';
 import {repositoryRelayObservationReady} from './repositoryRelaySupervisor.js';
 import {selectDeviceWorkspace, workspaceIdForDevice} from './onboardingWorkspace.js';
@@ -112,7 +113,7 @@ async function fixture(t: {after(fn: () => Promise<void>): void}) {
     resolve, Date, canonicalize, sha256, codexSetupSessionPolicyHash, selectDeviceWorkspace, parseLocalCodexSetupReadiness, parseNamedCodexSkillObservation,
     isNamedSessionOwnerReceipt, repositoryRelayObservationReady, discoverRepositoryRoleMetadata,
     assertCodexSetupSessionPostCommitAcknowledged: () => {}, clearCodexSetupSessionPostCommitAcknowledgment,
-    ENTRY_URL: 'file:///synthetic/index.js',
+    readCurrentWorkspaceAuthorization, ENTRY_URL: 'file:///synthetic/index.js',
     fileURLToPath: (value: string | URL) => new URL(value).pathname.endsWith('/bin.js') ? resolve(root, 'bin.js') : entry,
     VERSION: '0.2.153',
     process: {platform: 'linux', execPath: 'synthetic-node', getuid: () => 1000},
@@ -237,6 +238,68 @@ test('actual final startup readback re-verifies a tampered renewable signature',
   };
   await assert.rejects(policies.observe(f.prepared,f.providerVault,'no_eligible_history'));
 });
+
+/** The real currency check against a stored record, as the relay's own refresh advances it each minute. */
+async function relayRenewalFixture(f: Awaited<ReturnType<typeof fixture>>) {
+  const sibling = await siblingAnchor(f), policies = await signedReadinessFixture(f);
+  let selected = policies.initial, recorded = policies.initial.serverAuthorization!;
+  f.dependencies.verifyServerAuthorizedPolicy = (input: Parameters<typeof verifyServerAuthorizedPolicy>[0]) => {
+    if (input.workspaceId === f.row.workspaceId) verifyServerAuthorizedPolicy(input);
+  };
+  f.dependencies.loadVerifiedWorkspacePolicy = async (path: string) => path === f.startup.policy ? sibling.policy : selected;
+  const current = await declaration('assertWorkspaceAuthorizationCurrent', {structuredClone,
+    currentBootstrapHostScope: () => f.prepared.scope, workspaceAuthorizationStatePath: (value: string) => value,
+    readFile: async () => JSON.stringify({issuedAt: recorded.issuedAt, signature: recorded.signature})}) as
+    (workspaceId: string, authorization: NonNullable<OrganizationPolicy['serverAuthorization']>) => Promise<void>;
+  f.dependencies.assertWorkspaceAuthorizationCurrent = async (workspaceId: string,
+    authorization: NonNullable<OrganizationPolicy['serverAuthorization']>) => {
+    if (workspaceId === f.row.workspaceId) await current(workspaceId, authorization);
+  };
+  const observe = await declaration('observeCodexBootstrapRuntime', f.dependencies) as typeof f.observe;
+  return {...policies, observe, record(policy: OrganizationPolicy) {recorded = policy.serverAuthorization!;},
+    write(policy: OrganizationPolicy) {selected = policy;}};
+}
+
+test('final readback accepts the authorization the relay renewed while the proof was running', async t => {
+  const f = await fixture(t), relay = await relayRenewalFixture(f);
+  let reads = 0;
+  f.mutations.process = () => {if (++reads === 4) {relay.record(relay.renewed); relay.write(relay.renewed);}};
+  const result = await relay.observe(f.prepared, f.providerVault, 'no_eligible_history');
+  assert.equal(result.policyHash, codexSetupSessionPolicyHash(relay.initial));
+  assert.equal(result.expiresAt, relay.initial.serverAuthorization!.expiresAt);
+});
+
+for (const read of [1, 4] as const) {
+  test(`readback waits for a relay renewal caught between its two writes (process read ${read})`, async t => {
+    const f = await fixture(t), relay = await relayRenewalFixture(f);
+    const renew = () => {relay.record(relay.renewed); setTimeout(() => relay.write(relay.renewed), 50);};
+    let reads = 0;
+    if (read === 1) renew(); else f.mutations.process = () => {if (++reads === read) renew();};
+    const result = await relay.observe(f.prepared, f.providerVault, 'no_eligible_history');
+    assert.equal(result.policyHash, codexSetupSessionPolicyHash(relay.initial));
+  });
+}
+
+test('final readback still rejects a policy file that stays older than the accepted authorization', async t => {
+  const f = await fixture(t), relay = await relayRenewalFixture(f);
+  let reads = 0;
+  f.mutations.process = () => {if (++reads === 4) relay.record(relay.renewed);};
+  await assert.rejects(relay.observe(f.prepared, f.providerVault, 'no_eligible_history'),
+    {message: 'workspace_authorization_replay_superseded'});
+});
+
+for (const change of ['permissions', 'signature'] as const) {
+  test(`final readback rejects a renewal that changes the selected repository's ${change}`, async t => {
+    const f = await fixture(t), relay = await relayRenewalFixture(f);
+    const changed = structuredClone(relay.renewed);
+    if (change === 'permissions') changed.tasks.writePaths = ['foreign/**'];
+    if (change === 'signature') changed.serverAuthorization!.signature = 'tampered';
+    let reads = 0;
+    f.mutations.process = () => {if (++reads === 4) {relay.record(changed); relay.write(changed);}};
+    await assert.rejects(relay.observe(f.prepared, f.providerVault, 'no_eligible_history'),
+      change === 'permissions' ? {message: 'setup_runtime_policy_changed'} : /signature/i);
+  });
+}
 
 test('actual CLI producer joins the IPC-started child to its exact encrypted handoff result', async t => {
   const f = await fixture(t); f.enableHandoff();
@@ -451,6 +514,23 @@ test('actual CLI producer denies process reuse and policy withdrawal during read
   await assert.rejects(f.observe(f.prepared, f.providerVault, 'no_eligible_history'), /scope_unavailable/);
 });
 
+test('a failed second verification reports its cause once and leaves the first proof to the execution report', async t => {
+  const f = await fixture(t), failures: Readonly<CodexSetupFailureDiagnostic>[] = [];
+  let input: Parameters<typeof createCodexSetupReadinessOwner>[0] | undefined;
+  const compose = await declaration('createCodexBootstrapCompletionOwner', {...f.dependencies, reportCodexSetupFailure,
+    runCodexBootstrapHostScope, assertCodexSetupExecutionLease, withCodexSetupSessionSender, bootstrapFromCodexSetupScope: async () => ({}),
+    createCodexSetupReadinessOwner: (value: typeof input) => {input = value; return {record: async () => {}, verify: async () => false};},
+    observeCodexBootstrapRuntime: async () => {throw new Error('setup_runtime_poll_unconfirmed');},
+  }) as (scope: typeof f.prepared.scope, vault: unknown, observe: (failure: Readonly<CodexSetupFailureDiagnostic>) => void) => Promise<unknown>;
+  await compose(f.prepared.scope, f.vault, failure => {failures.push(failure);});
+  await assert.rejects(input!.observe(f.prepared.intent, f.prepared.scope, undefined, hash), /first_learning_unconfirmed/);
+  assert.deepEqual(failures, []);
+  const retained = {firstLearning: 'no_eligible_history'} as LocalCodexSetupReadiness;
+  await assert.rejects(input!.observe(f.prepared.intent, f.prepared.scope, retained, hash), /poll_unconfirmed/);
+  assert.deepEqual(failures, [{schema: 'dharma.codex-setup-failure-diagnostic/v1', stage: 'completion',
+    category: 'setup_runtime_poll_unconfirmed'}]);
+});
+
 test('actual completion composition denies copied leases and retains the incomplete-execution guard', async t => {
   const f = await fixture(t); let executions = 0;
   const compose = await declaration('createCodexBootstrapCompletionOwner', {...f.dependencies,
@@ -655,6 +735,25 @@ test('actual runtime-state reader enforces ownership, private mode, bounds and u
   f.prepared.scope.close();
   await assert.rejects(read('synthetic-owned-state', f.prepared.scope), /scope_unavailable/);
   assert.equal(opens, 3);
+});
+
+test('actual runtime-state reader is not interrupted by the relay replacing its poll file between two scope checks', async t => {
+  const f = await fixture(t), bytes = Buffer.from('{"pid":102}\n');
+  let ino = 2n;
+  const stat = () => ({dev: 1n, ino, nlink: 1n, size: BigInt(bytes.length), mtimeNs: ino, ctimeNs: ino,
+    mode: 0o100600n, uid: 1000n, gid: 1000n, isFile: () => true, isSymbolicLink: () => false});
+  const read = await declaration('readBootstrapRuntimeJson', {Buffer, JSON, fsConstants, process: {getuid: () => 1000},
+    lstat: async () => stat(),
+    open: async () => {
+      const opened = stat();
+      return {stat: async () => opened, close: async () => {},
+        read: async (target: Buffer) => {bytes.copy(target); return {bytesRead: bytes.length};}};
+    }}) as (path: string, scope: typeof f.prepared.scope) => Promise<unknown>;
+  // Each scope check requalifies the host, which takes long enough for the relay to replace the file.
+  const scope = {...f.prepared.scope, step: async <T>(operation: () => Promise<T>) => {
+    const result = await f.prepared.scope.step(operation); ino++; return result;
+  }};
+  assert.deepEqual(await read('synthetic-owned-state', scope), {pid: 102});
 });
 
 for (const withdrawAfterOpen of [false, true]) {

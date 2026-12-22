@@ -20,6 +20,7 @@ import {sendCodexSetupChildStart} from './codexSetupChildStartup.js';
 import {waitForNamedSessionStartup} from './namedSessionStartup.js';
 import {isNamedSessionStartupFailure, observeNamedSessionStartupChild} from './namedSessionStartupChild.js';
 import {classifyCodexSetupFailure} from './codexSetupDiagnostic.js';
+import {readCurrentWorkspaceAuthorization} from './workspaceAuthorizationRead.js';
 import {NamedSessionTransportFailure, namedSessionReadinessDiagnostic,
   namedSessionReadinessDiagnosticRequested} from './namedSessionTransportDiagnostic.js';
 
@@ -59,7 +60,7 @@ async function fixture(t: {after(fn: () => Promise<void>): void}, managedCleanup
   request.policyHash = codexSetupSessionPolicyHash(policy as Parameters<typeof codexSetupSessionPolicyHash>[0]);
   const sender = {uid: 1000, startTicks: '10'};
   const dependencies: Record<string, unknown> = {process: {platform: 'linux', getuid: () => 1000},
-    acquireNamedSessionStartupAdmission:async()=>async()=>{},
+    acquireNamedSessionStartupAdmission:async()=>async()=>{}, readCurrentWorkspaceAuthorization,
     NamedSessionTransportFailure, namedSessionReadinessDiagnostic, namedSessionReadinessDiagnosticRequested,
     Date, resolve, canonicalize, sha256, codexSetupSessionPolicyHash, currentNamedSessionChildOwner,
     readDeviceConfig: async () => config, normalizeHqUrl: (value: string) => value,
@@ -106,6 +107,31 @@ test('actual standing receiver admits only a freshly verified renewal with uncha
     assert.equal(await revoked(f.request), false);
   });
 });
+
+/** The real currency check against a record the relay has already renewed. Inside setup it runs under the host scope
+ * and refuses with a code; in the relay and the session child there is no such scope and it refuses with a sentence. */
+async function renewedRecord(f: Awaited<ReturnType<typeof fixture>>, renewal: 'completes' | 'never completes',
+  scope?: {step(operation: () => Promise<unknown>): Promise<unknown>; assert(): Promise<void>}) {
+  const renewed = {...f.policy, serverAuthorization: {...f.policy.serverAuthorization,
+    issuedAt: new Date(Date.parse(f.request.issuedAt) + 500).toISOString(), signature: 'synthetic-renewed-envelope'}};
+  const reads = {loads: 0};
+  f.dependencies.loadVerifiedWorkspacePolicy = async () => ++reads.loads > 1 && renewal === 'completes' ? renewed : f.policy;
+  f.dependencies.assertWorkspaceAuthorizationCurrent = await declaration('assertWorkspaceAuthorizationCurrent', {structuredClone,
+    currentBootstrapHostScope: () => scope, workspaceAuthorizationStatePath: () => 'synthetic-record',
+    readFile: async () => JSON.stringify({issuedAt: renewed.serverAuthorization.issuedAt, signature: renewed.serverAuthorization.signature})});
+  return reads;
+}
+
+for (const renewal of ['completes', 'never completes'] as const) {
+  test(`actual standing receiver reads the authorization again when the relay renewal it met ${renewal}`, async t => {
+    const f = await fixture(t), reads = await renewedRecord(f, renewal);
+    const qualify = await f.qualify();
+    await createNamedSessionChildOwner(new AbortController().signal).run(async () => {
+      assert.equal(await qualify(f.request), renewal === 'completes');
+    });
+    assert.equal(reads.loads, renewal === 'completes' ? 2 : 5);
+  });
+}
 
 for (const change of ['none', 'official-bin', 'systemd-bin', 'npm-alias', 'foreign-npm-alias', 'foreign-bin', 'foreign-index', 'parent-runtime',
   'parent-policy', 'parent-uid', 'parent-argv', 'backend', 'version', 'source', 'parent-unavailable'] as const) {
@@ -370,5 +396,28 @@ for (const [recorded, expected] of [['named_session_startup_provider_authenticat
         stage: 'named_session', category: expected});
       return true;
     });
+  });
+}
+
+for (const renewal of ['completes', 'never completes'] as const) {
+  test(`actual setup sender reads the authorization again when the relay renewal it met ${renewal}`, async t => {
+    const f = await fixture(t); let submitted = 0;
+    const intent = {organizationId: f.request.organizationId, origin: f.request.origin, setupReference: f.request.setupReference,
+      repositoryFingerprint: digest, policyRevision: f.request.policyRevision, recipientMembershipId: f.request.membershipId,
+      operationId: f.request.operationId, scopeDigest: digest, contractDigest: digest, expiresAt: f.request.expiresAt};
+    const scope = {signal: new AbortController().signal, step: async (operation: () => Promise<unknown>) => operation(),
+      assert: async () => {}};
+    const reads = await renewedRecord(f, renewal, scope);
+    const call = await declaration('requestBootstrapNamedSession', {...f.dependencies,
+      process: {platform: 'linux', pid: process.pid, getuid: () => 1000}, assertBootstrapHostSource: async () => {},
+      originalCodexSetupSessionSender: async () => ({intent, vault: {}, lease: {leaseId: uuid(50), intentDigest: digest}}),
+      inspectCodexBootstrapHostPreparation: async () => ({intent, flags: new Map([['workspace', f.root]])}),
+      assertCodexSetupExecutionLease: async () => {}, required: (flags: Map<string, unknown>, key: string) => flags.get(key),
+      isNamedSessionStartupFailure, awaitCodexSetupSession: async () => {submitted++; return {state: 'unconfirmed'};},
+      namedSessionCommand: async () => {throw new Error('unexpected_status_read');}});
+    await assert.rejects(call(scope, new Map<string, string | boolean>([['name', f.request.name],
+      ['workspace-id', f.request.workspaceId], ['apply', true]])),
+      {message: renewal === 'completes' ? 'setup_session_accepted_unconfirmed' : 'workspace_authorization_replay_superseded'});
+    assert.equal(reads.loads, renewal === 'completes' ? 2 : 5); assert.equal(submitted, renewal === 'completes' ? 1 : 0);
   });
 }

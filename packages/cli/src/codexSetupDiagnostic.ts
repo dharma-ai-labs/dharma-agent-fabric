@@ -28,7 +28,10 @@ const categories = new Set(['codex_setup_host_scope_unavailable', 'codex_setup_h
   'first_learning_pending', 'role_registration_pending', 'synchronization_pending',
   'autostart_pending', 'repository_source_authorization_required', 'approve_device',
   'setup_secure_store_unavailable', 'setup_vault_unavailable', 'named_session_os_transport_invalid',
-  'codex_setup_intent_expired', 'setup_systemd_user_unavailable', 'setup_relay_identity_store_unavailable']);
+  'codex_setup_intent_expired', 'setup_systemd_user_unavailable', 'setup_relay_identity_store_unavailable',
+  'workspace_authorization_replay_superseded', 'workspace_authorization_replay_state_invalid',
+  'workspace_authorization_replay_failed', 'setup_session_post_commit_unconfirmed', 'setup_session_timing_unavailable',
+  'named_session_native_skill_invalid']);
 // Their fixes say that setup claimed nothing, so only a refusal reported as startup_preflight:<code> gets them.
 const startupRefusals = new Set(['autostart_conflict', 'relay_runtime_upgrade_required', 'relay_workspace_conflict',
   'wsl_host_startup_unavailable', 'startup_preflight_unavailable'].map(code => `startup_preflight:${code}`));

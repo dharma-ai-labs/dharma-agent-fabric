@@ -20,6 +20,7 @@ import {namedSessionStartupPhaseError} from './namedSessionStartupDiagnostic.js'
 import {observeNamedSessionStartupChild} from './namedSessionStartupChild.js';
 import {waitForNamedSessionStartup} from './namedSessionStartup.js';
 import {CODEX_SIGNING_RECOVERY_TOOL_HASH} from './codexSigningRecoveryTool.js';
+import {readCurrentWorkspaceAuthorization} from './workspaceAuthorizationRead.js';
 
 // Counts the server requests of the setup startup checks. The checks, both scopes, the start command, its wait loop
 // and the provider initializer are the production code. The server, identity files and provider are synthetic.
@@ -78,7 +79,7 @@ async function fixture(t: Cleanup, server: Server) {
   const role = {repositoryBindingId: request.repositoryBindingId, endpointId: request.endpointId};
   const row = {path: root, workspaceId: request.workspaceId, organizationId: request.organizationId,
     repositoryRemoteHash: request.repositoryFingerprint, status: 'active'};
-  const shared: Record<string, unknown> = {Date, resolve, canonicalize, sha256, codexSetupSessionPolicyHash,
+  const shared: Record<string, unknown> = {readCurrentWorkspaceAuthorization, Date, resolve, canonicalize, sha256, codexSetupSessionPolicyHash,
     currentNamedSessionChildOwner, currentAcceptedSetupSessionScope, currentBootstrapHostScope: () => undefined,
     process: {platform: 'linux', getuid: () => 1000, execPath: process.execPath, env: {}},
     readDeviceConfig: async () => ({...config}), normalizeHqUrl: (value: string) => value,
