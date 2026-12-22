@@ -686,6 +686,26 @@ test('Codex task execution uses stdin, workspace sandboxing, and disabled networ
   assert.equal(result.exitCode, 0);
 });
 
+for (const allowWrites of [true, false]) {
+  test(`Codex ${allowWrites ? 'write' : 'read-only'} tasks start without connectors, plugins or web search`, async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'dharma-codex-local-tools-'));
+    let argv: string[] = [];
+    await executeProviderTask({ provider: 'codex', workspace, instructions: 'Fix the parser test.', timeoutSeconds: 30,
+      allowedCommandArgv: [], allowWrites,
+      runner: async (input) => {
+        argv = input.argv;
+        return { exitCode: 0, signal: null, timedOut: false, stdout: Buffer.from('{"type":"result"}\n'), stderr: Buffer.alloc(0) };
+      } });
+    // The command sandbox does not cover these: they run in the provider's cloud or beside the sandbox.
+    for (const setting of ['features.apps=false', 'features.plugins=false', 'web_search="disabled"']) {
+      const at = argv.indexOf(setting);
+      assert.ok(at > 0, `${setting} is missing`);
+      assert.equal(argv[at - 1], '-c');
+    }
+    assert.ok(argv.includes('--ignore-user-config'), 'servers from the user configuration stay unloaded');
+  });
+}
+
 test('artifact context has a separate bounded stdin allowance without enlarging task text', async () => {
   const workspace = await mkdtemp(join(tmpdir(), 'dharma-artifact-context-'));
   const metadata = { artifactContext: '\n\n<dharma_required_artifacts>["reports/output.json"]</dharma_required_artifacts>' };

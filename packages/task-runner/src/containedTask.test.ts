@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
-import { access, mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -97,6 +97,56 @@ test('a contained task runs on a Linux host with a usable sandbox and its receip
   const receipt = await executeTask({ ...f.input, task, registeredCommandSandbox: USABLE_SANDBOX, providerExecutor: completed });
   assert.equal(receipt.status, 'completed');
   assert.equal(Reflect.get(receipt, 'taskClass'), 'contained');
+});
+
+const PINNED_BUNDLE = { bundleId: randomUUID(), bundleHash: `sha256:${'a'.repeat(64)}` };
+const REQUIRED_SKILL = { skillId: 'dharma-agent-fabric', version: '2.0.0', commit: 'b'.repeat(40), contentHash: `sha256:${'c'.repeat(64)}` };
+
+test('a write task with a required skill is told that its copy is not the enrolled workspace', async (t) => {
+  const f = await fixture(t);
+  const task = f.signed({ envelope: { skillBundle: PINNED_BUNDLE, requiredSkills: [REQUIRED_SKILL] } });
+  let instructions = '';
+  const receipt = await executeTask({ ...f.input, task, registeredCommandSandbox: USABLE_SANDBOX,
+    ...{ verifiedSkillBundle: PINNED_BUNDLE },
+    providerExecutor: async (input) => { instructions = input.instructions; return completed(); } });
+  assert.equal(receipt.status, 'completed');
+  assert.match(instructions, /isolated temporary task worktree, not the enrolled repository workspace/);
+  assert.match(instructions, /Do not run dharma skills verify/);
+  assert.match(instructions, /not a reason to stop/);
+  assert.ok(instructions.includes(PINNED_BUNDLE.bundleId));
+  assert.ok(instructions.includes(PINNED_BUNDLE.bundleHash));
+  assert.doesNotMatch(instructions, /dharma_task_knowledge/, 'a write task has no knowledge tools');
+});
+
+test('the runner claims a verified bundle only when the relay passed the one the task pins', async (t) => {
+  const f = await fixture(t);
+  let calls = 0, instructions = '';
+  const providerExecutor = async (input: { instructions: string }) => { calls++; instructions = input.instructions; return completed(); };
+  const envelope = { skillBundle: PINNED_BUNDLE, requiredSkills: [REQUIRED_SKILL] };
+  await executeTask({ ...f.input, task: f.signed({ envelope }), registeredCommandSandbox: USABLE_SANDBOX, providerExecutor });
+  assert.equal(calls, 1);
+  assert.doesNotMatch(instructions, /relay verified/);
+  for (const other of [{ ...PINNED_BUNDLE, bundleId: randomUUID() }, { ...PINNED_BUNDLE, bundleHash: `sha256:${'d'.repeat(64)}` }]) {
+    await assert.rejects(executeTask({ ...f.input, task: f.signed({ envelope }), registeredCommandSandbox: USABLE_SANDBOX,
+      ...{ verifiedSkillBundle: other }, providerExecutor }), /does not match the signed task/);
+  }
+  assert.equal(calls, 1, 'the provider does not start for a mismatched bundle');
+});
+
+test('a receipt counts the files the task changed, and shows zero when nothing changed', async (t) => {
+  const f = await fixture(t);
+  const idle = await executeTask({ ...f.input, task: f.signed(), registeredCommandSandbox: USABLE_SANDBOX, providerExecutor: completed });
+  assert.equal(idle.status, 'completed');
+  assert.equal(Reflect.get(idle, 'changedFileCount'), 0);
+  const edited = await executeTask({ ...f.input, task: f.signed(), registeredCommandSandbox: USABLE_SANDBOX,
+    providerExecutor: async ({ workspace }) => {
+      await mkdir(resolve(workspace, 'src'));
+      await writeFile(resolve(workspace, 'src', 'a.mjs'), 'export const a = 1;\n');
+      await writeFile(resolve(workspace, 'src', 'b.mjs'), 'export const b = 2;\n');
+      return completed();
+    } });
+  assert.equal(edited.status, 'completed');
+  assert.equal(Reflect.get(edited, 'changedFileCount'), 2);
 });
 
 for (const [name, sandbox, overrides, reason] of [
