@@ -125,6 +125,15 @@ function rawBytes(data: RawData): number {
   return data.byteLength;
 }
 
+/**
+ * The edge in front of HQ can refuse the gateway's address for some minutes, before HQ runs. HQ answers a 403 only with
+ * JSON. The device client takes a 403 as HQ's final answer and drops the request, so an edge refusal must not look like one.
+ */
+function refusedByEdge(upstream: Response): boolean {
+  return upstream.status === 403 && (upstream.headers.has('x-vercel-mitigated')
+    || !/^application\/(?:[a-z0-9.+-]+\+)?json\b/i.test(upstream.headers.get('content-type') ?? ''));
+}
+
 export function createRelayGateway(options: RelayGatewayOptions): RelayGateway {
   const { hqInternalUrl, presence } = options;
   const limits: RelayLimits = { ...DEFAULT_RELAY_LIMITS, ...options.limits };
@@ -275,10 +284,13 @@ export function createRelayGateway(options: RelayGatewayOptions): RelayGateway {
         } finally {
           inFlightUpstream -= 1;
         }
+        const edgeRefused = refusedByEdge(upstream);
         log('stdout', JSON.stringify({
-          level: 'info', event: 'relay.request_completed', requestId, deviceId,
+          level: edgeRefused ? 'warn' : 'info', event: 'relay.request_completed', requestId, deviceId,
           status: upstream.status, durationMs: Date.now() - startedAt,
+          ...(edgeRefused ? { edgeRefused, mitigated: upstream.headers.get('x-vercel-mitigated')?.slice(0, 40) ?? null } : {}),
         }));
+        if (edgeRefused) throw new RequestRefused('hq_edge_refused', 503);
         if (upstream.status >= 200 && upstream.status < 300) {
           // HQ has verified the device signature: only now is presence written, for that device.
           try {
