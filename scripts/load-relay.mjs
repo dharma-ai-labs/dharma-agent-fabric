@@ -127,6 +127,8 @@ const relay = spawn(process.execPath, ['apps/relay-gateway/dist/server.js'], {
     RELAY_MAX_PENDING_MESSAGES: String(messagesPerDevice),
     RELAY_MAX_PENDING_BYTES: String(messagesPerDevice * 65_536),
     RELAY_MAX_IN_FLIGHT_UPSTREAM: String(devices + reconnectDevices),
+    RELAY_MAX_REQUESTS_PER_SOURCE: String(devices * messagesPerDevice + reconnectDevices),
+    RELAY_MAX_REQUESTS: String(devices * messagesPerDevice + reconnectDevices),
   },
   stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
 });

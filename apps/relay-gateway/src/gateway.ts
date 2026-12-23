@@ -49,7 +49,7 @@ export const DEFAULT_RELAY_LIMITS: Readonly<RelayLimits> = Object.freeze({
   maxInFlightUpstream: 128,
   // An active device sends 40 to 85 requests per minute (measured 2026-12-23).
   maxRequestsPerSource: 3_000,
-  maxRequests: 12_000,
+  maxRequests: 6_000,
   requestWindowMs: 60_000,
   firstMessageMs: 15_000,
   maxMessageMs: 300_000,
