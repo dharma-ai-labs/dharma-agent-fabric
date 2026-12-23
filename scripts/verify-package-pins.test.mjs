@@ -565,3 +565,33 @@ test('CLI release that leaves a session start to the relay supervisor has a vers
   assert.deepEqual([...source.matchAll(/^const VERSION = '([^']+)';$/gm)].map(match => match[1]), [cli.version]);
   assert.equal(lock.packages['packages/cli'].version, cli.version);
 });
+
+test('CLI release that finishes setup at the daily upload limit has versions of its own', async () => {
+  const read = async (...path) => JSON.parse(await readFile(resolve(sourceRoot, ...path), 'utf8'));
+  const cli = await read('packages', 'cli', 'package.json');
+  const vault = await read('packages', 'local-vault', 'package.json');
+  const lock = await read('package-lock.json');
+  const reached = (version, minimum) => version.localeCompare(minimum, undefined, {numeric: true}) >= 0;
+  // On npm, CLI 0.2.258 stops setup when the organization used its daily upload allowance, and local vault 0.1.55
+  // refuses the readiness receipt of a setup that finished that way.
+  assert.ok(reached(cli.version, '0.2.259'), `CLI ${cli.version} is already published without the change`);
+  assert.ok(reached(vault.version, '0.1.56'), `Local vault ${vault.version} is already published without the change`);
+  assert.equal(cli.dependencies['@dharma-ai-labs/agent-fabric-local-vault'], vault.version);
+  const source = await readFile(resolve(sourceRoot, 'packages', 'cli', 'src', 'index.ts'), 'utf8');
+  assert.deepEqual([...source.matchAll(/^const VERSION = '([^']+)';$/gm)].map(match => match[1]), [cli.version]);
+  assert.equal(lock.packages['packages/cli'].version, cli.version);
+  assert.equal(lock.packages['packages/local-vault'].version, vault.version);
+});
+
+test('CLI release that records skill versions ships the evidence reduction that builds them', async () => {
+  const read = async (...path) => JSON.parse(await readFile(resolve(sourceRoot, ...path), 'utf8'));
+  const cli = await read('packages', 'cli', 'package.json');
+  const evidence = await read('packages', 'evidence-reduction', 'package.json');
+  const lock = await read('package-lock.json');
+  // On npm, evidence-reduction 0.2.56 drops the skill versions of a session segment.
+  assert.ok(evidence.version.localeCompare('0.2.57', undefined, {numeric: true}) >= 0,
+    `Evidence reduction ${evidence.version} is already published without the change`);
+  assert.equal(cli.dependencies['@dharma-ai-labs/agent-fabric-evidence-reduction'], evidence.version);
+  assert.equal(lock.packages['packages/evidence-reduction'].version, evidence.version);
+  assert.equal(lock.packages['packages/cli'].dependencies['@dharma-ai-labs/agent-fabric-evidence-reduction'], evidence.version);
+});

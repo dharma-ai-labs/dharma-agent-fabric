@@ -295,6 +295,28 @@ test('bootstrap identifies unavailable retention without weakening other capture
   });
 });
 
+test('a used-up daily upload limit defers first learning and lets setup finish', async () => {
+  const limited = await synchronizeBootstrapEvidence(async () => {
+    throw new AgentFabricRequestError({ error: { code: 'content_daily_limit_exceeded',
+      message: 'Content synchronization reached its daily organization limit.' } }, 429, false);
+  });
+  assert.deepEqual(limited, {
+    state: 'deferred_daily_limit',
+    captured: null,
+    synced: null,
+    reason: 'daily_limit',
+    errorCode: 'content_daily_limit_exceeded',
+    detail: 'The organization used its upload allowance for today. The queued sessions are sent by the relay after 00:00 UTC.',
+  });
+  assert.doesNotThrow(() => requireCompletedBootstrapEvidence(limited, 3));
+  // Any other throttling answer still stops the first synchronization.
+  const throttled = await synchronizeBootstrapEvidence(async () => {
+    throw new AgentFabricRequestError({ error: { code: 'rate_limited', message: 'Too many requests.' } }, 429, false);
+  });
+  assert.equal(throttled.state, 'deferred');
+  assert.throws(() => requireCompletedBootstrapEvidence(throttled, 3), /capture_unavailable:rate_limited/);
+});
+
 test('bootstrap records successful evidence synchronization', async () => {
   const result = await synchronizeBootstrapEvidence(async () => ({ captured: 2, synced: 2 }));
   assert.deepEqual(result, { state: 'synchronized', captured: 2, synced: 2 });
@@ -1645,6 +1667,13 @@ test('daily content disclosure ledger is durable, bounded, and idempotent by cap
     await reserveDailyContentUpload(first, policy, secureStore);
     await reserveDailyContentUpload(first, policy, secureStore);
     await assert.rejects(() => reserveDailyContentUpload(second, policy, secureStore), /daily content upload limit/i);
+    // Setup treats this device's own count of the daily limit like the server's answer.
+    const local = await synchronizeBootstrapEvidence(async () => {
+      await reserveDailyContentUpload(second, policy, secureStore);
+      return { captured: 1, synced: 1 };
+    });
+    assert.equal(local.state, 'deferred_daily_limit');
+    assert.equal(local.errorCode, 'content_daily_limit_exceeded');
     await releaseDailyContentUpload(first, policy, secureStore);
     await reserveDailyContentUpload(second, policy, secureStore);
   } finally {
@@ -2098,6 +2127,16 @@ test('a definitive capsule contract rejection retires that revision after checki
   assert.equal((await drain()).count, 0);
   assert.deepEqual(discarded.at(-1), { trajectoryId: rejected.trajectoryId, revision: 2,
     reason: 'server_contract_rejected:automatic_capsule_content_forbidden' });
+  assert.equal(pending.length, 0);
+
+  // A task session that waited in the queue is refused once its skill was replaced. The later capsule still syncs.
+  pending.push(rejected, later);
+  rejection = () => new AgentFabricRequestError({ error: { code: 'skill_attribution_invalid',
+    message: 'the installation changed' } }, 409, true);
+  assert.equal((await drain()).count, 1);
+  assert.deepEqual(discarded.at(-1), { trajectoryId: rejected.trajectoryId, revision: 2,
+    reason: 'server_contract_rejected:skill_attribution_invalid' });
+  assert.deepEqual(synced, [later.trajectoryId, rejected.trajectoryId, later.trajectoryId]);
   assert.equal(pending.length, 0);
 });
 

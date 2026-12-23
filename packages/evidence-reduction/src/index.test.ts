@@ -3,7 +3,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import test from 'node:test';
 import { canonicalize, signCanonicalObject } from '@dharma-ai-labs/agent-fabric-contracts';
 import { verifyServerAuthorizedPolicy, type OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
-import { buildTrajectoryCapsule, containsDisallowedLocalPath, excludePathMatcher, excludedValueDigests, redactValue, referencesExcludedPath, trajectoryCapsuleHash } from './index.js';
+import { buildTrajectoryCapsule, containsDisallowedLocalPath, excludePathMatcher, excludedValueDigests, redactValue, referencesExcludedPath, sessionSkillVersions, trajectoryCapsuleHash } from './index.js';
 
 const policy: OrganizationPolicy = {
   schema: 'dharma.organization-policy/v1', organizationId: 'org_test', revision: 'rev_1',
@@ -153,6 +153,81 @@ test('reduced trajectory events retain only the active skill bundle UUID as prov
       coverage: 'observed', startedAt: '2026-08-16T01:00:00.000Z', endedAt: '2026-08-16T01:00:01.000Z', records: [],
     },
   }), /bundle ID must be a UUID/);
+});
+
+test('a capsule names the signed skill bundle versions the device attested, inside its hash, with an explicit state', () => {
+  const session = {
+    provider: 'claude' as const, sessionId: 'session_skill_versions', sourcePath: '/private/session.jsonl', workspace: '/repo',
+    coverage: 'observed' as const, startedAt: '2026-12-21T01:00:00.000Z', endedAt: '2026-12-21T01:00:01.000Z',
+    records: [{ native: { type: 'agent_message', text: 'private' }, sourcePath: '/private/session.jsonl', line: 1, workspace: '/repo', timestamp: '2026-12-21T01:00:01.000Z', kind: 'agent_message' }],
+  };
+  const base = { organizationId: 'org_test', deviceId: 'device_test', workspaceId: 'workspace_test', policy,
+    rawContentId: `sha256:${'8'.repeat(64)}`, rawBytes: 100, session };
+  const project = { bundleId: '99999999-9999-4999-8999-999999999999', version: '3.1.0', hash: `sha256:${'b'.repeat(64)}`, scope: 'project' as const };
+  const organization = { bundleId: '77777777-7777-4777-8777-777777777777', version: '12', hash: `sha256:${'c'.repeat(64)}`, scope: 'organization' as const };
+  const capsule = buildTrajectoryCapsule({ ...base, skillVersionsState: 'observed', skillVersions: [project, organization] });
+  assert.equal(capsule.skillVersionsState, 'observed');
+  assert.deepEqual(capsule.skillVersions, [organization, project], 'entries are kept in bundle id order');
+  assert.equal(capsule.capsuleHash, trajectoryCapsuleHash(capsule));
+  assert.equal(capsule.events[0]?.skillBundleId, null, 'reported versions are not candidate-evidence attribution');
+  const rolledBack = buildTrajectoryCapsule({ ...base, skillVersionsState: 'observed',
+    skillVersions: [organization, { ...project, version: '3.0.0', hash: `sha256:${'d'.repeat(64)}` }] });
+  assert.notEqual(rolledBack.capsuleHash, capsule.capsuleHash, 'a different version is a different record');
+
+  const none = buildTrajectoryCapsule({ ...base, skillVersionsState: 'none_installed' });
+  assert.equal(none.skillVersionsState, 'none_installed');
+  assert.deepEqual(none.skillVersions, [], 'none installed is recorded as an empty list');
+  // The other states a checking path writes say why there is no list.
+  for (const state of ['activated_after_start', 'unverified'] as const) {
+    const unknown = buildTrajectoryCapsule({ ...base, skillVersionsState: state });
+    assert.equal(unknown.skillVersionsState, state);
+    assert.equal('skillVersions' in unknown, false);
+  }
+  // A path that does not check writes neither key, so its capsules stay what today's platform accepts.
+  const unchecked = buildTrajectoryCapsule(base);
+  assert.equal('skillVersionsState' in unchecked, false);
+  assert.equal('skillVersions' in unchecked, false);
+
+  for (const invalid of [
+    { skillVersionsState: 'observed', skillVersions: [{ ...project, bundleId: 'not-a-uuid' }] },
+    { skillVersionsState: 'observed', skillVersions: [{ ...project, hash: 'md5:abc' }] },
+    { skillVersionsState: 'observed', skillVersions: [{ ...project, scope: 'global' }] },
+    { skillVersionsState: 'observed', skillVersions: [{ ...project, version: '' }] },
+    { skillVersionsState: 'observed', skillVersions: [{ ...project, extra: true }] },
+    { skillVersionsState: 'observed', skillVersions: [project, { ...project, version: '9' }] },
+    { skillVersionsState: 'observed', skillVersions: Array.from({ length: 17 }, (_, index) => ({ ...project, bundleId: `99999999-9999-4999-8999-${String(index).padStart(12, '0')}` })) },
+    { skillVersionsState: 'observed', skillVersions: [] },
+    { skillVersionsState: 'observed' },
+    { skillVersionsState: 'none_installed', skillVersions: [project] },
+    { skillVersionsState: 'activated_after_start', skillVersions: [project] },
+    { skillVersionsState: 'unsupported_path' },
+    { skillVersionsState: 'unsupported_path', skillVersions: [] },
+    { skillVersions: [project] },
+    { skillVersionsState: 'guessed' },
+  ]) {
+    assert.throws(() => buildTrajectoryCapsule({ ...base, ...invalid } as never), /Session skill versions are invalid/);
+  }
+  assert.deepEqual(sessionSkillVersions([project]), [project]);
+  assert.throws(() => sessionSkillVersions({}), /Session skill versions are invalid/);
+});
+
+test('a capsule from a path that does not check skill versions carries no skill keys', () => {
+  const session = {
+    provider: 'claude' as const, sessionId: 'session_unchecked', sourcePath: '/private/session.jsonl', workspace: '/repo',
+    coverage: 'observed' as const, startedAt: '2026-12-21T01:00:00.000Z', endedAt: '2026-12-21T01:00:01.000Z',
+    records: [{ native: { type: 'agent_message', text: 'private' }, sourcePath: '/private/session.jsonl', line: 1, workspace: '/repo', timestamp: '2026-12-21T01:00:01.000Z', kind: 'agent_message' }],
+  };
+  for (const captureProvenance of [
+    undefined,
+    { sourceClass: 'explicit_import' as const, collectedAt: '2026-12-21T01:00:02.000Z', taskReceiptHash: null },
+  ]) {
+    const capsule = buildTrajectoryCapsule({ organizationId: 'org_test', deviceId: 'device_test', workspaceId: 'workspace_test', policy,
+      rawContentId: `sha256:${'8'.repeat(64)}`, rawBytes: 100, session, ...(captureProvenance ? { captureProvenance } : {}) });
+    const keys = Object.keys(capsule);
+    assert.equal(keys.includes('skillVersionsState'), false);
+    assert.equal(keys.includes('skillVersions'), false);
+    assert.equal(capsule.capsuleHash, trajectoryCapsuleHash(capsule));
+  }
 });
 
 test('signed task evidence remains pinned when an authorized task finishes after bundle expiry', () => {
