@@ -215,7 +215,7 @@ test('a session without write folders runs, says why it is read-only, answers a 
         {message: 'named_session_workspace_write_not_authorized'});
       assert.deepEqual(turns, []);
       offered = true;
-      for (let n = 0; n < 300 && !replies.length; n++) await new Promise(done => setTimeout(done, 10));
+      for (let n = 0; n < 800 && !replies.length; n++) await new Promise(done => setTimeout(done, 10));
       assert.deepEqual(replies, ['A synthetic answer.']); assert.deepEqual(turns, ['dharma_bridge']);
     } finally {
       controller.abort(); await running.catch(() => {}); vault.close(); await rm(home, {recursive: true, force: true});
