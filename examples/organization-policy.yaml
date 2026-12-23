@@ -16,6 +16,7 @@ evidence:
   pseudonymizeIdentity: true
 tasks:
   defaultNetwork: deny
+  # Not read in 0.2.x: tasks always use a local task branch, whatever is set here.
   defaultGit: task_branch
   allowedCommands:
     test:
@@ -31,10 +32,14 @@ tasks:
   requireLocalConfirmationFor: []
 skills:
   automaticInstall: true
+  # Not local limits in 0.2.x: Dharma's server decides the risk class and canary size.
+  # To stop skill installs in this workspace, set automaticInstall: false.
   automaticPromotionMaxRisk: R2
   canaryPercent: 10
 retention:
   rawLocalDays: 30
+  # Not read in 0.2.x.
   capsuleServerDays: 90
 budgets:
+  # Not read in 0.2.x.
   dailyAnalysisCents: 1000

@@ -135,7 +135,7 @@ The complete token is displayed once. Store it in the operating-system secret ma
 
 Prerequisites:
 
-- Node.js 22.20 or later;
+- Node.js 22.20.0 or later and below 25;
 - Git;
 - one supported provider installed and authenticated locally;
 - a clean source repository;
@@ -171,7 +171,7 @@ dharma repositories list --json
 dharma repositories status --repo ~/work/checkout-api --json
 ```
 
-For CI or coding-agent setup, repeat `--repo` or pass `--repository-key` for a repository without a Git remote. Absolute paths never become repository identity, and discovery never scans outside the approved roots.
+For CI or coding-agent setup, repeat `--repo` or pass `--repository-key` for a repository without a Git remote. Absolute paths never become repository identity, and discovery never scans outside the approved roots. If a root is not a Git repository, discovery checks only the folders directly inside it.
 
 For each selected repository, the CLI:
 
@@ -228,9 +228,9 @@ The default `local_analysis` mode performs deterministic self-analysis on the de
 - local evidence availability descriptors; skill activation is proven separately by signed installation receipts;
 - redaction, omission, policy revision, and capsule lineage receipts.
 
-It does not deliver prompt/response excerpts, instructions, tool arguments/results, source code, local paths, encrypted reasoning, or credentials. This metadata is enough for fleet coverage, operational triage, deterministic failure detection, clustering candidates, cost/latency aggregation where available, and selecting sessions for semantic review. It is the first pass, not the product endpoint. It is not enough to judge nuanced rationale or generate a trustworthy remediation by itself. A semantic evaluation must obtain the exact approved, redacted evidence spans it needs or return `insufficient_evidence`.
+The session capsule does not contain prompt/response excerpts, instructions, tool arguments/results, source code, local paths, encrypted reasoning, or credentials. Repository files are handled separately: connecting a repository uploads its text and code files, within size limits. The first authorization covers the whole repository; an administrator can then limit it to named paths and the standard skill folders. Files with a recognized secret are left out. The capsule metadata is enough for fleet coverage, operational triage, deterministic failure detection, clustering candidates, cost/latency aggregation where available, and selecting sessions for semantic review. It is the first pass, not the product endpoint. It is not enough to judge nuanced rationale or generate a trustworthy remediation by itself. A semantic evaluation must obtain the exact approved, redacted evidence spans it needs or return `insufficient_evidence`.
 
-The client policy contract supports `metadata_only`, `local_analysis`, or `customer_authorized_content`. An administrator may make content sync the organization default only after accepting the named content classes, size and daily limits, retention, and secondary-analysis use in a durable consent receipt. Authorized content is still locally secret-redacted, workspace-bound, previewable, capped, and auditable. Without that receipt, the CLI rejects the content mode. Production HQ must also enforce that receipt and its retention schedule; until that server gate is released, HQ rejects continuous content mode and semantic review uses explicit purpose-bound evidence requests.
+The client policy contract supports `metadata_only`, `local_analysis`, or `customer_authorized_content`. An administrator may make content sync the organization default only after accepting the named content classes, size and daily limits, retention, and secondary-analysis use in a durable consent receipt. Authorized content is still locally secret-redacted, workspace-bound, previewable, capped, and auditable. Without that receipt, the CLI rejects the content mode. HQ enforces that receipt, its retention period and its daily limit. Evidence requests for exact session spans also need an active content policy.
 
 Batch capture is deliberately bounded. Use `--maximum-sessions` after reviewing the preview counts, or pass a JSON `--session-ids-file` to select exact sessions.
 
@@ -262,9 +262,10 @@ Do not use `capture` or `capture-batch` and `capture-segments` for the same sess
 
 Use `claude`, `agy`, or `hermes` as the provider only after the capability report says the required lifecycle is available. Hermes requires project trust and an inference provider before live tasks can run. Provider evidence or skill-discovery support alone does not imply remote task execution or content-level activation support.
 
-Start the outbound relay:
+`repositories connect` already starts the relay in the background. Check it with `dharma status`. Portal setup also starts it each time you sign in; a manual connection does not. To run the relay in the foreground instead, stop the background relay first. After portal setup on macOS, run `dharma relay autostart disable` before these commands, because macOS starts the relay again when it stops.
 
 ```bash
+dharma relay stop
 dharma relay start --policy .dharma/approved-policy.json
 ```
 
@@ -544,9 +545,9 @@ Skill smoke checks are operator commands and are outside the sandbox.
 
 ## 10. Security, privacy, and offboarding
 
-- complete raw local evidence remains in the encrypted local vault unless an organization administrator explicitly authorizes bounded content sync;
+- captured raw evidence stays in the encrypted local vault, for 30 days by default. Its content leaves the device only when an organization administrator authorizes bounded content sync;
 - deterministic local analysis is the recommended initial automatic mode;
-- expanded evidence requires an explicit evidence request and audited approval;
+- expanded evidence requires an active content policy approved by an administrator, and a recorded evidence request from a member or token with `traces:read`. There is no separate approval for each request;
 - all server mutations require organization capability checks and idempotency keys;
 - task and A2A messages are structured and bounded, not arbitrary remote shell;
 - local and cloud provider credentials remain in their original boundary;

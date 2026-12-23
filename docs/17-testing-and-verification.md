@@ -79,9 +79,9 @@ For every provider:
 - provider process cancellation;
 - timeout;
 - acceptance failure;
-- commit and task branch only;
+- changes left uncommitted on a local task branch;
 - no default-branch merge;
-- branch push idempotency;
+- no push;
 - active Skill bundle pinned;
 - registered commands run only inside the operating-system sandbox: the
   bubblewrap argument list and environment are pure functions with snapshot
@@ -177,7 +177,7 @@ looked up; a unit test with a stubbed WSL2 host checks that nothing starts.
 - judge usage and cost receipt;
 - budget cap;
 - GitHub App repository boundary;
-- remediation producer cannot approve high-risk release;
+- R3 and R4 releases need an organization-admin approval;
 - rollout cohort selection;
 - rollback fanout;
 - MCP tool source permission enforcement.
@@ -198,7 +198,7 @@ Server request -> local policy -> exact span -> filtering -> upload -> disclosur
 
 ### E2E-4: local task
 
-Server task -> worktree -> Codex or Claude -> test -> commit -> task branch -> final evidence.
+Server task -> worktree -> Codex or Claude -> test -> uncommitted changes on a local task branch -> task receipt.
 
 ### E2E-5: A2A
 

@@ -2,9 +2,14 @@
 
 The public `dharma` CLI connects approved local coding-agent workspaces to the
 Dharma Agent Fabric control plane. It enrolls an outbound-only signed device,
-discovers provider capabilities, keeps full trajectories in an encrypted local
+discovers provider capabilities, keeps captured trajectories in an encrypted local
 vault, syncs policy-qualified evidence, executes bounded signed tasks, and
 installs signed Skill releases with receipts and rollback ancestry.
+
+Dharma does not protect ordinary Claude and Codex sessions. There, it does not
+ask for approval and does not stop a push, merge, deploy, release, message to
+people or production write. Its checks apply to tasks Dharma sends and to signed
+Skill releases.
 
 ## One prompt in the actual coding-agent session
 

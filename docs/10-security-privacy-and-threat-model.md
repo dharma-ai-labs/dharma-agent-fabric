@@ -49,7 +49,7 @@ An attacker steals device credentials or local vault access.
 
 A malicious or accidental Skill release reaches all agents.
 
-**Controls:** branch and release separation, exact commits, deterministic bundle, signatures, risk classification, no self-approval, canaries, activation smoke, rollback.
+**Controls:** branch and release separation, exact commits, deterministic bundle, signatures, risk classification, organization-admin approval for R3 and R4, canaries, activation smoke, rollback.
 
 ### T6. Judge leakage
 
@@ -256,9 +256,9 @@ The user can:
 
 - view pending capsule contents;
 - view redactions and omissions;
-- pause one workspace;
+- stop the relay for all workspaces with `dharma relay stop`. To keep it from starting again by itself, run `dharma relay autostart disable` first;
 - inspect installed Skills;
-- revoke the device;
+- revoke the device in the portal;
 - request local deletion when policy permits.
 
 There is no local confirmation step in 0.2.x. `tasks.requireLocalConfirmationFor` is reserved and not enforced, and Fabric does not guard push, merge or deploy in a Claude or Codex session that Fabric did not dispatch.
