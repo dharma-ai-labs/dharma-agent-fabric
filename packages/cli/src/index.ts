@@ -10553,16 +10553,13 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
   let evidenceResponsesCompleted = 0;
   let trajectorySyncsCompleted = 0;
   let nextPolicyRefreshAt = 0;
+  const pollReceiptMs = 30_000;
   let lastPollReceiptAt = 0;
   let evidencePolicyFresh = false;
   let nextEvidenceSyncAt = 0;
   // Evidence requests are rare and stay open for minutes; an empty answer is asked again after this time.
   const idleEvidencePollMs = 60_000;
   let nextEvidencePollAt = 0;
-  // Only a failed task poll restarts this loop with a new device session, so each loop still polls this often,
-  // and on every pass while its own policy refresh fails.
-  const ownTaskPollMs = 120_000;
-  let ownTaskPollAt = -Infinity;
   const repositorySourceWatcher = new RepositorySourceWatcher();
   const blockedRepositorySourceRetry = new BlockedRepositorySourceRetry();
   let repositorySourceBaselineAvailable = true;
@@ -10879,18 +10876,20 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
       let taskPolled = false;
       const result = await withRepositoryRelayStage('task_poll', () => serialized(async () => {
         if (stopping) return { taskId: null };
+        // Another loop's empty poll answers for this one too, except when this workspace's own poll receipt is due:
+        // setup and status read its age. A loop whose own policy refresh fails also polls itself, because only a
+        // failed task poll restarts it with a new device session.
         const empty = pace.emptyTaskPoll;
         if (empty && empty.workspaceId !== canonicalWorkspace.workspaceId && performance.now() - empty.at < pollMs
-          && evidencePolicyFresh && performance.now() - ownTaskPollAt < ownTaskPollMs) return { taskId: null };
+          && evidencePolicyFresh && Date.now() - lastPollReceiptAt < pollReceiptMs) return { taskId: null };
         taskPolled = true;
-        ownTaskPollAt = performance.now();
         try {
           const outcome = await executeOneTask(fabric, leaseSeconds, undefined, () => { pace.taskRunning = true; });
           pace.emptyTaskPoll = outcome.taskId ? null : { at: performance.now(), workspaceId: canonicalWorkspace.workspaceId };
           return outcome;
         } finally { pace.taskRunning = false; }
       }));
-      if (taskPolled && !stopping && Date.now() - lastPollReceiptAt >= 30_000) {
+      if (taskPolled && !stopping && Date.now() - lastPollReceiptAt >= pollReceiptMs) {
         const observation = {
           at: new Date().toISOString(), workspaceId: canonicalWorkspace.workspaceId, version: VERSION, pid: process.pid,
         };
