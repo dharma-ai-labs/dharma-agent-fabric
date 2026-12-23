@@ -2126,9 +2126,10 @@ function bootstrapEvidenceErrorCode(error: unknown): string {
     && /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/.test(value)) || 'evidence_capture_failed';
 }
 
-// HQ's capsule validator codes. A definitive one means the server will never accept this exact capsule.
+// A definitive answer with one of these codes means HQ will never accept this exact capsule. HQ checks the skill of a
+// task session against the installation at upload time, so a session that waited is refused once its skill changed.
 const CAPSULE_CONTRACT_REJECTION_CODES: ReadonlySet<string> = new Set([
-  'invalid_trajectory_capsule', 'automatic_capsule_content_forbidden',
+  'invalid_trajectory_capsule', 'automatic_capsule_content_forbidden', 'skill_attribution_invalid',
 ]);
 
 function definitiveCapsuleContractRejection(error: unknown): string | null {
@@ -8604,11 +8605,11 @@ async function finalizeRecoveredSignedTaskTrajectories(
         },
       });
     } catch (error) {
-      // The capsule is already in the upload queue, which the relay sends when the allowance is new. Throwing here
-      // would stop every workspace loop that starts on this device until then.
-      if (!isDailyContentLimit(error)) throw error;
-      trajectory = { ok: false, status: 'queued', reason: DAILY_CONTENT_LIMIT_CODE,
-        trajectoryId: capsule.trajectoryId, revision: capsule.revision };
+      // The capsule is already in the upload queue. The relay sends it when the allowance is new, or retires it when
+      // HQ refuses it for good. Throwing here would stop every workspace loop that starts on this device.
+      const reason = isDailyContentLimit(error) ? DAILY_CONTENT_LIMIT_CODE : definitiveCapsuleContractRejection(error);
+      if (!reason) throw error;
+      trajectory = { ok: false, status: 'queued', reason, trajectoryId: capsule.trajectoryId, revision: capsule.revision };
     }
     await fabric.acknowledgeRecoveredTaskCompletion(completion.taskId, completion.receiptHash);
     const cleanupVault = await openBootstrapVault({
@@ -10841,15 +10842,15 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
         } catch { repositorySourceFailures += 1; }
       }
       let evidenceRequestId: string | undefined;
-      if (canonicalWorkspace.accessMode !== 'knowledge_only' && evidencePolicyFresh && !stopping
-        && Date.now() >= nextEvidenceSyncAt) {
+      if (evidencePolicyFresh && !stopping && Date.now() >= nextEvidenceSyncAt) {
         // A failed evidence pass is logged and retried after a back-off; the task poll below still runs.
         const isolated = await isolateRelayEvidenceStage(() => withRepositoryRelayStage('evidence_sync', async () => {
           const synced = await withRepositoryRelayStage('pending_capsule_sync', () =>
             deferUnavailableRelayRetention(() => syncPendingRetentionCapsules(
               vault, fabric, policy, canonicalWorkspace.workspaceId)));
           if (synced.state === 'deferred') return synced;
-          if (performance.now() < nextEvidencePollAt) {
+          // A knowledge-only workspace answers no evidence requests, but its own tasks can leave sessions in the queue.
+          if (canonicalWorkspace.accessMode === 'knowledge_only' || performance.now() < nextEvidencePollAt) {
             return { state: 'completed' as const, value: { synced: synced.value, evidenceRequestId: undefined } };
           }
           const evidence = await withRepositoryRelayStage('evidence_request', () =>
