@@ -10864,8 +10864,12 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
             deferUnavailableRelayRetention(() => syncPendingRetentionCapsules(
               vault, fabric, policy, canonicalWorkspace.workspaceId)));
           if (synced.state === 'deferred') return synced;
+<<<<<<< HEAD
           // A knowledge-only workspace answers no evidence requests, but its own tasks can leave sessions in the queue.
           if (canonicalWorkspace.accessMode === 'knowledge_only' || performance.now() < nextEvidencePollAt) {
+=======
+          if (performance.now() < nextEvidencePollAt) {
+>>>>>>> origin/release/cli-0.2.x
             return { state: 'completed' as const, value: { synced: synced.value, evidenceRequestId: undefined } };
           }
           const evidence = await withRepositoryRelayStage('evidence_request', () =>
