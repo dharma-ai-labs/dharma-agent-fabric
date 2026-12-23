@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {delimiter, join} from 'node:path';
 import test from 'node:test';
 
 type Result = {code: number | null; stdout: string; stderr: string; timedOut?: boolean};
@@ -28,12 +29,33 @@ test('a Codex sandbox that starts needs no fix and is started once with the give
   assert.deepEqual(codex.calls, [['codex', ['sandbox', '--', '/bin/true'], undefined, env]]);
 });
 
+test('the sandbox is started with the environment setup starts Codex with, so the same codex is found', async () => {
+  // Codex runs setup in a login shell. Debian resets PATH there, so a codex under ~/.npm-global is found only through its package root.
+  const prefix = join('/home/synthetic', '.npm-global'), before = {...process.env};
+  const codex = answers({});
+  try {
+    process.env.CODEX_MANAGED_PACKAGE_ROOT = join(prefix, 'lib', 'node_modules', '@openai', 'codex');
+    process.env.SYNTHETIC_CALLER_VALUE = 'not-for-the-provider';
+    const {codexSetupSandboxFix} = await load();
+    assert.equal(await codexSetupSandboxFix({run: codex.run, readSetting: restricted}), null);
+  } finally {
+    for (const name of ['CODEX_MANAGED_PACKAGE_ROOT', 'SYNTHETIC_CALLER_VALUE']) {
+      if (before[name] === undefined) delete process.env[name]; else process.env[name] = before[name];
+    }
+  }
+  const used = codex.calls[0]?.[3] as NodeJS.ProcessEnv;
+  assert.ok((used.PATH ?? used.Path ?? '').split(delimiter).includes(join(prefix, 'bin')), 'the npm bin directory of Codex is on PATH');
+  assert.equal(used.SYNTHETIC_CALLER_VALUE, undefined);
+});
+
 test('a host that blocks the Codex sandbox gets the AppArmor fix when AppArmor restricts user namespaces', async () => {
   const {codexSetupSandboxFix} = await load();
   for (const stderr of refusals) {
     const fix = await codexSetupSandboxFix({run: answers({code: 1, stderr}).run, env, readSetting: restricted});
     assert.match(fix ?? '', /Codex cannot start its sandbox/); assert.match(fix ?? '', /apt-get install bubblewrap/);
-    assert.match(fix ?? '', /\/etc\/apparmor\.d\/bwrap-dharma/); assert.match(fix ?? '', /codex sandbox -- \/bin\/true/);
+    // Some releases bring their own profile for bubblewrap, so the package alone can be enough.
+    assert.ok(fix?.includes('bubblewrap), then run `codex sandbox -- /bin/true`. If it still prints an error: AppArmor restricts'), fix ?? '');
+    assert.match(fix ?? '', /\/etc\/apparmor\.d\/bwrap-dharma/);
     assert.doesNotMatch(fix ?? '', /RTM_NEWADDR|ENOSPC|uid map/, 'the tool output is not repeated');
   }
 });
