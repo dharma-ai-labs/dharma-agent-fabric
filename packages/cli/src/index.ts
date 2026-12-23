@@ -185,6 +185,7 @@ import {openCodexSetupOwnedConnection} from './codexSetupOwnedConnection.js';
 import {captureCodexSetupUserPrompt, captureCodexSetupPromptBinding, type CodexSetupPromptBinding} from './codexSetupUserPrompt.js';
 import {requestCodexSetupHostPreparation} from './codexSetupPortalPreparation.js';
 import {preflightCodexSetupSecureStore} from './codexSetupSecureStore.js';
+import {codexSetupSandboxFix} from './codexSetupSandbox.js';
 import {readCodexSetupPublicStdin} from './codexSetupPublicStdin.js';
 import {reserveCodexSetupLaunch} from './codexSetupLaunchReservation.js';
 export {startCodexSetupNativeHost} from './codexSetupNativeHost.js';
@@ -3654,6 +3655,11 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
     if (hostChecks && await systemdUserBusSecureStoreUnavailable({home: dharmaHome()})) {
       return {ok: false, stage: 'setup_secure_store_unavailable', code: 'setup_secure_store_unavailable',
         effects: false, fix: unitBusStoreFix};
+    }
+    const sandboxFix = hostChecks ? await codexSetupSandboxFix() : null;
+    if (sandboxFix) {
+      return {ok: false, stage: 'setup_codex_sandbox_unavailable', code: 'setup_codex_sandbox_unavailable',
+        effects: false, fix: sandboxFix};
     }
     // The owned session makes these startup checks too, but only after the prompt, a reservation and a model turn are
     // spent. A device enrolled elsewhere keeps the connection check that comes before them.
