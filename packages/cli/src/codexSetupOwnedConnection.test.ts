@@ -22,13 +22,24 @@ async function declaration(file: string, name: string, dependencies: Record<stri
     {}, ...Object.values(dependencies)) as (input: Record<string, unknown>) => Promise<any>;
 }
 
+// Absent before its implementation; the functions under test then still run without it.
+const mcpHelper = './codexUserMcpServers.js';
+const {openCodexWithoutUserMcpServers} = await import(mcpHelper).catch(() => ({})) as Record<string, unknown>;
+
 async function connectionFixture() {
   const signal = new AbortController(); let allowed = true, account = 'synthetic@example.test';
   let launches = 0, closes = 0, profileFails = false, filesystemFails = false;
   let sessionBus: string | undefined;
   let launch: any, filesystem: any;
+  let servers: Record<string, Record<string, unknown>> = {}, onConfigRead = () => {};
   const transport = {signal: new AbortController().signal,
     async request(method: string, params: unknown) {
+      if (method === 'config/read') {
+        assert.deepEqual(params, {includeLayers: false, cwd: resolve('synthetic-source')}); onConfigRead();
+        const override = launch.argv.find((item: string) => item.startsWith('mcp_servers=')) ?? '';
+        return {config: {mcp_servers: Object.fromEntries(Object.entries(servers).map(([name, server]) => [name,
+          override.includes(`${JSON.stringify(name)}={enabled=false`) ? {...server, enabled: false} : server]))}};
+      }
       assert.equal(method, 'account/read'); assert.deepEqual(params, {refreshToken: false});
       return {account: {type: 'chatgpt', email: account}};
     }, async close() {closes++;}};
@@ -42,6 +53,7 @@ async function connectionFixture() {
       return {peer: 'synthetic-readonly-profile', additionalFilesystemRules: {synthetic: 'deny'}, providerExecutable: '/synthetic/verified-provider/codex',
         environment: {PATH: '/synthetic/verified-node/bin:/synthetic/public/bin', CODEX_HOME: resolve('synthetic-provider-private')}};
     },
+    openCodexWithoutUserMcpServers,
     openCodexAppServerTransport: async (input: unknown) => {launch = input; launches++; return transport;},
     verifyCodexSetupReadOnlyProfile: async (_transport: unknown, _workspace: string, scope: any) => {
       assert.equal(_transport, transport); await scope.step(async () => {if (profileFails) throw new Error('private vendor exception');});
@@ -50,6 +62,7 @@ async function connectionFixture() {
   const input = {workspace: resolve('synthetic-source'), deviceHome: resolve('synthetic-device-private'),
     expectedAccountEmail: 'synthetic@example.test', signal: signal.signal, current: async () => allowed};
   return {open, input, signal, transport, setAllowed(value: boolean) {allowed = value;},
+    setServers(value: typeof servers) {servers = value;}, onConfigRead(value: () => void) {onConfigRead = value;},
     setAccount(value: string) {account = value;}, setSessionBus(value: string) {sessionBus = value;}, failProfile() {profileFails = true;}, failFilesystem() {filesystemFails = true;},
     get counts() {return {launches, closes};}, get launch() {return launch;}, get filesystem() {return filesystem;}};
 }
@@ -69,6 +82,20 @@ test('owning connection uses fixed official readonly launch and denies private r
   assert.equal(await connection.current(), true);
   f.setAccount('foreign@example.test'); assert.equal(await connection.current(), false);
   await connection.close(); await connection.close(); assert.equal(f.counts.closes, 1);
+});
+test('owning connection starts Codex without the MCP servers of the user', async () => {
+  const f = await connectionFixture(); f.setServers({mail: {command: 'synthetic', enabled: true}});
+  const connection = await f.open(f.input);
+  assert.deepEqual(f.counts, {launches: 2, closes: 1});
+  assert.deepEqual(f.launch.argv.slice(-3), ['-c', 'mcp_servers={"mail"={enabled=false,command="disabled"}}', 'app-server']);
+  assert.ok(f.launch.argv.includes('permissions.dharma_bridge.network={enabled=false}'));
+  await connection.close(); assert.equal(f.counts.closes, 2);
+});
+test('owning connection does not start Codex again after its scope was withdrawn', async () => {
+  const f = await connectionFixture(); f.setServers({mail: {command: 'synthetic', enabled: true}});
+  f.onConfigRead(() => f.setAllowed(false));
+  await assert.rejects(f.open(f.input), /codex_setup_host_scope_unavailable/);
+  assert.deepEqual(f.counts, {launches: 1, closes: 1});
 });
 test('owning connection denies the session bus socket path, not its address parameters', async () => {
   const f = await connectionFixture(); f.setSessionBus(`unix:path=/run/user/1000/bus,guid=${'0123456789abcdef'.repeat(2)}`);

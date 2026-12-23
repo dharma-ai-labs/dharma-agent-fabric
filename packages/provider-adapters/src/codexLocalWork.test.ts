@@ -3,7 +3,8 @@ import test from 'node:test';
 import { resolve } from 'node:path';
 import { runCodexLocalWork, type CodexAppServerTransport, type CodexToolHandler, type CodexToolResult, type CodexLocalWorkCapture } from './codexAppServerSession.js';
 
-function fixture(expanded = false, usage: unknown = null, filesystemRules: Record<string, string> = {}) {
+function fixture(expanded = false, usage: unknown = null, filesystemRules: Record<string, string> = {},
+  mcpServers?: Record<string, unknown>) {
   const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
   const listeners = new Set<(value: unknown) => void>();
   const workspaceRoot = resolve('/tmp/dharma-local-work');
@@ -12,7 +13,7 @@ function fixture(expanded = false, usage: unknown = null, filesystemRules: Recor
     async request(method, params) {
       calls.push({ method, params });
       if (method === 'permissionProfile/list') return { data: [{ id: 'dharma_work', allowed: true }] };
-      if (method === 'config/read') return { config: { permissions: { dharma_work: {
+      if (method === 'config/read') return { config: { ...(mcpServers ? { mcp_servers: mcpServers } : {}), permissions: { dharma_work: {
         filesystem: { ':minimal': 'read', ...filesystemRules, ':workspace_roots': { '.': 'write', ...(expanded ? { '..': 'write' } : {}) } },
         network: { enabled: false },
       } } } };
@@ -63,6 +64,17 @@ test('local work verifies exact prepared rules before reserving or starting', { 
     assert.equal(reserved, false);
     assert.equal(f.calls.some(call => call.method === 'thread/read' || call.method === 'turn/start'), false);
   }
+});
+
+test('local work refuses an enabled MCP server of the user before reserving or starting', { skip: process.platform !== 'linux' }, async () => {
+  const f = fixture(false, null, {}, { mail: { command: 'synthetic', enabled: true } });
+  let reserved = false;
+  f.budget.reserve = async () => { reserved = true; return true; };
+  await assert.rejects(runCodexLocalWork(f), /codex_session_mcp_servers_active/);
+  assert.equal(reserved, false);
+  assert.equal(f.calls.some(call => call.method.startsWith('thread/') || call.method === 'turn/start'), false);
+  const result = await runCodexLocalWork(fixture(false, null, {}, { mail: { command: 'disabled', enabled: false } }));
+  assert.equal(result.answer, 'Tests passed.');
 });
 
 test('local work delivers turn-scoped native evidence only to the private sink', { skip: process.platform !== 'linux' }, async () => {
