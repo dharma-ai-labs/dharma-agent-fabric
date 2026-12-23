@@ -166,6 +166,7 @@ import { readCodexPublicContext } from '@dharma-ai-labs/agent-fabric-provider-ad
 import { createNamedSessionTrust, isNamedSessionOwnerReceipt, isNamedSessionReconnectReceipt, renewNamedSessionLifetime } from './namedSessionTrust.js';
 import { startNamedCodexThread } from './namedCodexThread.js';
 import {observeNamedCodexSkill, parseNamedCodexSkillObservation} from './namedCodexSkillDiscovery.js';
+import { openCodexWithoutUserMcpServers } from './codexUserMcpServers.js';
 import { namedCodexEnvironment } from './namedCodexEnvironment.js';
 import { namedCodexNodeOutputArguments } from './namedCodexNodeOutput.js';
 import { namedCodexFilesystem } from './namedCodexFilesystem.js';
@@ -6411,7 +6412,7 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
     if (!ownerConfirmed) {
       throw new Error('named_session_registration_invalid');
     }
-    transport = await openCodexAppServerTransport({ command: filesystem.providerExecutable, cwd: item.path,
+    transport = await openCodexWithoutUserMcpServers(item.path, withoutMcp => openCodexAppServerTransport({ command: filesystem.providerExecutable, cwd: item.path,
       environment: filesystem.environment, experimentalApi: true, toolCallTimeoutMs: 60_000,
       argv: [...namedCodexNodeOutputArguments(), '-c', 'allow_login_shell=false', '-c', 'default_permissions="dharma_bridge"',
         // The permission profiles limit shell commands only; connectors, plugins and web search run outside them.
@@ -6419,7 +6420,7 @@ async function namedSessionCommand(action: string, flags: Map<string, string | b
         '-c', `permissions.dharma_bridge.filesystem=${filesystem.peer}`,
         '-c', 'permissions.dharma_bridge.network={enabled=false}',
         '-c', `permissions.dharma_work.filesystem=${filesystem.work}`,
-        '-c', 'permissions.dharma_work.network={enabled=false}', 'app-server'] });
+        '-c', 'permissions.dharma_work.network={enabled=false}', ...withoutMcp, 'app-server'] }));
     return transport;
     });
     startupPhase = 'account';

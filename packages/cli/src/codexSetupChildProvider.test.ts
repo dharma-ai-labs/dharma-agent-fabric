@@ -56,6 +56,7 @@ async function fixture(t: {after(fn: () => Promise<void>): void}) {
     dharmaHome: () => resolve(root, 'dharma'), homedir: () => resolve(root, 'home'),
     namedCodexFilesystem: async () => ({peer: 'synthetic-peer', work: 'synthetic-work',
       providerExecutable: '/synthetic/verified-provider/codex', environment: {PATH: '/synthetic/verified-node/bin:/synthetic/provider/bin'}}),
+    openCodexWithoutUserMcpServers: (_workspace: string, open: (withoutMcp: string[]) => unknown) => open([]),
     openCodexAppServerTransport: async (options: {argv: string[]; environment: NodeJS.ProcessEnv; command: string}) => {
       assert.equal(options.command, '/synthetic/verified-provider/codex');
       assert.equal(options.environment.PATH, '/synthetic/verified-node/bin:/synthetic/provider/bin');

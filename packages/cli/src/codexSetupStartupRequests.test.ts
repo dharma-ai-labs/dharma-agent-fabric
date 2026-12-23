@@ -148,6 +148,7 @@ async function childStartup(t: Cleanup, f: Fixture, server: Server, options: {af
     namedSessionWriteRoots, namedCodexEnvironment: () => ({}), namedCodexNodeOutputArguments, namedSessionStartupPhaseError, homedir: () => f.root,
     namedCodexFilesystem: async () => {effect('filesystem'); return {peer: 'synthetic-peer', work: 'synthetic-work',
       providerExecutable: '/synthetic/codex', environment: {}};},
+    openCodexWithoutUserMcpServers: (_workspace: string, open: (withoutMcp: string[]) => unknown) => open([]),
     openCodexAppServerTransport: async () => {effect('transport'); return {request: async () => {
       effect('account-read'); return {account: {type: 'synthetic'}};
     }};}, boundedInteger: (_raw: unknown, fallback: number) => fallback, randomUUID: () => uuid(40), UUID_PATTERN: /^[0-9a-f-]{36}$/,
