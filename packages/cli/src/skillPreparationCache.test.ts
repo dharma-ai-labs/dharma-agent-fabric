@@ -527,7 +527,8 @@ test('actual relay workspace asks for tasks itself while its own policy refresh 
       },
       executeOneTask: async () => { tasks.push(relay.elapsed()); return {}; },
     }));
-    assert.deepEqual(tasks, [0, 30_000, ...Array.from({ length: 20 }, (_, pass) => 60_000 + pass * 3_000)]);
+    // The refresh works again at 120,000. The receipt from 90,000 is due in that pass, and the later passes share again.
+    assert.deepEqual(tasks, [0, 30_000, ...Array.from({ length: 21 }, (_, pass) => 60_000 + pass * 3_000)]);
   } finally { await rm(f.home, { recursive: true, force: true }); }
 });
 
