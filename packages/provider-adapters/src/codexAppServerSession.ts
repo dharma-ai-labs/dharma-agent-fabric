@@ -80,7 +80,11 @@ async function assertRestrictedProfile(transport: CodexAppServerTransport, works
       try { const profile = object(item); return profile.id === name && profile.allowed === true; }
       catch { return false; }
     })) throw new Error('codex_session_profile_unavailable');
-  const config = object(object(await transport.request('config/read', { includeLayers: false })).config);
+  const config = object(object(await transport.request('config/read', { includeLayers: false, cwd: workspaceRoot })).config);
+  // MCP servers run outside the permission profile. One that was enabled after this session started stops the turn here.
+  if (Object.values(object(config.mcp_servers ?? {})).some(server => object(server).enabled !== false)) {
+    throw new Error('codex_session_mcp_servers_active');
+  }
   const profile = object(object(config.permissions)[name]);
   const filesystem = object(profile.filesystem);
   const roots = object(filesystem[':workspace_roots']);
