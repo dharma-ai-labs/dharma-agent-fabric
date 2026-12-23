@@ -105,6 +105,15 @@ correlation, not execution authority; signed target/session, expiry, ownership
 and budget checks still apply. Actual read containment and customer journeys
 must be qualified separately from these policy tests.
 
+MCP servers from the user's or the repository's Codex configuration are switched
+off inside a named Codex session and the setup connection, because they run
+outside the session's permission profile. This includes the user's own local work
+turns there. No configuration file is changed: the user's own Codex window keeps
+its servers. If a managed Codex policy keeps a server on, the session refuses to
+start. A server that is enabled while a session runs stops that session before
+its next turn; the relay starts it again without the server. Without the relay,
+start the session again.
+
 ## Exact-work native audit
 
 ```bash

@@ -2,6 +2,7 @@ import {homedir} from 'node:os';
 import {resolve} from 'node:path';
 import {openCodexAppServerTransport} from '@dharma-ai-labs/agent-fabric-provider-adapters/experimental/codex-transport';
 import {verifyCodexSetupReadOnlyProfile} from '@dharma-ai-labs/agent-fabric-provider-adapters/experimental/codex-session';
+import {openCodexWithoutUserMcpServers} from './codexUserMcpServers.js';
 import {namedCodexEnvironment} from './namedCodexEnvironment.js';
 import {namedCodexFilesystem} from './namedCodexFilesystem.js';
 
@@ -34,13 +35,15 @@ export async function openCodexSetupOwnedConnection(input: {
   if (environment.DBUS_SESSION_BUS_ADDRESS) privateRoots.push(environment.DBUS_SESSION_BUS_ADDRESS.slice('unix:path='.length).split(',')[0]!);
   const filesystem = await namedCodexFilesystem({environment, workspace: input.workspace, privateRoots, codexHome,
     writeRoots: []});
-  await assert();
-  const transport = await openCodexAppServerTransport({command: filesystem.providerExecutable, cwd: input.workspace,
-    environment: filesystem.environment, experimentalApi: true, toolCallTimeoutMs: 60_000, setupApprovalTimeoutMs: 2_700_000,
-    argv: ['-c', 'allow_login_shell=false', '-c', 'apps._default.enabled=false',
-      '-c', 'features.apps=false', '-c', 'features.plugins=false', '-c', 'web_search="disabled"', '-c', 'default_permissions="dharma_bridge"',
-      '-c', `permissions.dharma_bridge.filesystem=${filesystem.peer}`,
-      '-c', 'permissions.dharma_bridge.network={enabled=false}', 'app-server']});
+  const transport = await openCodexWithoutUserMcpServers(input.workspace, async withoutMcp => {
+    await assert();
+    return openCodexAppServerTransport({command: filesystem.providerExecutable, cwd: input.workspace,
+      environment: filesystem.environment, experimentalApi: true, toolCallTimeoutMs: 60_000, setupApprovalTimeoutMs: 2_700_000,
+      argv: ['-c', 'allow_login_shell=false', '-c', 'apps._default.enabled=false',
+        '-c', 'features.apps=false', '-c', 'features.plugins=false', '-c', 'web_search="disabled"', '-c', 'default_permissions="dharma_bridge"',
+        '-c', `permissions.dharma_bridge.filesystem=${filesystem.peer}`,
+        '-c', 'permissions.dharma_bridge.network={enabled=false}', ...withoutMcp, 'app-server']});
+  });
   let closing: Promise<void> | undefined;
   const close = () => closing ??= transport.close();
   const abort = () => {void close().catch(() => {});};

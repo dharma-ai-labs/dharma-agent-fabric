@@ -46,7 +46,7 @@ function fixture(options: { active?: boolean; wrongResume?: boolean; failTurn?: 
   codex0179Defaults?: boolean; credentialsSet?: boolean; transparentTcpSet?: boolean;
   streamedFinal?: boolean; streamedForeignThread?: boolean; streamedForeignTurn?: boolean;
   streamedCommentary?: boolean; streamedConflict?: boolean;
-  filesystemRules?: Record<string, string> } = {}) {
+  filesystemRules?: Record<string, string>; mcpServers?: Record<string, unknown> } = {}) {
   const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
   const listeners = new Set<(event: unknown) => void>();
   const seen = new Set<string>();
@@ -56,7 +56,7 @@ function fixture(options: { active?: boolean; wrongResume?: boolean; failTurn?: 
     async request(method, params) {
       calls.push({ method, params });
       if (method === 'permissionProfile/list') return { data: [{ id: 'dharma_bridge', allowed: !options.profileDenied }] };
-      if (method === 'config/read') return { config: { permissions: { dharma_bridge: {
+      if (method === 'config/read') return { config: { ...(options.mcpServers ? { mcp_servers: options.mcpServers } : {}), permissions: { dharma_bridge: {
         extends: null, workspace_roots: null,
         ...(options.wireDefaults ? { description: null } : {}),
         ...(options.unknownProfileKey ? { unrestricted: true } : {}),
@@ -412,6 +412,28 @@ test('bridge denies absent or expanded permission profiles before a model turn',
     /codex_session_profile_unavailable/);
     assert.equal(f.calls.some(call => call.method === 'turn/start'), false);
   }
+});
+
+test('bridge refuses a turn while an MCP server of the user is enabled, before it claims the question', async () => {
+  for (const mcpServers of [{ mail: { command: 'synthetic', enabled: true } }, { mail: { command: 'synthetic' } },
+    { off: { command: 'synthetic', enabled: false }, web: { url: 'https://mcp.example.test', enabled: true } }]) {
+    const f = fixture({ mcpServers });
+    let consumed = false, reserved = false;
+    await assert.rejects(runCodexBridgeQuestion({ transport: f.transport, binding, question: question(),
+      verifier: { ...f.verifier, consume: async () => { consumed = true; return true; } }, exclusiveLease,
+      budget: { reserve: async () => { reserved = true; return true; } }, now, timeoutMs: 1_000 }),
+    /codex_session_mcp_servers_active/);
+    assert.equal(consumed, false); assert.equal(reserved, false);
+    assert.equal(f.calls.some(call => call.method.startsWith('thread/') || call.method === 'turn/start'), false);
+  }
+});
+
+test('bridge answers with disabled MCP servers and reads the configuration of its own workspace', async () => {
+  const f = fixture({ mcpServers: { mail: { command: 'disabled', enabled: false } } });
+  const result = await runCodexBridgeQuestion({ transport: f.transport, binding, question: question(),
+    verifier: f.verifier, exclusiveLease, budget, now, timeoutMs: 1_000 });
+  assert.equal(result.answer, 'Use signed catalog generation 13.');
+  assert.deepEqual(f.calls.find(call => call.method === 'config/read')?.params, { includeLayers: false, cwd: workspaceRoot });
 });
 
 test('restricted profile accepts serialized null defaults without allowing network expansion', async () => {
