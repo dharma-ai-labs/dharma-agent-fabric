@@ -341,7 +341,7 @@ test('request limits have defaults above normal device traffic and can be set fr
   const limits = relayLimits({}) as unknown as Record<string, number>;
   assert.equal(limits.requestWindowMs, 60_000);
   assert.equal(limits.maxRequestsPerSource, 3_000);
-  assert.equal(limits.maxRequests, 12_000);
+  assert.equal(limits.maxRequests, 6_000);
   const set = relayLimits({
     RELAY_MAX_REQUESTS_PER_SOURCE: '5', RELAY_MAX_REQUESTS: '6', RELAY_REQUEST_WINDOW_MS: '7',
   }) as unknown as Record<string, number>;
