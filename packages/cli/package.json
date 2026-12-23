@@ -35,7 +35,7 @@
   },
   "dependencies": {
     "@dharma-ai-labs/agent-fabric-contracts": "0.1.20",
-    "@dharma-ai-labs/agent-fabric-evidence-reduction": "0.2.56",
+    "@dharma-ai-labs/agent-fabric-evidence-reduction": "0.2.57",
     "@dharma-ai-labs/agent-fabric-local-vault": "0.1.56",
     "@dharma-ai-labs/agent-fabric-policy": "0.1.4",
     "@dharma-ai-labs/agent-fabric-provider-adapters": "0.1.52",
