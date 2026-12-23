@@ -47,6 +47,7 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin', overrides: Recor
   let expireDuringHost = false, changeDuringHost = false;
   let systemdUnavailable = false, systemdChecks = 0;
   let unitBusStoreUnavailable = false, unitBusChecks = 0;
+  let sandboxFix: string | null = null, sandboxChecks = 0;
   let changeOnAccountClose = false, harness = 'codex', sourceMatches = true;
   let revokeBeforeTurn = false, dispatched = 0;
   let cancelOnConfigRead = false, resumeSignalListeners: number[] | undefined;
@@ -67,6 +68,7 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin', overrides: Recor
     preflightCodexSetupSecureStore: async () => {storeChecks++; return secureStoreReady;},
     systemdUserManagerUnavailable: async () => {systemdChecks++; return systemdUnavailable;},
     systemdUserBusSecureStoreUnavailable: async () => {unitBusChecks++; return unitBusStoreUnavailable;},
+    codexSetupSandboxFix: async () => {sandboxChecks++; return sandboxFix;},
     assertRelayStartupOwnership: async () => {}, assertBootstrapStartupAnchor: async () => {},
     inspectOwnedRelayAutostart: async () => {throw new Error('autostart_conflict: private-placeholder');},
     startupPreflightFailure: startup.startupPreflightFailure,
@@ -136,6 +138,7 @@ async function fixture(inputMode: 'stdin' | 'portal' = 'stdin', overrides: Recor
   return {ingress, flags, counts, prepared, process: process_,
     systemdUserManagerUnavailable: () => {systemdUnavailable = true;}, get systemdChecks() {return systemdChecks;},
     unitBusStoreUnavailable: () => {unitBusStoreUnavailable = true;}, get unitBusChecks() {return unitBusChecks;},
+    sandboxBlocked: () => {sandboxFix = 'SANDBOX_FIX: Codex cannot start its sandbox';}, get sandboxChecks() {return sandboxChecks;},
     expireDuringHost: () => {expireDuringHost = true;}, changeDuringHost: () => {changeDuringHost = true;},
     changeRuntime: () => {changed = true;}, denyBudget: () => {denyBudget = true;}, failClose: () => {failClose = true;},
     failPreparation: () => {failPreparation = true;}, foreignConfig: () => {foreignConfig = true;}, setResult: (value: any) => {result = value;},
@@ -490,6 +493,18 @@ test('a secure store the relay unit cannot reach on the systemd user bus stops s
   assert.equal(healthy.unitBusChecks, 1);
 });
 
+test('a host that blocks the Codex sandbox stops setup before any portal request', async () => {
+  const f = await fixture('portal'); f.sandboxBlocked();
+  const result = await f.ingress(f.flags);
+  assert.deepEqual(result, {ok: false, stage: 'setup_codex_sandbox_unavailable', code: 'setup_codex_sandbox_unavailable',
+    effects: false, fix: 'SANDBOX_FIX: Codex cannot start its sandbox'});
+  assert.equal(f.sandboxChecks, 1);
+  assert.deepEqual(f.counts, {inputs: 0, preparations: 0, accounts: 0, accountCloses: 0, hosts: 0, closes: 0, reserves: 0, resumes: 0});
+  assert.equal(f.process.listenerCount('SIGINT'), 0); assert.equal(f.process.listenerCount('SIGTERM'), 0);
+  const healthy = await fixture('portal'); assert.equal((await healthy.ingress(healthy.flags)).ok, true);
+  assert.equal(healthy.sandboxChecks, 1);
+});
+
 test('a relay that cannot read the device key after approval reports its own code and fix', async () => {
   const f = await fixture('portal');
   const relay = classifyCodexSetupFailure(new Error('agent_fabric_onboarding_relay_start: private-placeholder',
@@ -530,10 +545,11 @@ test('on WSL an absent systemd user manager names the wsl.conf fix, not lingerin
 
 test('a dry run keeps the secure-store check and skips only the new host checks', async () => {
   const f = await fixture(); f.flags.set('dry-run', true);
-  f.systemdUserManagerUnavailable(); f.unitBusStoreUnavailable();
+  f.systemdUserManagerUnavailable(); f.unitBusStoreUnavailable(); f.sandboxBlocked();
   const result = await f.ingress(f.flags);
   assert.equal(result.ok, true); assert.equal(result.stage, 'setup_host_plan');
   assert.equal(f.storeChecks, 1); assert.equal(f.systemdChecks, 0); assert.equal(f.unitBusChecks, 0);
+  assert.equal(f.sandboxChecks, 0);
   const locked = await fixture(); locked.flags.set('dry-run', true); locked.secureStoreUnavailable();
   const stopped = await locked.ingress(locked.flags);
   assert.equal(stopped.ok, false); assert.equal(stopped.code, 'setup_secure_store_unavailable');
