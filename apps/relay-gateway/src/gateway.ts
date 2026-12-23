@@ -24,6 +24,11 @@ export interface RelayLimits {
   /** Bytes received and not yet answered, across connections, including messages still arriving. */
   maxGlobalPendingBytes: number;
   maxInFlightUpstream: number;
+  /** Requests one source may send to HQ in one window. */
+  maxRequestsPerSource: number;
+  /** Requests all sources together may send to HQ in one window. */
+  maxRequests: number;
+  requestWindowMs: number;
   /** Time to the first byte, and between bytes until the first complete message. */
   firstMessageMs: number;
   /** Ceiling on the time to the first complete message, however steadily bytes arrive. */
@@ -42,6 +47,10 @@ export const DEFAULT_RELAY_LIMITS: Readonly<RelayLimits> = Object.freeze({
   maxPendingBytes: MAX_RELAY_MESSAGE_BYTES,
   maxGlobalPendingBytes: 256 * 1_048_576,
   maxInFlightUpstream: 128,
+  // An active device sends 40 to 85 requests per minute (measured 2026-12-23).
+  maxRequestsPerSource: 3_000,
+  maxRequests: 12_000,
+  requestWindowMs: 60_000,
   firstMessageMs: 15_000,
   maxMessageMs: 300_000,
   idleMs: 120_000,
@@ -56,6 +65,9 @@ const LIMIT_ENVIRONMENT: Record<string, keyof RelayLimits> = {
   RELAY_MAX_PENDING_BYTES: 'maxPendingBytes',
   RELAY_MAX_GLOBAL_PENDING_BYTES: 'maxGlobalPendingBytes',
   RELAY_MAX_IN_FLIGHT_UPSTREAM: 'maxInFlightUpstream',
+  RELAY_MAX_REQUESTS_PER_SOURCE: 'maxRequestsPerSource',
+  RELAY_MAX_REQUESTS: 'maxRequests',
+  RELAY_REQUEST_WINDOW_MS: 'requestWindowMs',
   RELAY_FIRST_MESSAGE_MS: 'firstMessageMs',
   RELAY_MAX_MESSAGE_MS: 'maxMessageMs',
   RELAY_IDLE_MS: 'idleMs',
@@ -154,6 +166,24 @@ export function createRelayGateway(options: RelayGatewayOptions): RelayGateway {
   const connectionsBySource = new Map<string, number>();
   let globalPendingBytes = 0;
   let inFlightUpstream = 0;
+  const requestsBySource = new Map<string, number>();
+  let requests = 0;
+  let windowEndsAt = 0;
+
+  /** Counts sources, not claimed device ids: before HQ checks the signature, anyone can claim any device. */
+  const admitRequest = (source: string): boolean => {
+    const now = Date.now();
+    if (now >= windowEndsAt) {
+      windowEndsAt = now + limits.requestWindowMs;
+      requestsBySource.clear();
+      requests = 0;
+    }
+    const fromSource = requestsBySource.get(source) ?? 0;
+    if (fromSource >= limits.maxRequestsPerSource || requests >= limits.maxRequests) return false;
+    requestsBySource.set(source, fromSource + 1);
+    requests += 1;
+    return true;
+  };
 
   const websocket = new WebSocketServer({ noServer: true, maxPayload: MAX_RELAY_MESSAGE_BYTES, perMessageDeflate: false });
 
@@ -177,11 +207,11 @@ export function createRelayGateway(options: RelayGatewayOptions): RelayGateway {
     socket.once('close', release);
     websocket.handleUpgrade(request, socket, head, (client) => {
       client.once('close', release);
-      connection(client, socket);
+      connection(client, socket, source);
     });
   });
 
-  const connection = (socket: WebSocket, raw: Duplex) => {
+  const connection = (socket: WebSocket, raw: Duplex, source: string) => {
     sockets.add(socket);
     let lastPresence: { deviceId: string; value: string | null } | null = null;
     let chain = Promise.resolve();
@@ -270,6 +300,7 @@ export function createRelayGateway(options: RelayGatewayOptions): RelayGateway {
         log('stdout', JSON.stringify({ level: 'info', event: 'relay.request_started', requestId, deviceId }));
         stage = 'upstream';
         if (inFlightUpstream >= limits.maxInFlightUpstream) throw new RequestRefused('relay_busy', 503);
+        if (!admitRequest(source)) throw new RequestRefused('relay_rate_limited', 503);
         inFlightUpstream += 1;
         let upstream: Response;
         let body: string;
