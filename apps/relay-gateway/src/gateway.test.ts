@@ -13,13 +13,16 @@ interface Harness {
   port: number;
   touches: Array<[string, string]>;
   fetches: number;
+  logs: Array<Record<string, unknown>>;
   release(): void;
 }
 
-async function start(t: TestContext, options: { limits?: Record<string, number>; status?: number; block?: boolean } = {}): Promise<Harness> {
+async function start(t: TestContext, options: {
+  limits?: Record<string, number>; status?: number; block?: boolean; answer?: () => Response;
+} = {}): Promise<Harness> {
   let releaseAll = () => undefined as void;
   const released = new Promise<void>((accept) => { releaseAll = accept; });
-  const harness: Harness = { port: 0, touches: [], fetches: 0, release: () => releaseAll() };
+  const harness: Harness = { port: 0, touches: [], fetches: 0, logs: [], release: () => releaseAll() };
   const presence: RelayPresence = {
     ready: () => true,
     touch: async (deviceId, sessionId) => { harness.touches.push([deviceId, sessionId]); return `presence-${harness.touches.length}`; },
@@ -29,10 +32,12 @@ async function start(t: TestContext, options: { limits?: Record<string, number>;
   const upstream = async () => {
     harness.fetches += 1;
     if (options.block) await released;
+    if (options.answer) return options.answer();
     return new Response('{"ok":true}', { status: options.status ?? 200, headers: { 'content-type': 'application/json' } });
   };
   const gateway = createRelayGateway({
-    hqInternalUrl: 'http://hq.invalid', presence, fetch: upstream as typeof fetch, log: () => undefined,
+    hqInternalUrl: 'http://hq.invalid', presence, fetch: upstream as typeof fetch,
+    log: (_stream, line) => { harness.logs.push(JSON.parse(line)); },
     limits: options.limits,
   } as RelayGatewayOptions);
   await new Promise<void>((accept) => gateway.server.listen(0, '127.0.0.1', accept));
@@ -273,4 +278,48 @@ test('the global byte limit closes a connection that would pass it', async (t) =
   socket.send(JSON.stringify({ ...signedRequest(1), body: JSON.stringify({ padding: 'p'.repeat(8_000) }) }));
   assert.equal(await closing, 1013);
   assert.equal(harness.fetches, 0);
+});
+
+async function answerFor(t: TestContext, answer: () => Response) {
+  const harness = await start(t, { answer });
+  const socket = connect(harness.port);
+  assert.ok(await opened(socket));
+  socket.send(JSON.stringify(signedRequest(1)));
+  const received = await reply(socket);
+  socket.close();
+  assert.ok(received);
+  return { harness, received, completed: harness.logs.find((line) => line.event === 'relay.request_completed') };
+}
+
+test('a refusal by the edge in front of HQ is reported as temporary, not as an answer of HQ', async (t) => {
+  for (const headers of [
+    { 'content-type': 'text/html', 'x-vercel-mitigated': 'deny' },
+    { 'content-type': 'application/json', 'x-vercel-mitigated': 'challenge' },
+    { 'content-type': 'text/plain; charset=utf-8' },
+  ] as Array<Record<string, string>>) {
+    const { harness, received, completed } = await answerFor(t, () => new Response('Forbidden', { status: 403, headers }));
+    assert.equal(received.status, 503, JSON.stringify(headers));
+    assert.equal(JSON.parse(received.body).error.code, 'hq_edge_refused');
+    assert.equal(completed?.status, 403, 'the log keeps the status that was received');
+    assert.equal(completed?.edgeRefused, true);
+    assert.equal(completed?.mitigated, headers['x-vercel-mitigated'] ?? null);
+    assert.deepEqual(harness.touches, []);
+  }
+});
+
+test('a refusal by HQ itself is passed on unchanged', async (t) => {
+  const body = '{"ok":false,"error":{"code":"device_revoked","message":"Revoked."}}';
+  const { received, completed } = await answerFor(t, () => new Response(body, {
+    status: 403, headers: { 'content-type': 'application/json; charset=utf-8' },
+  }));
+  assert.equal(received.status, 403);
+  assert.equal(received.body, body);
+  assert.equal(completed?.edgeRefused, undefined);
+});
+
+test('other answers without JSON keep their status', async (t) => {
+  const { received } = await answerFor(t, () => new Response('Payload too large', {
+    status: 413, headers: { 'content-type': 'text/plain' },
+  }));
+  assert.equal(received.status, 413);
 });
