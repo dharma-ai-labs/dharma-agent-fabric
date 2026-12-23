@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import test from 'node:test';
 import ts from 'typescript';
+import { AgentFabricRequestError } from '@dharma-ai-labs/agent-fabric-relay-client';
 import { appendRecoveredWorkspace, resolveRegistryRecoveryProjection } from './workspaceRegistryRecovery.js';
 import { bootstrapGrantMode } from './privateGrantInput.js';
 import {isIsolatedDeviceSession, runInIsolatedDeviceSession} from './connectionSessionScope.js';
@@ -31,7 +32,9 @@ async function caller(name: string, dependencies: Record<string, unknown>): Prom
   assert.equal(nodes.length, 1, 'The named source function must resolve exactly once.');
   const anchor = name === 'bootstrap' ? source.statements.find(node => ts.isFunctionDeclaration(node)
     && node.name?.text === 'assertBootstrapStartupAnchor') : undefined;
-  const compiled = ts.transpileModule([anchor?.getText(source), nodes[0]!.getText(source)].filter(Boolean).join('\n'), {
+  // import.meta exists only in a module; the schema directory is a fixture path here.
+  const body = nodes[0]!.getText(source).replaceAll('import.meta.dirname', "'/fixture-cli'");
+  const compiled = ts.transpileModule([anchor?.getText(source), body].filter(Boolean).join('\n'), {
     compilerOptions: { target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.None },
     reportDiagnostics: true,
   });
@@ -696,6 +699,85 @@ test('published-package secret denial stays visible without repeating evidence c
   assert.equal((actual.workflowReadiness as Record<string, unknown>).firstLearning, 'denied_disclosure');
   assert.equal(((actual.evidence as Record<string, unknown>).synchronized as Record<string, unknown>).errorCode,
     'secret_disclosure_forbidden');
+});
+
+test('a first learning sync that waits for the daily limit does not hold back a complete setup', async () => {
+  const f = bootstrapDependencies({ ok: true, stage: 'ready', localStage: 'ready',
+    sharedRepositoryReady: true, workspaceId: 'workspace_fixture',
+    firstLearningEvidence: { state: 'deferred_daily_limit', discovered: 3, captured: null, synced: null,
+      disclosureReady: true, reason: 'daily_limit', errorCode: 'content_daily_limit_exceeded' } });
+  const actual = await (await caller('bootstrap', f.dependencies))(bootstrapFlags(true));
+  assert.equal(actual.ok, true);
+  assert.equal(actual.stage, 'complete');
+  assert.equal((actual.workflowReadiness as Record<string, unknown>).firstLearning, 'deferred_daily_limit');
+  assert.equal(((actual.evidence as Record<string, unknown>).synchronized as Record<string, unknown>).errorCode,
+    'content_daily_limit_exceeded');
+});
+
+/** The real batch capture of three sessions; every read, vault write and request is a recorded fixture. */
+async function captureThreeSessions(failure: { earlierQueue?: Error; second?: Error }) {
+  const calls: string[] = [];
+  const device = { organizationId: 'org_fixture', deviceId: 'fixture_device' };
+  const cli = await import('./index.js') as Record<string, unknown>;
+  const capture = await caller('capture', {
+    Buffer, resolve, canonicalize: JSON.stringify, sha256: () => 'fixture_hash', configPath: () => '/fixture/device.json',
+    isDailyContentLimit: cli.isDailyContentLimit, isDefinitiveSecretDisclosureRejection: () => false,
+    readSessionAllowlist: async () => null, realpath: async (path: string) => path,
+    required: (flags: Map<string, string | boolean>, key: string) => String(flags.get(key)),
+    boundedInteger: (_value: unknown, fallback: number) => fallback,
+    providerAdapter: () => ({ discover: async () => ['s1', 's2', 's3'].map(sessionId => ({ sessionId, provider: 'codex',
+      sourcePath: `/fixture/${sessionId}`, records: [], coverage: 'observed', endedAt: '2026-01-01T00:00:00.000Z' })) }),
+    readFile: async () => JSON.stringify(device), registry: async () => ({}),
+    selectDeviceWorkspace: () => ({ workspaceId: 'workspace_fixture' }),
+    loadVerifiedWorkspacePolicy: async () => ({}), refreshVerifiedWorkspacePolicyForTransmission: async () => ({}),
+    rawLocalRetentionDays: () => 1, dharmaHome: () => '/fixture-home', excludedValueDigestsBySource: () => new Map(),
+    client: async () => ({ config: device, getTrajectoryHead: async () => null,
+      syncTrajectory: async (capsule: { sessionId: string }) => {
+        calls.push(`send:${capsule.sessionId}`);
+        if (capsule.sessionId === 's2' && failure.second) throw failure.second;
+        return {};
+      } }),
+    openBootstrapVault: async () => ({
+      discardCapsuleRevisionsAfter: async () => undefined, getLatestCapsuleMetadata: async () => null,
+      commitCapture: async () => undefined, discardPendingCapsuleSync: async () => undefined,
+      queueCapsuleSync: async (id: string) => { calls.push(`queue:${id}`); },
+      markCapsuleSynced: async (id: string) => { calls.push(`sent:${id}`); },
+      close: async () => { calls.push('close'); },
+    }),
+    syncPendingRetentionCapsules: async () => { if (failure.earlierQueue) throw failure.earlierQueue; return 0; },
+    buildTrajectoryCapsule: ({ session }: { session: { sessionId: string } }) => ({ sessionId: session.sessionId,
+      trajectoryId: session.sessionId, revision: 1, capsuleHash: session.sessionId, status: 'completed', events: [],
+      timeRange: null, coverage: { state: 'observed' } }),
+    acceptedTrajectoryHead: () => null, trajectoryCapsuleSchemaId: () => 'fixture', validateContract: async () => ({ ok: true }),
+    reserveDailyContentUpload: async () => undefined,
+  });
+  let error: unknown = null;
+  try {
+    await capture(new Map<string, string | boolean>([['workspace', '/fixture'], ['provider', 'codex'],
+      ['policy', '/fixture/policy.json'], ['maximum-sessions', '3'], ['sync', true]]), true);
+  } catch (failed) { error = failed; }
+  return { calls, error };
+}
+
+test('a batch capture that meets the daily limit still queues every session for the relay', async () => {
+  const limit = new AgentFabricRequestError({ error: { code: 'content_daily_limit_exceeded', message: 'limit' } }, 429, false);
+  const midway = await captureThreeSessions({ second: limit });
+  assert.deepEqual(midway.calls, ['queue:s1', 'send:s1', 'sent:s1', 'queue:s2', 'send:s2', 'queue:s3', 'close']);
+  assert.equal(midway.error, limit);
+  // A session queued earlier can meet the limit first; this batch is then queued without an upload.
+  const before = await captureThreeSessions({ earlierQueue: limit });
+  assert.deepEqual(before.calls, ['queue:s1', 'queue:s2', 'queue:s3', 'close']);
+  assert.equal(before.error, limit);
+});
+
+test('a batch capture stops at the first failure that is not the daily limit', async () => {
+  const failure = new Error('relay_response_timeout');
+  const midway = await captureThreeSessions({ second: failure });
+  assert.deepEqual(midway.calls, ['queue:s1', 'send:s1', 'sent:s1', 'queue:s2', 'send:s2', 'close']);
+  assert.equal(midway.error, failure);
+  const before = await captureThreeSessions({ earlierQueue: failure });
+  assert.deepEqual(before.calls, ['close']);
+  assert.equal(before.error, failure);
 });
 
 test('missing first-learning disposition cannot produce a complete receipt', async () => {

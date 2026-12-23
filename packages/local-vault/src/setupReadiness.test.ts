@@ -117,6 +117,9 @@ test('receipt parser rejects private fields, getters, proxies, invalid bounds an
   for (const raw of changes) assert.throws(() => parseLocalCodexSetupReadiness(raw), /setup_readiness_invalid/);
   assert.equal(getters, 0);
   assert.equal(Object.isFrozen(parseLocalCodexSetupReadiness(value)), true);
+  for (const firstLearning of ['synchronized', 'no_eligible_history', 'denied_disclosure', 'deferred_daily_limit']) {
+    assert.equal(parseLocalCodexSetupReadiness({...value, firstLearning}).firstLearning, firstLearning);
+  }
 });
 
 test('stale, future and expired observations cannot be persisted', async () => {

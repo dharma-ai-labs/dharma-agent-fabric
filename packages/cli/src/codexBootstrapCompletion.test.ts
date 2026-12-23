@@ -563,7 +563,7 @@ test('actual completion composition denies copied leases and retains the incompl
   } finally {owner.close(); await owner.settled;}
 });
 
-for (const disposition of ['complete', 'package-pending', 'foreign-recipient', 'startup-conflict',
+for (const disposition of ['complete', 'daily-limit', 'package-pending', 'foreign-recipient', 'startup-conflict',
   ...['source', 'device-config', 'startup-preflight', 'claim', 'credentials', 'onboard', 'launcher', 'startup', 'skill', 'relay', 'api', 'named']
     .map(stage => `withdrawn-${stage}`)] as const) {
   test(`actual bootstrap composition admits only the original lease (${disposition})`, async t => {
@@ -610,7 +610,9 @@ for (const disposition of ['complete', 'package-pending', 'foreign-recipient', '
         }
         return effect('onboard', {ok: true, stage: 'complete', workspaceId: f.row.workspaceId,
           sharedRepositoryReady: disposition !== 'package-pending', repositoryRole: f.profile,
-          firstLearningEvidence: {state: 'synchronized', discovered: 0, disclosureReady: true}});
+          firstLearningEvidence: disposition === 'daily-limit'
+            ? {state: 'deferred_daily_limit', discovered: 3, disclosureReady: true}
+            : {state: 'synchronized', discovered: 0, disclosureReady: true}});
       },
       installStableRepositoryLauncher: async () => effect('launcher', {shell: '.dharma/bin/dharma', windows: '.dharma/bin/dharma.cmd'}),
       withOnboardingStage: async (_stage: string, _workspace: string, _command: string, operation: () => Promise<unknown>) => operation(),
@@ -685,8 +687,9 @@ for (const disposition of ['complete', 'package-pending', 'foreign-recipient', '
         assert.equal(await f.prepared.scope.current(), false);
         await assert.rejects(f.vault.readCodexSetupOperation(id(1), completionDigest), /vault_scope_unavailable/);
       }
-      assert.equal(response.success, disposition === 'complete');
-      if (disposition === 'complete') {
+      const completes = disposition === 'complete' || disposition === 'daily-limit';
+      assert.equal(response.success, completes);
+      if (completes) {
         const saved = await f.vault.readCodexSetupOperation(id(1), completionDigest);
         assert.equal(saved?.state, 'terminal');
         if (saved?.state !== 'terminal') throw new Error('fixture_terminal_missing');
