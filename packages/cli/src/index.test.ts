@@ -2128,6 +2128,16 @@ test('a definitive capsule contract rejection retires that revision after checki
   assert.deepEqual(discarded.at(-1), { trajectoryId: rejected.trajectoryId, revision: 2,
     reason: 'server_contract_rejected:automatic_capsule_content_forbidden' });
   assert.equal(pending.length, 0);
+
+  // A task session that waited in the queue is refused once its skill was replaced. The later capsule still syncs.
+  pending.push(rejected, later);
+  rejection = () => new AgentFabricRequestError({ error: { code: 'skill_attribution_invalid',
+    message: 'the installation changed' } }, 409, true);
+  assert.equal((await drain()).count, 1);
+  assert.deepEqual(discarded.at(-1), { trajectoryId: rejected.trajectoryId, revision: 2,
+    reason: 'server_contract_rejected:skill_attribution_invalid' });
+  assert.deepEqual(synced, [later.trajectoryId, rejected.trajectoryId, later.trajectoryId]);
+  assert.equal(pending.length, 0);
 });
 
 test('oversized queued current-device revision is retired only after checking the accepted head', async () => {

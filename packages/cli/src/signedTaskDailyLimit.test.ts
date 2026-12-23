@@ -8,6 +8,7 @@ import test, { type TestContext } from 'node:test';
 import ts from 'typescript';
 import { sha256 } from '@dharma-ai-labs/agent-fabric-contracts';
 import { LocalVault } from '@dharma-ai-labs/agent-fabric-local-vault';
+import { AgentFabricRequestError, isDefinitiveAgentFabricRejection } from '@dharma-ai-labs/agent-fabric-relay-client';
 import { assertRecoveredTaskWorkspacePolicy, isDailyContentLimit, recoveredTaskPolicyWasSuperseded } from './index.js';
 
 const TASK = '11111111-1111-4111-8111-111111111111';
@@ -51,10 +52,11 @@ async function fixture(t: TestContext, failure: { ledger?: Error; server?: Error
     assertCapsuleIntegrity: () => {}, assertCapsuleAuthorizedByCurrentPolicy: () => {},
     validateContract: async () => ({ ok: true }), trajectoryCapsuleSchemaId: () => 'synthetic',
     reserveDailyContentUpload: async () => { if (failure.ledger) throw failure.ledger; },
+    isDefinitiveAgentFabricRejection, CAPSULE_CONTRACT_REJECTION_CODES: new Set(['skill_attribution_invalid']),
   };
   const source = ts.createSourceFile('index.ts', await readFile(new URL('../src/index.ts', import.meta.url), 'utf8'),
     ts.ScriptTarget.Latest, true);
-  const functions = ['syncSignedTaskTrajectory', 'finalizeRecoveredSignedTaskTrajectories'].map(name => {
+  const functions = ['definitiveCapsuleContractRejection', 'syncSignedTaskTrajectory', 'finalizeRecoveredSignedTaskTrajectories'].map(name => {
     const matches = source.statements.filter(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
     assert.equal(matches.length, 1, name);
     return matches[0]!.getText(source);
@@ -85,6 +87,14 @@ for (const [source, failure] of [
     assert.deepEqual(await f.state(), { queued: ['trajectory-1'], recovery: false, acknowledged: [TASK] });
   });
 }
+
+test('a finished task whose session the server refuses for good is left to the upload queue, which retires it', async t => {
+  const f = await fixture(t, { server: new AgentFabricRequestError({ error: { code: 'skill_attribution_invalid',
+    message: 'the installation changed' } }, 409, true) });
+  assert.deepEqual(await f.run(), [{ taskId: TASK, trajectory: { ok: false, status: 'queued', reason: 'skill_attribution_invalid',
+    trajectoryId: 'trajectory-1', revision: 1 } }]);
+  assert.deepEqual(await f.state(), { queued: ['trajectory-1'], recovery: false, acknowledged: [TASK] });
+});
 
 test('a finished task that another failure stops keeps its completion for the next start', async t => {
   const f = await fixture(t, { server: Object.assign(new Error('synthetic outage'), { serverCode: 'internal_error' }) });

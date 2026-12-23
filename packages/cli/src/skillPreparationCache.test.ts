@@ -485,6 +485,22 @@ test('actual idle relay asks for evidence every minute, and at once after it ans
   } finally { await rm(f.home, { recursive: true, force: true }); }
 });
 
+test('actual relay of a knowledge-only workspace sends its queued sessions and asks for no evidence', async t => {
+  const f = await fixture(false);
+  let sent = 0; let evidence = 0; let tasks = 0;
+  try {
+    await runActualRelay(f, 0, message => t.diagnostic(message), false, relay => ({
+      registry: async () => [{ path: f.home, workspaceId: WORKSPACE, organizationId: 'org_test', accessMode: 'knowledge_only',
+        repositoryAgentId: f.record.repositoryAgentId, repositoryBindingId: '77777777-7777-4777-8777-777777777777' }],
+      waitForRelayRefresh: async (ms: number) => { relay.advance(ms); if (relay.elapsed() >= 6_000) relay.stop(); },
+      syncPendingRetentionCapsules: async () => { sent++; return 0; },
+      processEvidenceRequest: async () => { evidence++; return {}; },
+      executeOneTask: async () => { tasks++; return {}; },
+    }));
+    assert.deepEqual({ sent, evidence, tasks }, { sent: 2, evidence: 0, tasks: 2 });
+  } finally { await rm(f.home, { recursive: true, force: true }); }
+});
+
 test('actual relay workspace skips a task poll that another workspace of this device just made', async t => {
   const f = await fixture(false);
   try {
