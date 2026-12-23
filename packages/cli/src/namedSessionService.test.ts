@@ -153,7 +153,7 @@ for (const queueFailure of [false, true]) for (const failWork of [false, true]) 
       bundleId: randomUUID(), bundleHash: `sha256:${'a'.repeat(64)}`, catalogHash: `sha256:${'b'.repeat(64)}`,
       manifestHash: `sha256:${'c'.repeat(64)}`, skillsHash: `sha256:${'d'.repeat(64)}`, observedAt: new Date().toISOString()};
     const service = runNamedSessionService({ home, registration, vault, signal: controller.signal,
-      ...{readPeerRepositoryContext: async offer => {
+      ...{idleInboxPollMs: 2500, readPeerRepositoryContext: async (offer: unknown) => {
         assert.deepEqual(offer, question);
         assert.equal(offered, true); assert.equal(accepted, false); assert.equal(active, 0);
         assert.equal(boundaryWorkId, null); assert.equal(boundaryActive, true); peerReads++; return peerContext;
@@ -217,6 +217,9 @@ for (const queueFailure of [false, true]) for (const failWork of [false, true]) 
         await new Promise(resolveWait => setTimeout(resolveWait, 10));
       }
       assert.ok(idleHealth, 'an idle inbox poll must persist a running, empty-queue health snapshot');
+      const idlePolls = inboxPolls;
+      await new Promise(resolveWait => setTimeout(resolveWait, 1300));
+      assert.equal(inboxPolls, idlePolls, 'an empty inbox is not asked again every second');
       assert.equal(exportSyncs, 1);
       assert.equal(peerReads, 0);
       const exports = idleHealth.taskExports as { state: string; pending: number | null; acceptedLearningObservation: boolean };
@@ -352,7 +355,7 @@ for (const queueFailure of [false, true]) for (const failWork of [false, true]) 
         if (entry.isFile()) assert.equal((await readFile(join(home, 'vault', entry.name))).includes(Buffer.from('RAW_CAPTURE_ONLY_TEST_CANARY')), false);
       }
       offered = true;
-      for (let n = 0; n < 150 && !replies.length; n++) await new Promise(resolveWait => setTimeout(resolveWait, 10));
+      for (let n = 0; n < 500 && !replies.length; n++) await new Promise(resolveWait => setTimeout(resolveWait, 10));
       assert.equal(replies.length, 1);
       assert.equal(peerReads, 1);
       assert.equal(maximumActive, 1);
@@ -401,7 +404,7 @@ for (const queueFailure of [false, true]) for (const failWork of [false, true]) 
       await assert.rejects(namedSessionRequest(home, 'implementer', {action:'resume', fenceId:randomUUID(), generation}),
         /named_session_fence_conflict/);
       await assert.rejects(namedSessionRequest(home, 'implementer', {action:'stop'}), /named_session_fence_required/);
-      await new Promise(resolveWait => setTimeout(resolveWait, 1100));
+      await new Promise(resolveWait => setTimeout(resolveWait, 3600));
       assert.equal(inboxPolls, pollsAtFence); assert.equal(turns.length, 3); assert.equal(active, 0);
       assert.deepEqual((await namedSessionRequest(home, 'implementer', {action:'status'})).budget, budgetAtFence);
       assert.equal((await namedSessionRequest(home, 'implementer', {action:'resume', fenceId, generation})).state, 'open');

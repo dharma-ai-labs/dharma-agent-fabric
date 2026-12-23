@@ -12,6 +12,8 @@ export async function prepareProvidersIndependently<T>(
 export function startSkillPreparationPump(input: {
   prepare: (assertRunning: () => void) => Promise<void>;
   intervalMs?: number;
+  /** Skips a tick while false. */
+  due?: () => boolean;
   onError?: (error: unknown) => void;
 }) {
   const intervalMs = input.intervalMs ?? 60_000;
@@ -20,7 +22,7 @@ export function startSkillPreparationPump(input: {
   let flight: Promise<void> | null = null;
   const assertRunning = () => { if (stopped) throw new Error('Skill preparation stopped.'); };
   const tick = () => {
-    if (stopped || flight) return;
+    if (stopped || flight || input.due?.() === false) return;
     // A logical deadline must never release ownership of a still-running call.
     flight = Promise.resolve().then(() => { assertRunning(); return input.prepare(assertRunning); })
       .catch(error => { if (!stopped) input.onError?.(error); })

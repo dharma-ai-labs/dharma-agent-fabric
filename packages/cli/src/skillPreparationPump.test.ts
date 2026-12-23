@@ -16,6 +16,19 @@ test('independent preparation continues while a separate task is pending', async
   } finally { await pump.stop(); }
 });
 
+test('preparation waits until it is due', async () => {
+  let count = 0, due = false;
+  const input = { intervalMs: 5, due: () => due, prepare: async () => { count++; } };
+  const pump = startSkillPreparationPump(input);
+  try {
+    await sleep(40);
+    assert.equal(count, 0);
+    due = true;
+    await sleep(40);
+    assert.ok(count >= 1);
+  } finally { await pump.stop(); }
+});
+
 test('single-flight ownership is retained until a blocked preparation settles', async () => {
   let count = 0;
   let release!: () => void;
