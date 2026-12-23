@@ -488,10 +488,14 @@ test('actual idle relay asks for evidence every minute, and at once after it ans
 test('actual relay workspace skips a task poll that another workspace of this device just made', async t => {
   const f = await fixture(false);
   try {
-    for (const [age, expected] of [[500, [0, 120_000]], [3_000, Array.from({ length: 79 }, (_, pass) => pass * 3_000)]] as const) {
-      const tasks: number[] = [];
+    for (const [age, expected] of [[500, Array.from({ length: 8 }, (_, poll) => poll * 30_000)], [3_000, Array.from({ length: 79 }, (_, pass) => pass * 3_000)]] as const) {
+      const tasks: number[] = []; const receipts: number[] = [];
       const pace: { emptyTaskPoll: { at: number; workspaceId: string } | null; taskRunning: boolean } = { emptyTaskPoll: null, taskRunning: false };
       await runActualRelay(f, 0, message => t.diagnostic(message), false, relay => ({ pace,
+        Date: class extends Date { static override now() { return 1_000_000 + relay.elapsed(); } },
+        writeJsonAtomic: async (path: string) => {
+          if (path.endsWith(join(WORKSPACE, 'last-successful-poll.json'))) receipts.push(relay.elapsed());
+        },
         waitForRelayRefresh: async (ms: number) => {
           relay.advance(ms);
           pace.emptyTaskPoll = { at: relay.elapsed() - age, workspaceId: 'another-workspace' };
@@ -500,6 +504,8 @@ test('actual relay workspace skips a task poll that another workspace of this de
         executeOneTask: async () => { tasks.push(relay.elapsed()); return {}; },
       }));
       assert.deepEqual(tasks, expected, `another workspace polled ${age} ms ago`);
+      // Setup's readiness proof refuses a poll receipt older than a minute, so sharing must not make receipts older.
+      assert.deepEqual(receipts, Array.from({ length: 8 }, (_, poll) => poll * 30_000));
       assert.equal(pace.emptyTaskPoll?.workspaceId, 'another-workspace');
     }
   } finally { await rm(f.home, { recursive: true, force: true }); }
@@ -521,7 +527,7 @@ test('actual relay workspace asks for tasks itself while its own policy refresh 
       },
       executeOneTask: async () => { tasks.push(relay.elapsed()); return {}; },
     }));
-    assert.deepEqual(tasks, [0, ...Array.from({ length: 20 }, (_, pass) => 60_000 + pass * 3_000)]);
+    assert.deepEqual(tasks, [0, 30_000, ...Array.from({ length: 20 }, (_, pass) => 60_000 + pass * 3_000)]);
   } finally { await rm(f.home, { recursive: true, force: true }); }
 });
 
