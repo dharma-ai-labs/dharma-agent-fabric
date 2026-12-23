@@ -469,39 +469,108 @@ test('actual relay continues task polling during a single in-flight source recon
   } finally { await rm(f.home, { recursive: true, force: true }); }
 });
 
-test('actual idle relay asks for evidence every 30 seconds, and at once after it answered one', async t => {
+test('actual idle relay asks for evidence every minute, and at once after it answered one', async t => {
   const f = await fixture(false);
   const evidence: number[] = []; let tasks = 0; let capsuleSyncs = 0;
   try {
     await runActualRelay(f, 0, message => t.diagnostic(message), false, relay => ({
-      waitForRelayRefresh: async (ms: number) => { relay.advance(ms); if (relay.elapsed() >= 57_000) relay.stop(); },
+      waitForRelayRefresh: async (ms: number) => { relay.advance(ms); if (relay.elapsed() >= 117_000) relay.stop(); },
       syncPendingRetentionCapsules: async () => { capsuleSyncs++; return 0; },
       processEvidenceRequest: async () => { evidence.push(relay.elapsed()); return evidence.length === 2 ? { requestId: 'request' } : {}; },
       executeOneTask: async () => { tasks++; return {}; },
     }));
-    assert.deepEqual(evidence, [0, 30_000, 30_000]);
-    assert.equal(capsuleSyncs, 20, 'pending uploads are still sent on every pass');
-    assert.equal(tasks, 20, 'one workspace still asks for tasks on every pass');
+    assert.deepEqual(evidence, [0, 60_000, 60_000]);
+    assert.equal(capsuleSyncs, 40, 'pending uploads are still sent on every pass');
+    assert.equal(tasks, 40, 'one workspace still asks for tasks on every pass');
   } finally { await rm(f.home, { recursive: true, force: true }); }
 });
 
 test('actual relay workspace skips a task poll that another workspace of this device just made', async t => {
   const f = await fixture(false);
   try {
-    for (const [age, expected] of [[500, [0, 30_000]], [3_000, Array.from({ length: 19 }, (_, pass) => pass * 3_000)]] as const) {
+    for (const [age, expected] of [[500, [0, 120_000]], [3_000, Array.from({ length: 79 }, (_, pass) => pass * 3_000)]] as const) {
       const tasks: number[] = [];
       const pace: { emptyTaskPoll: { at: number; workspaceId: string } | null; taskRunning: boolean } = { emptyTaskPoll: null, taskRunning: false };
       await runActualRelay(f, 0, message => t.diagnostic(message), false, relay => ({ pace,
         waitForRelayRefresh: async (ms: number) => {
           relay.advance(ms);
           pace.emptyTaskPoll = { at: relay.elapsed() - age, workspaceId: 'another-workspace' };
-          if (relay.elapsed() >= 57_000) relay.stop();
+          if (relay.elapsed() >= 237_000) relay.stop();
         },
         executeOneTask: async () => { tasks.push(relay.elapsed()); return {}; },
       }));
       assert.deepEqual(tasks, expected, `another workspace polled ${age} ms ago`);
       assert.equal(pace.emptyTaskPoll?.workspaceId, 'another-workspace');
     }
+  } finally { await rm(f.home, { recursive: true, force: true }); }
+});
+
+test('actual relay workspace asks for tasks itself while its own policy refresh fails', async t => {
+  const f = await fixture(false);
+  const tasks: number[] = []; let refreshes = 0;
+  const pace: { emptyTaskPoll: { at: number; workspaceId: string } | null; taskRunning: boolean } = { emptyTaskPoll: null, taskRunning: false };
+  try {
+    await runActualRelay(f, 0, message => t.diagnostic(message), false, relay => ({ pace,
+      Date: class extends Date { static override now() { return 1_000_000 + relay.elapsed(); } },
+      process: Object.assign(new EventEmitter(), { pid: 123, stderr: { write: () => true } }),
+      syncWorkspacePolicy: async () => { if (++refreshes === 2) throw new Error('fixture session ended'); },
+      waitForRelayRefresh: async (ms: number) => {
+        relay.advance(ms);
+        pace.emptyTaskPoll = { at: relay.elapsed(), workspaceId: 'another-workspace' };
+        if (relay.elapsed() >= 129_000) relay.stop();
+      },
+      executeOneTask: async () => { tasks.push(relay.elapsed()); return {}; },
+    }));
+    assert.deepEqual(tasks, [0, ...Array.from({ length: 20 }, (_, pass) => 60_000 + pass * 3_000)]);
+  } finally { await rm(f.home, { recursive: true, force: true }); }
+});
+
+test('actual relay asks for evidence again a minute after a failed request', async t => {
+  const f = await fixture(false);
+  const evidence: number[] = []; let tasks = 0;
+  try {
+    await runActualRelay(f, 0, message => t.diagnostic(message), false, relay => ({
+      Date: class extends Date { static override now() { return 1_000_000 + relay.elapsed(); } },
+      waitForRelayRefresh: async (ms: number) => { relay.advance(ms); if (relay.elapsed() >= 129_000) relay.stop(); },
+      processEvidenceRequest: async () => { evidence.push(relay.elapsed()); if (evidence.length === 1) throw new Error('fixture refusal'); return {}; },
+      executeOneTask: async () => { tasks++; return {}; },
+    }));
+    assert.deepEqual(evidence, [0, 60_000, 120_000]);
+    assert.equal(tasks, 43, 'tasks are asked for on every pass meanwhile');
+  } finally { await rm(f.home, { recursive: true, force: true }); }
+});
+
+test('actual relay shares its empty task poll and forgets it after a task', async t => {
+  const f = await fixture(false);
+  const seen: unknown[] = [];
+  const pace: { emptyTaskPoll: { at: number; workspaceId: string } | null; taskRunning: boolean } = { emptyTaskPoll: null, taskRunning: false };
+  try {
+    await runActualRelay(f, 0, message => t.diagnostic(message), false, relay => ({ pace,
+      waitForRelayRefresh: async (ms: number) => { relay.advance(ms); if (relay.elapsed() >= 6_000) relay.stop(); },
+      executeOneTask: async () => {
+        seen.push(pace.emptyTaskPoll && { ...pace.emptyTaskPoll });
+        return seen.length === 2 ? { taskId: 'task' } : {};
+      },
+    }));
+    assert.deepEqual(seen, [null, { at: 0, workspaceId: WORKSPACE }, null]);
+    assert.deepEqual({ ...pace.emptyTaskPoll }, { at: 3_000, workspaceId: WORKSPACE });
+  } finally { await rm(f.home, { recursive: true, force: true }); }
+});
+
+test('actual relay ends the task state when a running task fails', async t => {
+  const f = await fixture(false);
+  const earlier = { at: -10_000, workspaceId: 'another-workspace' };
+  const pace: { emptyTaskPoll: { at: number; workspaceId: string } | null; taskRunning: boolean } = { emptyTaskPoll: earlier, taskRunning: false };
+  let running = false;
+  try {
+    await assert.rejects(runActualRelay(f, 0, message => t.diagnostic(message), false, () => ({ pace,
+      executeOneTask: async (_fabric: unknown, _lease: unknown, _exact: unknown, taskStarted?: () => void) => {
+        taskStarted?.(); running = pace.taskRunning; throw new Error('fixture task failure');
+      },
+    })));
+    assert.equal(running, true);
+    assert.equal(pace.taskRunning, false);
+    assert.equal(pace.emptyTaskPoll, earlier);
   } finally { await rm(f.home, { recursive: true, force: true }); }
 });
 
