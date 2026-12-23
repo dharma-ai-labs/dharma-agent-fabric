@@ -31,7 +31,7 @@ export interface LocalCodexSetupReadiness {
   relayPid: number;
   relayPolledAt: string;
   startupBackend: 'systemd-user' | 'container-entrypoint';
-  firstLearning: 'synchronized' | 'no_eligible_history' | 'denied_disclosure';
+  firstLearning: 'synchronized' | 'no_eligible_history' | 'denied_disclosure' | 'deferred_daily_limit';
   verifiedAt: string;
   expiresAt: string;
 }
@@ -72,7 +72,7 @@ export function parseLocalCodexSetupReadiness(value: unknown): LocalCodexSetupRe
     || !Number.isSafeInteger(snapshot.relayPid) || snapshot.relayPid < 1 || snapshot.relayPid > 2147483647
     || typeof snapshot.cliVersion !== 'string' || !/^0\.2\.(?:0|[1-9][0-9]{0,5})$(?![\s\S])/.test(snapshot.cliVersion)
     || !['systemd-user', 'container-entrypoint'].includes(snapshot.startupBackend)
-    || !['synchronized', 'no_eligible_history', 'denied_disclosure'].includes(snapshot.firstLearning)) return invalid();
+    || !['synchronized', 'no_eligible_history', 'denied_disclosure', 'deferred_daily_limit'].includes(snapshot.firstLearning)) return invalid();
   const times = ['relayPolledAt', 'verifiedAt', 'expiresAt'].map(key => {
     const time = snapshot[key];
     if (typeof time !== 'string' || !Number.isFinite(Date.parse(time)) || new Date(time).toISOString() !== time) return invalid();

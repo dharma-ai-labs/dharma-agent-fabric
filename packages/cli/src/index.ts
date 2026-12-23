@@ -185,6 +185,7 @@ import {openCodexSetupOwnedConnection} from './codexSetupOwnedConnection.js';
 import {captureCodexSetupUserPrompt, captureCodexSetupPromptBinding, type CodexSetupPromptBinding} from './codexSetupUserPrompt.js';
 import {requestCodexSetupHostPreparation} from './codexSetupPortalPreparation.js';
 import {preflightCodexSetupSecureStore} from './codexSetupSecureStore.js';
+import {codexSetupSandboxFix} from './codexSetupSandbox.js';
 import {readCodexSetupPublicStdin} from './codexSetupPublicStdin.js';
 import {reserveCodexSetupLaunch} from './codexSetupLaunchReservation.js';
 export {startCodexSetupNativeHost} from './codexSetupNativeHost.js';
@@ -1169,7 +1170,8 @@ async function reserveDailyEvidenceBytes(key: string, bytes: number, policy: Org
     }
     if (ledger.capsuleHashes.includes(key)) return;
     if (ledger.totalBytes + bytes > policy.evidence.maximumDailyUploadBytes) {
-      throw new Error('Organization daily content upload limit would be exceeded.');
+      throw Object.assign(new Error('Organization daily content upload limit would be exceeded.'),
+        { code: DAILY_CONTENT_LIMIT_CODE });
     }
     ledger.totalBytes += bytes;
     ledger.capsuleHashes.push(key);
@@ -2098,12 +2100,21 @@ export async function retryBootstrapOnboarding<T>(
 }
 
 type BootstrapEvidenceSynchronization = {
-  state: 'synchronized' | 'deferred' | 'denied_disclosure';
+  state: 'synchronized' | 'deferred' | 'deferred_daily_limit' | 'denied_disclosure';
   captured: number | null;
   synced: number | null;
-  reason?: 'policy_boundary' | 'capture_unavailable' | 'retention_not_ready';
+  reason?: 'policy_boundary' | 'capture_unavailable' | 'retention_not_ready' | 'daily_limit';
   errorCode?: string;
+  detail?: string;
 };
+
+const DAILY_CONTENT_LIMIT_CODE = 'content_daily_limit_exceeded';
+
+/** The organization's upload allowance for this UTC day is used up, by the server's answer or this device's own count. */
+export function isDailyContentLimit(error: unknown): boolean {
+  const value = error as { serverCode?: unknown; code?: unknown } | null;
+  return value?.serverCode === DAILY_CONTENT_LIMIT_CODE || value?.code === DAILY_CONTENT_LIMIT_CODE;
+}
 
 function bootstrapEvidenceErrorCode(error: unknown): string {
   if (isDefinitiveSecretDisclosureRejection(error)) return 'secret_disclosure_forbidden';
@@ -2116,9 +2127,10 @@ function bootstrapEvidenceErrorCode(error: unknown): string {
     && /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/.test(value)) || 'evidence_capture_failed';
 }
 
-// HQ's capsule validator codes. A definitive one means the server will never accept this exact capsule.
+// A definitive answer with one of these codes means HQ will never accept this exact capsule. HQ checks the skill of a
+// task session against the installation at upload time, so a session that waited is refused once its skill changed.
 const CAPSULE_CONTRACT_REJECTION_CODES: ReadonlySet<string> = new Set([
-  'invalid_trajectory_capsule', 'automatic_capsule_content_forbidden',
+  'invalid_trajectory_capsule', 'automatic_capsule_content_forbidden', 'skill_attribution_invalid',
 ]);
 
 function definitiveCapsuleContractRejection(error: unknown): string | null {
@@ -2157,6 +2169,12 @@ export async function synchronizeBootstrapEvidence(
     const result = await operation();
     return { state: 'synchronized', ...result };
   } catch (error) {
+    // Another device can use up the organization's allowance. The capture has queued its sessions, so setup goes on.
+    if (isDailyContentLimit(error)) {
+      return { state: 'deferred_daily_limit', captured: null, synced: null, reason: 'daily_limit',
+        errorCode: DAILY_CONTENT_LIMIT_CODE,
+        detail: 'The organization used its upload allowance for today. The queued sessions are sent by the relay after 00:00 UTC.' };
+    }
     const errorCode = bootstrapEvidenceErrorCode(error);
     const policyBoundary = /(?:forbidden|redaction|disclosure|policy)/.test(errorCode);
     const retentionNotReady = errorCode === 'agent_fabric_retention_not_ready';
@@ -2188,7 +2206,7 @@ export function requireCompletedBootstrapEvidence(
   result: BootstrapEvidenceSynchronization,
   discovered: number,
 ): void {
-  if (discovered <= 0 || result.state === 'synchronized'
+  if (discovered <= 0 || result.state === 'synchronized' || result.state === 'deferred_daily_limit'
     || (result.reason === 'retention_not_ready' && result.errorCode === 'agent_fabric_retention_not_ready')) return;
   const detail = [result.reason, result.errorCode].filter(Boolean).join(':');
   throw new Error(
@@ -3359,7 +3377,7 @@ export async function createCodexBootstrapCompletionOwner(scope: BootstrapHostSc
         await scope.step(() => assertCodexSetupExecutionLease(lease, prepared.intent));
         const workflow = result.workflowReadiness as Record<string, unknown> | undefined;
         if (result.ok !== true || result.stage !== 'complete' || !workflow
-          || !['synchronized', 'no_eligible_history', 'denied_disclosure'].includes(String(workflow.firstLearning))) {
+          || !['synchronized', 'no_eligible_history', 'denied_disclosure', 'deferred_daily_limit'].includes(String(workflow.firstLearning))) {
           // A startup refusal names its own fixed code; the prefix keeps a later failure with the same code apart.
           const reported = result.stage === 'startup_preflight' ? `startup_preflight:${result.code}` : result.stage;
           if (observeFailure) reportCodexSetupFailure(observeFailure,
@@ -3654,6 +3672,11 @@ async function codexPortalSetup(flags: Map<string, string | boolean>): Promise<O
     if (hostChecks && await systemdUserBusSecureStoreUnavailable({home: dharmaHome()})) {
       return {ok: false, stage: 'setup_secure_store_unavailable', code: 'setup_secure_store_unavailable',
         effects: false, fix: unitBusStoreFix};
+    }
+    const sandboxFix = hostChecks ? await codexSetupSandboxFix() : null;
+    if (sandboxFix) {
+      return {ok: false, stage: 'setup_codex_sandbox_unavailable', code: 'setup_codex_sandbox_unavailable',
+        effects: false, fix: sandboxFix};
     }
     // The owned session makes these startup checks too, but only after the prompt, a reservation and a model turn are
     // spent. A device enrolled elsewhere keeps the connection check that comes before them.
@@ -4226,6 +4249,7 @@ async function bootstrap(flags: Map<string, string | boolean>, hostScope?: Boots
   const policyPath = resolve(workspace, '.dharma', 'approved-policy.json');
   const firstLearning = (onboarded as Record<string, unknown>).firstLearningEvidence as Record<string, unknown> | undefined;
   const firstLearningReady = firstLearning?.state === 'synchronized' || firstLearning?.state === 'denied_disclosure'
+    || firstLearning?.state === 'deferred_daily_limit'
     || joinedBindingId !== null && firstLearning?.state === 'shared_package_inherited';
   const relay = setupRelay ?? (flags.has('no-relay-daemon')
     ? { started: false, ...(await waitForRelayReadiness()) }
@@ -5063,7 +5087,15 @@ async function capture(flags: Map<string, string | boolean>, batch = false): Pro
   try {
     const capsules = [];
     const syncResults = [];
-    if (fabric) await syncPendingRetentionCapsules(vault, fabric, policy, registered.workspaceId);
+    // Once a batch meets the daily limit it queues its remaining sessions without an upload; the relay sends them later.
+    let dailyLimit: unknown = null;
+    if (fabric) {
+      try { await syncPendingRetentionCapsules(vault, fabric, policy, registered.workspaceId); }
+      catch (error) {
+        if (!batch || !isDailyContentLimit(error)) throw error;
+        dailyLimit = error;
+      }
+    }
     const echoDigests = excludedValueDigestsBySource(sessions, policy, registered.workspaceId,
       new Set((batch ? sessions : [session]).map((selected) => selected.sourcePath)));
     for (const selected of batch ? sessions : [session]) {
@@ -5130,6 +5162,7 @@ async function capture(flags: Map<string, string | boolean>, batch = false): Pro
       capsules.push(capsule);
       if (fabric) {
         await vault.queueCapsuleSync(capsule.trajectoryId, capsule.revision);
+        if (dailyLimit) continue;
         try {
           await reserveDailyContentUpload(capsule as unknown as Record<string, unknown>, policy);
           // An unknown delivery outcome retains the local advisory reservation.
@@ -5139,11 +5172,14 @@ async function capture(flags: Map<string, string | boolean>, batch = false): Pro
           if (isDefinitiveSecretDisclosureRejection(error)) {
             await vault.discardPendingCapsuleSync(capsule.trajectoryId, capsule.revision, 'secret_disclosure_forbidden');
           }
-          throw error;
+          if (!batch || !isDailyContentLimit(error)) throw error;
+          dailyLimit = error;
+          continue;
         }
         await vault.markCapsuleSynced(capsule.trajectoryId, capsule.revision);
       }
     }
+    if (dailyLimit) throw dailyLimit;
     const output = flags.get('output');
     if (!batch) {
       const capsule = capsules[0]!;
@@ -8563,15 +8599,24 @@ async function finalizeRecoveredSignedTaskTrajectories(
       });
       continue;
     }
-    const trajectory = await syncSignedTaskTrajectory({
-      fabric, policy: recoveryPolicy, workspace,
-      prepared: {
-        capsule,
-        rawTurn,
-        rawContentId: recovery.prepared.rawContentId,
-        session: recovery.prepared.session,
-      },
-    });
+    let trajectory: Record<string, unknown>;
+    try {
+      trajectory = await syncSignedTaskTrajectory({
+        fabric, policy: recoveryPolicy, workspace,
+        prepared: {
+          capsule,
+          rawTurn,
+          rawContentId: recovery.prepared.rawContentId,
+          session: recovery.prepared.session,
+        },
+      });
+    } catch (error) {
+      // The capsule is already in the upload queue. The relay sends it when the allowance is new, or retires it when
+      // HQ refuses it for good. Throwing here would stop every workspace loop that starts on this device.
+      const reason = isDailyContentLimit(error) ? DAILY_CONTENT_LIMIT_CODE : definitiveCapsuleContractRejection(error);
+      if (!reason) throw error;
+      trajectory = { ok: false, status: 'queued', reason, trajectoryId: capsule.trajectoryId, revision: capsule.revision };
+    }
     await fabric.acknowledgeRecoveredTaskCompletion(completion.taskId, completion.receiptHash);
     const cleanupVault = await openBootstrapVault({
       root: resolve(dharmaHome(), 'vault'),
@@ -8588,11 +8633,13 @@ async function executeOneTask(
   fabric: AgentFabricClient,
   leaseSeconds: number,
   exactStudyTask?: { taskId: string; workspaceId: string },
+  taskStarted?: () => void,
 ): Promise<Record<string, unknown>> {
   const polled = await fabric.pollTask(leaseSeconds, exactStudyTask?.taskId);
   if (exactStudyTask) assertStudyExactPoll(polled, exactStudyTask.taskId, exactStudyTask.workspaceId);
   const taskRow = polled.task as { envelope?: TaskEnvelope } | null | undefined;
   if (!taskRow?.envelope) return { ok: true, task: null };
+  taskStarted?.();
   const task = taskRow.envelope;
   const workspace = (await registry()).find((item) => item.workspaceId === task.workspaceId);
   if (!workspace) throw new Error('Task workspace is not registered on this device.');
@@ -10439,6 +10486,7 @@ async function relayStart(flags: Map<string, string | boolean>,
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   const serialized = serializeRelayWork();
+  const pace: RelayPace = { emptyTaskPoll: null, taskRunning: false };
   try {
     if (flags.has('once')) return await relayWorkspaceLoop(flags, controller.signal, serialized);
     const relayPidState = stat(resolve(dharmaHome(), 'relay', 'relay.pid'))
@@ -10467,7 +10515,7 @@ async function relayStart(flags: Map<string, string | boolean>,
       const records = JSON.parse(await readFile(workspaceRegistryPath(), 'utf8')) as WorkspaceRecord[];
       if (!Array.isArray(records)) throw new Error('Invalid workspace registry.');
       return selectRepositoryRelayRegistrations(records, config, loadOrganizationPolicy);
-    }, run: (row, signal) => relayWorkspaceLoop(new Map([...flags, ['policy', row.policyPath]]), signal, serialized, recordRelayFailure),
+    }, run: (row, signal) => relayWorkspaceLoop(new Map([...flags, ['policy', row.policyPath]]), signal, serialized, recordRelayFailure, pace),
     observe: async event => {
       process.stderr.write(`${JSON.stringify({ event: 'repository_relay', ...event })}\n`);
       await recordRelayFailure(event);
@@ -10494,9 +10542,17 @@ async function relayStartWithFailureReceipt(flags: Map<string, string | boolean>
   }
 }
 
+/** What the workspace loops of one relay process share. Every loop asks for the tasks of the whole device. */
+interface RelayPace {
+  /** The last task poll that found no task, on the `performance.now()` clock. */
+  emptyTaskPoll: { at: number; workspaceId: string } | null;
+  taskRunning: boolean;
+}
+
 async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: AbortSignal,
   serialized: ReturnType<typeof serializeRelayWork>,
-  recordStageFailure?: (event: RepositoryRelayObservation) => Promise<void>): Promise<Output> {
+  recordStageFailure?: (event: RepositoryRelayObservation) => Promise<void>,
+  pace: RelayPace = { emptyTaskPoll: null, taskRunning: false }): Promise<Output> {
   signal.throwIfAborted();
   const policyPath = resolve(required(flags, 'policy'));
   const declaredPolicy = await loadOrganizationPolicy(policyPath);
@@ -10542,9 +10598,13 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
   let evidenceResponsesCompleted = 0;
   let trajectorySyncsCompleted = 0;
   let nextPolicyRefreshAt = 0;
+  const pollReceiptMs = 30_000;
   let lastPollReceiptAt = 0;
   let evidencePolicyFresh = false;
   let nextEvidenceSyncAt = 0;
+  // Evidence requests are rare and stay open for minutes; an empty answer is asked again after this time.
+  const idleEvidencePollMs = 60_000;
+  let nextEvidencePollAt = 0;
   const repositorySourceWatcher = new RepositorySourceWatcher();
   const blockedRepositorySourceRetry = new BlockedRepositorySourceRetry();
   let repositorySourceBaselineAvailable = true;
@@ -10613,6 +10673,8 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
     ...(await readRelaySkillActivationState(dharmaHome(), canonicalWorkspace.workspaceId))?.providers };
   let nextSkillActivationAt = 0;
   const skillPreparationPump = startSkillPreparationPump({
+    // An idle loop already asks for skills once a minute below; only a running task keeps it from doing so.
+    due: () => pace.taskRunning,
     prepare: async assertRunning => {
       await prepareProvidersIndependently(providerAdapters, assertRunning, async adapter => {
         assertRunning();
@@ -10786,21 +10848,23 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
         } catch { repositorySourceFailures += 1; }
       }
       let evidenceRequestId: string | undefined;
-      if (canonicalWorkspace.accessMode !== 'knowledge_only' && evidencePolicyFresh && !stopping
-        && Date.now() >= nextEvidenceSyncAt) {
+      if (evidencePolicyFresh && !stopping && Date.now() >= nextEvidenceSyncAt) {
         // A failed evidence pass is logged and retried after a back-off; the task poll below still runs.
         const isolated = await isolateRelayEvidenceStage(() => withRepositoryRelayStage('evidence_sync', async () => {
           const synced = await withRepositoryRelayStage('pending_capsule_sync', () =>
             deferUnavailableRelayRetention(() => syncPendingRetentionCapsules(
               vault, fabric, policy, canonicalWorkspace.workspaceId)));
           if (synced.state === 'deferred') return synced;
+          // A knowledge-only workspace answers no evidence requests, but its own tasks can leave sessions in the queue.
+          if (canonicalWorkspace.accessMode === 'knowledge_only' || performance.now() < nextEvidencePollAt) {
+            return { state: 'completed' as const, value: { synced: synced.value, evidenceRequestId: undefined } };
+          }
           const evidence = await withRepositoryRelayStage('evidence_request', () =>
             deferUnavailableRelayRetention(() => processEvidenceRequest(fabric, policy, canonicalWorkspace.workspaceId)));
           if (evidence.state === 'deferred') return evidence;
-          return { state: 'completed' as const, value: {
-            synced: synced.value,
-            evidenceRequestId: typeof evidence.value.requestId === 'string' ? evidence.value.requestId : undefined,
-          } };
+          const requestId = typeof evidence.value.requestId === 'string' ? evidence.value.requestId : undefined;
+          nextEvidencePollAt = requestId ? 0 : performance.now() + idleEvidencePollMs;
+          return { state: 'completed' as const, value: { synced: synced.value, evidenceRequestId: requestId } };
         }), { signal, report: failure => {
           process.stderr.write(`${JSON.stringify({ event: 'relay_evidence_sync_failed',
             workspaceId: canonicalWorkspace.workspaceId, ...failure })}\n`);
@@ -10854,11 +10918,23 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
             ...sessionFailureDetail(error) })}\n`);
         }
       }
+      let taskPolled = false;
       const result = await withRepositoryRelayStage('task_poll', () => serialized(async () => {
         if (stopping) return { taskId: null };
-        return executeOneTask(fabric, leaseSeconds);
+        // Another loop's empty poll answers for this one too, except when this workspace's own poll receipt is due:
+        // setup and status read its age. A loop whose own policy refresh fails also polls itself, because only a
+        // failed task poll restarts it with a new device session.
+        const empty = pace.emptyTaskPoll;
+        if (empty && empty.workspaceId !== canonicalWorkspace.workspaceId && performance.now() - empty.at < pollMs
+          && evidencePolicyFresh && Date.now() - lastPollReceiptAt < pollReceiptMs) return { taskId: null };
+        taskPolled = true;
+        try {
+          const outcome = await executeOneTask(fabric, leaseSeconds, undefined, () => { pace.taskRunning = true; });
+          pace.emptyTaskPoll = outcome.taskId ? null : { at: performance.now(), workspaceId: canonicalWorkspace.workspaceId };
+          return outcome;
+        } finally { pace.taskRunning = false; }
       }));
-      if (!stopping && Date.now() - lastPollReceiptAt >= 30_000) {
+      if (taskPolled && !stopping && Date.now() - lastPollReceiptAt >= pollReceiptMs) {
         const observation = {
           at: new Date().toISOString(), workspaceId: canonicalWorkspace.workspaceId, version: VERSION, pid: process.pid,
         };

@@ -318,7 +318,8 @@ test('symlinked pointer does not modify its foreign target', async () => {
 // initialization. Authorization, transport, vault and OS-lock boundaries are injected;
 // this qualifies staging ownership only, never enrollment, native locking or live use.
 async function runActualRelay(f: Awaited<ReturnType<typeof fixture>>, cycles: number,
-  diagnostic: (message: string) => void, holdSourceScan = false) {
+  diagnostic: (message: string) => void, holdSourceScan = false,
+  idle?: (tools: { elapsed(): number; advance(ms: number): void; stop(): void }) => Record<string, unknown>) {
   const source = await readFile(new URL('./index.js', import.meta.url), 'utf8');
   diagnostic(`synthetic production-caller source=${sha256(await readFile(new URL('../src/index.ts', import.meta.url)))} emitted=${sha256(source)}`);
   const ast = ts.createSourceFile('index.js', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
@@ -337,7 +338,7 @@ async function runActualRelay(f: Awaited<ReturnType<typeof fixture>>, cycles: nu
   let elapsedMs = 0; let activations = 0;
   const events: string[] = [];
   const flags = new Map<string, string | boolean>([['policy', join(f.home, '.dharma', 'approved-policy.json')]]);
-  if (!holdSourceScan) flags.set('once', true);
+  if (!holdSourceScan && !idle) flags.set('once', true);
   const workspace = { path: f.home, workspaceId: WORKSPACE, organizationId: 'org_test',
     repositoryAgentId: f.record.repositoryAgentId, repositoryBindingId: '77777777-7777-4777-8777-777777777777' };
   const policy = { revision: 1, fixture: 'synthetic-staging-policy' };
@@ -349,8 +350,8 @@ async function runActualRelay(f: Awaited<ReturnType<typeof fixture>>, cycles: nu
     assert.ok(resolved === f.home || resolved.startsWith(f.home + sep), 'fixture filesystem containment');
     return resolved;
   };
-  const result = await new Script(`${declaration}\nrelayWorkspaceLoop(flags, signal, serialized);`, { filename: 'synthetic-relay-staging-fixture.js' }).runInNewContext({
-    flags, process: processFixture, performance: { now: () => elapsedMs }, Date, Map, Promise, Number, Error,
+  const result = await new Script(`${declaration}\nrelayWorkspaceLoop(flags, signal, serialized, undefined, pace);`, { filename: 'synthetic-relay-staging-fixture.js' }).runInNewContext({
+    flags, pace: undefined, process: processFixture, performance: { now: () => elapsedMs }, Date, Map, Promise, Number, Error,
     signal: controller.signal, serialized: (operation: () => Promise<unknown>) => operation(),
     readFile: (path: string, encoding: 'utf8') => readFile(checkedPath(path), encoding),
     waitForRelayRefresh: async () => {},
@@ -430,7 +431,9 @@ async function runActualRelay(f: Awaited<ReturnType<typeof fixture>>, cycles: nu
     },
     writeJsonAtomic: async () => {},
     relaySkillActivationPath, nextSkillActivationResult, skillActivationErrorCode,
+    ...idle?.({ elapsed: () => elapsedMs, advance: ms => { elapsedMs += ms; }, stop: () => controller.abort() }),
   }) as Record<string, unknown>;
+  if (idle) return { result, roots };
   assert.equal(vaultCloses, 1); assert.equal(transportCalls, holdSourceScan ? 2 : 1);
   assert.equal(sourceScans, 1, 'source scan must remain single-flight');
   assert.equal(candidatePolls, 1, 'candidate polling must wait until the in-flight scan is applied');
@@ -463,6 +466,149 @@ test('actual relay continues task polling during a single in-flight source recon
     const { result } = await runActualRelay(f, 0, message => t.diagnostic(message), true);
     assert.equal(result.repositorySourceState, 'fixture_unchanged');
     assert.equal(result.repositorySourceFailures, 0);
+  } finally { await rm(f.home, { recursive: true, force: true }); }
+});
+
+test('actual idle relay asks for evidence every minute, and at once after it answered one', async t => {
+  const f = await fixture(false);
+  const evidence: number[] = []; let tasks = 0; let capsuleSyncs = 0;
+  try {
+    await runActualRelay(f, 0, message => t.diagnostic(message), false, relay => ({
+      waitForRelayRefresh: async (ms: number) => { relay.advance(ms); if (relay.elapsed() >= 117_000) relay.stop(); },
+      syncPendingRetentionCapsules: async () => { capsuleSyncs++; return 0; },
+      processEvidenceRequest: async () => { evidence.push(relay.elapsed()); return evidence.length === 2 ? { requestId: 'request' } : {}; },
+      executeOneTask: async () => { tasks++; return {}; },
+    }));
+    assert.deepEqual(evidence, [0, 60_000, 60_000]);
+    assert.equal(capsuleSyncs, 40, 'pending uploads are still sent on every pass');
+    assert.equal(tasks, 40, 'one workspace still asks for tasks on every pass');
+  } finally { await rm(f.home, { recursive: true, force: true }); }
+});
+
+test('actual relay of a knowledge-only workspace sends its queued sessions and asks for no evidence', async t => {
+  const f = await fixture(false);
+  let sent = 0; let evidence = 0; let tasks = 0;
+  try {
+    await runActualRelay(f, 0, message => t.diagnostic(message), false, relay => ({
+      registry: async () => [{ path: f.home, workspaceId: WORKSPACE, organizationId: 'org_test', accessMode: 'knowledge_only',
+        repositoryAgentId: f.record.repositoryAgentId, repositoryBindingId: '77777777-7777-4777-8777-777777777777' }],
+      waitForRelayRefresh: async (ms: number) => { relay.advance(ms); if (relay.elapsed() >= 6_000) relay.stop(); },
+      syncPendingRetentionCapsules: async () => { sent++; return 0; },
+      processEvidenceRequest: async () => { evidence++; return {}; },
+      executeOneTask: async () => { tasks++; return {}; },
+    }));
+    assert.deepEqual({ sent, evidence, tasks }, { sent: 2, evidence: 0, tasks: 2 });
+  } finally { await rm(f.home, { recursive: true, force: true }); }
+});
+
+test('actual relay workspace skips a task poll that another workspace of this device just made', async t => {
+  const f = await fixture(false);
+  try {
+    for (const [age, expected] of [[500, Array.from({ length: 8 }, (_, poll) => poll * 30_000)], [3_000, Array.from({ length: 79 }, (_, pass) => pass * 3_000)]] as const) {
+      const tasks: number[] = []; const receipts: number[] = [];
+      const pace: { emptyTaskPoll: { at: number; workspaceId: string } | null; taskRunning: boolean } = { emptyTaskPoll: null, taskRunning: false };
+      await runActualRelay(f, 0, message => t.diagnostic(message), false, relay => ({ pace,
+        Date: class extends Date { static override now() { return 1_000_000 + relay.elapsed(); } },
+        writeJsonAtomic: async (path: string) => {
+          if (path.endsWith(join(WORKSPACE, 'last-successful-poll.json'))) receipts.push(relay.elapsed());
+        },
+        waitForRelayRefresh: async (ms: number) => {
+          relay.advance(ms);
+          pace.emptyTaskPoll = { at: relay.elapsed() - age, workspaceId: 'another-workspace' };
+          if (relay.elapsed() >= 237_000) relay.stop();
+        },
+        executeOneTask: async () => { tasks.push(relay.elapsed()); return {}; },
+      }));
+      assert.deepEqual(tasks, expected, `another workspace polled ${age} ms ago`);
+      // Setup's readiness proof refuses a poll receipt older than a minute, so sharing must not make receipts older.
+      assert.deepEqual(receipts, Array.from({ length: 8 }, (_, poll) => poll * 30_000));
+      assert.equal(pace.emptyTaskPoll?.workspaceId, 'another-workspace');
+    }
+  } finally { await rm(f.home, { recursive: true, force: true }); }
+});
+
+test('actual relay workspace asks for tasks itself while its own policy refresh fails', async t => {
+  const f = await fixture(false);
+  const tasks: number[] = []; let refreshes = 0;
+  const pace: { emptyTaskPoll: { at: number; workspaceId: string } | null; taskRunning: boolean } = { emptyTaskPoll: null, taskRunning: false };
+  try {
+    await runActualRelay(f, 0, message => t.diagnostic(message), false, relay => ({ pace,
+      Date: class extends Date { static override now() { return 1_000_000 + relay.elapsed(); } },
+      process: Object.assign(new EventEmitter(), { pid: 123, stderr: { write: () => true } }),
+      syncWorkspacePolicy: async () => { if (++refreshes === 2) throw new Error('fixture session ended'); },
+      waitForRelayRefresh: async (ms: number) => {
+        relay.advance(ms);
+        pace.emptyTaskPoll = { at: relay.elapsed(), workspaceId: 'another-workspace' };
+        if (relay.elapsed() >= 129_000) relay.stop();
+      },
+      executeOneTask: async () => { tasks.push(relay.elapsed()); return {}; },
+    }));
+    // The refresh works again at 120,000. The receipt from 90,000 is due in that pass, and the later passes share again.
+    assert.deepEqual(tasks, [0, 30_000, ...Array.from({ length: 21 }, (_, pass) => 60_000 + pass * 3_000)]);
+  } finally { await rm(f.home, { recursive: true, force: true }); }
+});
+
+test('actual relay asks for evidence again a minute after a failed request', async t => {
+  const f = await fixture(false);
+  const evidence: number[] = []; let tasks = 0;
+  try {
+    await runActualRelay(f, 0, message => t.diagnostic(message), false, relay => ({
+      Date: class extends Date { static override now() { return 1_000_000 + relay.elapsed(); } },
+      waitForRelayRefresh: async (ms: number) => { relay.advance(ms); if (relay.elapsed() >= 129_000) relay.stop(); },
+      processEvidenceRequest: async () => { evidence.push(relay.elapsed()); if (evidence.length === 1) throw new Error('fixture refusal'); return {}; },
+      executeOneTask: async () => { tasks++; return {}; },
+    }));
+    assert.deepEqual(evidence, [0, 60_000, 120_000]);
+    assert.equal(tasks, 43, 'tasks are asked for on every pass meanwhile');
+  } finally { await rm(f.home, { recursive: true, force: true }); }
+});
+
+test('actual relay shares its empty task poll and forgets it after a task', async t => {
+  const f = await fixture(false);
+  const seen: unknown[] = [];
+  const pace: { emptyTaskPoll: { at: number; workspaceId: string } | null; taskRunning: boolean } = { emptyTaskPoll: null, taskRunning: false };
+  try {
+    await runActualRelay(f, 0, message => t.diagnostic(message), false, relay => ({ pace,
+      waitForRelayRefresh: async (ms: number) => { relay.advance(ms); if (relay.elapsed() >= 6_000) relay.stop(); },
+      executeOneTask: async () => {
+        seen.push(pace.emptyTaskPoll && { ...pace.emptyTaskPoll });
+        return seen.length === 2 ? { taskId: 'task' } : {};
+      },
+    }));
+    assert.deepEqual(seen, [null, { at: 0, workspaceId: WORKSPACE }, null]);
+    assert.deepEqual({ ...pace.emptyTaskPoll }, { at: 3_000, workspaceId: WORKSPACE });
+  } finally { await rm(f.home, { recursive: true, force: true }); }
+});
+
+test('actual relay ends the task state when a running task fails', async t => {
+  const f = await fixture(false);
+  const earlier = { at: -10_000, workspaceId: 'another-workspace' };
+  const pace: { emptyTaskPoll: { at: number; workspaceId: string } | null; taskRunning: boolean } = { emptyTaskPoll: earlier, taskRunning: false };
+  let running = false;
+  try {
+    await assert.rejects(runActualRelay(f, 0, message => t.diagnostic(message), false, () => ({ pace,
+      executeOneTask: async (_fabric: unknown, _lease: unknown, _exact: unknown, taskStarted?: () => void) => {
+        taskStarted?.(); running = pace.taskRunning; throw new Error('fixture task failure');
+      },
+    })));
+    assert.equal(running, true);
+    assert.equal(pace.taskRunning, false);
+    assert.equal(pace.emptyTaskPoll, earlier);
+  } finally { await rm(f.home, { recursive: true, force: true }); }
+});
+
+test('actual relay prepares skills in the background only while a task runs', async t => {
+  const f = await fixture(false);
+  let due: (() => boolean) | undefined; const seen: Array<boolean | undefined> = [];
+  try {
+    await runActualRelay(f, 0, message => t.diagnostic(message), false, relay => ({
+      startSkillPreparationPump: (input: { due?: () => boolean }) => { due = input.due; return { requestStop: () => {}, stop: async () => {} }; },
+      waitForRelayRefresh: async () => { seen.push(due?.()); relay.stop(); },
+      executeOneTask: async (_fabric: unknown, _lease: unknown, _exact: unknown, taskStarted?: () => void) => {
+        seen.push(due?.()); taskStarted?.(); seen.push(due?.()); return {};
+      },
+    }));
+    assert.deepEqual(seen, [false, true, false]);
   } finally { await rm(f.home, { recursive: true, force: true }); }
 });
 

@@ -733,7 +733,7 @@ test('an isolated evidence failure is recorded in the workspace failure history 
   const { readFile } = await import('node:fs/promises');
   const source = await readFile(new URL('../src/index.ts', import.meta.url), 'utf8');
   const start = source.slice(source.indexOf('async function relayStart('), source.indexOf('async function relayStartWithFailureReceipt('));
-  assert.match(start, /run: \(row, signal\) => relayWorkspaceLoop\([^;]*serialized, recordRelayFailure\)/);
+  assert.match(start, /run: \(row, signal\) => relayWorkspaceLoop\([^;]*serialized, recordRelayFailure, pace\)/);
   const loop = source.slice(source.indexOf('async function relayWorkspaceLoop('), source.indexOf('export async function run('));
   assert.match(loop, /workspaceId: canonicalWorkspace\.workspaceId, record: recordStageFailure/);
 });
