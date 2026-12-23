@@ -173,6 +173,8 @@ export async function runNamedSessionService(input: {
   retainRepositoryState?(capture: CodexLocalWorkCapture): Promise<import('./namedSessionRepositoryState.js').NamedSessionRepositoryStateDisposition>;
   syncTaskExports?(): Promise<import('./namedSessionTaskExportSync.js').NamedSessionTaskExportSyncResult>;
   withActivationBoundary<T>(operation: (repositoryContext?: string) => Promise<T>, work?: { workId: string }): Promise<T>;
+  /** Time from an empty inbox to the next request for it. */
+  idleInboxPollMs?: number;
   signal: AbortSignal;
 }) {
   if (process.platform !== 'linux') throw new Error('codex_session_sandbox_unqualified');
@@ -405,6 +407,7 @@ export async function runNamedSessionService(input: {
     });
     await chmod(paths.socket, 0o600); await health();
     let nextExportSyncAt = 0;
+    let nextInboxPollAt = 0;
     while (!closing && !input.signal.aborted) {
       if (admission.snapshot().state !== 'open') {
         await new Promise<void>(resolveWait => {
@@ -426,16 +429,19 @@ export async function runNamedSessionService(input: {
         nextExportSyncAt = Date.now() + 30000;
         await health();
       }
-      let result: Awaited<ReturnType<NonNullable<typeof owner>['runNext']>>;
-      try { result = await enqueue(() => input.withActivationBoundary(() =>
-        owner!.runNext({loadRepositoryContext: input.readPeerRepositoryContext}))); }
-      catch (error) {
-        if (closing || input.signal.aborted) break;
-        if (error instanceof Error && error.message === 'named_session_quiesced') continue;
-        throw error;
+      if (performance.now() >= nextInboxPollAt) {
+        let result: Awaited<ReturnType<NonNullable<typeof owner>['runNext']>>;
+        try { result = await enqueue(() => input.withActivationBoundary(() =>
+          owner!.runNext({loadRepositoryContext: input.readPeerRepositoryContext}))); }
+        catch (error) {
+          if (closing || input.signal.aborted) break;
+          if (error instanceof Error && error.message === 'named_session_quiesced') continue;
+          throw error;
+        }
+        lastObservation = result; await health();
+        if (result.state === 'reply_pending') throw new Error('named_session_reply_pending');
+        nextInboxPollAt = result.state === 'idle' ? performance.now() + (input.idleInboxPollMs ?? 5000) : 0;
       }
-      lastObservation = result; await health();
-      if (result.state === 'reply_pending') throw new Error('named_session_reply_pending');
       await new Promise<void>(resolveWait => {
         const done = () => { clearTimeout(timer); input.signal.removeEventListener('abort', done); resolveWait(); };
         const timer = setTimeout(done, 1000); input.signal.addEventListener('abort', done, { once: true });

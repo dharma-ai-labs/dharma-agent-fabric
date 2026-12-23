@@ -8588,11 +8588,13 @@ async function executeOneTask(
   fabric: AgentFabricClient,
   leaseSeconds: number,
   exactStudyTask?: { taskId: string; workspaceId: string },
+  taskStarted?: () => void,
 ): Promise<Record<string, unknown>> {
   const polled = await fabric.pollTask(leaseSeconds, exactStudyTask?.taskId);
   if (exactStudyTask) assertStudyExactPoll(polled, exactStudyTask.taskId, exactStudyTask.workspaceId);
   const taskRow = polled.task as { envelope?: TaskEnvelope } | null | undefined;
   if (!taskRow?.envelope) return { ok: true, task: null };
+  taskStarted?.();
   const task = taskRow.envelope;
   const workspace = (await registry()).find((item) => item.workspaceId === task.workspaceId);
   if (!workspace) throw new Error('Task workspace is not registered on this device.');
@@ -10439,6 +10441,7 @@ async function relayStart(flags: Map<string, string | boolean>,
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   const serialized = serializeRelayWork();
+  const pace: RelayPace = { emptyTaskPoll: null, taskRunning: false };
   try {
     if (flags.has('once')) return await relayWorkspaceLoop(flags, controller.signal, serialized);
     const relayPidState = stat(resolve(dharmaHome(), 'relay', 'relay.pid'))
@@ -10467,7 +10470,7 @@ async function relayStart(flags: Map<string, string | boolean>,
       const records = JSON.parse(await readFile(workspaceRegistryPath(), 'utf8')) as WorkspaceRecord[];
       if (!Array.isArray(records)) throw new Error('Invalid workspace registry.');
       return selectRepositoryRelayRegistrations(records, config, loadOrganizationPolicy);
-    }, run: (row, signal) => relayWorkspaceLoop(new Map([...flags, ['policy', row.policyPath]]), signal, serialized, recordRelayFailure),
+    }, run: (row, signal) => relayWorkspaceLoop(new Map([...flags, ['policy', row.policyPath]]), signal, serialized, recordRelayFailure, pace),
     observe: async event => {
       process.stderr.write(`${JSON.stringify({ event: 'repository_relay', ...event })}\n`);
       await recordRelayFailure(event);
@@ -10494,9 +10497,17 @@ async function relayStartWithFailureReceipt(flags: Map<string, string | boolean>
   }
 }
 
+/** What the workspace loops of one relay process share. Every loop asks for the tasks of the whole device. */
+interface RelayPace {
+  /** The last task poll that found no task, on the `performance.now()` clock. */
+  emptyTaskPoll: { at: number; workspaceId: string } | null;
+  taskRunning: boolean;
+}
+
 async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: AbortSignal,
   serialized: ReturnType<typeof serializeRelayWork>,
-  recordStageFailure?: (event: RepositoryRelayObservation) => Promise<void>): Promise<Output> {
+  recordStageFailure?: (event: RepositoryRelayObservation) => Promise<void>,
+  pace: RelayPace = { emptyTaskPoll: null, taskRunning: false }): Promise<Output> {
   signal.throwIfAborted();
   const policyPath = resolve(required(flags, 'policy'));
   const declaredPolicy = await loadOrganizationPolicy(policyPath);
@@ -10545,6 +10556,13 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
   let lastPollReceiptAt = 0;
   let evidencePolicyFresh = false;
   let nextEvidenceSyncAt = 0;
+  // Evidence requests are rare and stay open for minutes; an empty answer is asked again after this time.
+  const idleEvidencePollMs = 60_000;
+  let nextEvidencePollAt = 0;
+  // Only a failed task poll restarts this loop with a new device session, so each loop still polls this often,
+  // and on every pass while its own policy refresh fails.
+  const ownTaskPollMs = 120_000;
+  let ownTaskPollAt = -Infinity;
   const repositorySourceWatcher = new RepositorySourceWatcher();
   const blockedRepositorySourceRetry = new BlockedRepositorySourceRetry();
   let repositorySourceBaselineAvailable = true;
@@ -10613,6 +10631,8 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
     ...(await readRelaySkillActivationState(dharmaHome(), canonicalWorkspace.workspaceId))?.providers };
   let nextSkillActivationAt = 0;
   const skillPreparationPump = startSkillPreparationPump({
+    // An idle loop already asks for skills once a minute below; only a running task keeps it from doing so.
+    due: () => pace.taskRunning,
     prepare: async assertRunning => {
       await prepareProvidersIndependently(providerAdapters, assertRunning, async adapter => {
         assertRunning();
@@ -10794,13 +10814,15 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
             deferUnavailableRelayRetention(() => syncPendingRetentionCapsules(
               vault, fabric, policy, canonicalWorkspace.workspaceId)));
           if (synced.state === 'deferred') return synced;
+          if (performance.now() < nextEvidencePollAt) {
+            return { state: 'completed' as const, value: { synced: synced.value, evidenceRequestId: undefined } };
+          }
           const evidence = await withRepositoryRelayStage('evidence_request', () =>
             deferUnavailableRelayRetention(() => processEvidenceRequest(fabric, policy, canonicalWorkspace.workspaceId)));
           if (evidence.state === 'deferred') return evidence;
-          return { state: 'completed' as const, value: {
-            synced: synced.value,
-            evidenceRequestId: typeof evidence.value.requestId === 'string' ? evidence.value.requestId : undefined,
-          } };
+          const requestId = typeof evidence.value.requestId === 'string' ? evidence.value.requestId : undefined;
+          nextEvidencePollAt = requestId ? 0 : performance.now() + idleEvidencePollMs;
+          return { state: 'completed' as const, value: { synced: synced.value, evidenceRequestId: requestId } };
         }), { signal, report: failure => {
           process.stderr.write(`${JSON.stringify({ event: 'relay_evidence_sync_failed',
             workspaceId: canonicalWorkspace.workspaceId, ...failure })}\n`);
@@ -10854,11 +10876,21 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
             ...sessionFailureDetail(error) })}\n`);
         }
       }
+      let taskPolled = false;
       const result = await withRepositoryRelayStage('task_poll', () => serialized(async () => {
         if (stopping) return { taskId: null };
-        return executeOneTask(fabric, leaseSeconds);
+        const empty = pace.emptyTaskPoll;
+        if (empty && empty.workspaceId !== canonicalWorkspace.workspaceId && performance.now() - empty.at < pollMs
+          && evidencePolicyFresh && performance.now() - ownTaskPollAt < ownTaskPollMs) return { taskId: null };
+        taskPolled = true;
+        ownTaskPollAt = performance.now();
+        try {
+          const outcome = await executeOneTask(fabric, leaseSeconds, undefined, () => { pace.taskRunning = true; });
+          pace.emptyTaskPoll = outcome.taskId ? null : { at: performance.now(), workspaceId: canonicalWorkspace.workspaceId };
+          return outcome;
+        } finally { pace.taskRunning = false; }
       }));
-      if (!stopping && Date.now() - lastPollReceiptAt >= 30_000) {
+      if (taskPolled && !stopping && Date.now() - lastPollReceiptAt >= 30_000) {
         const observation = {
           at: new Date().toISOString(), workspaceId: canonicalWorkspace.workspaceId, version: VERSION, pid: process.pid,
         };
