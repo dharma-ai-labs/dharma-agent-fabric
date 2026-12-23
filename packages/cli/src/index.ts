@@ -1169,7 +1169,8 @@ async function reserveDailyEvidenceBytes(key: string, bytes: number, policy: Org
     }
     if (ledger.capsuleHashes.includes(key)) return;
     if (ledger.totalBytes + bytes > policy.evidence.maximumDailyUploadBytes) {
-      throw new Error('Organization daily content upload limit would be exceeded.');
+      throw Object.assign(new Error('Organization daily content upload limit would be exceeded.'),
+        { code: DAILY_CONTENT_LIMIT_CODE });
     }
     ledger.totalBytes += bytes;
     ledger.capsuleHashes.push(key);
@@ -2098,12 +2099,21 @@ export async function retryBootstrapOnboarding<T>(
 }
 
 type BootstrapEvidenceSynchronization = {
-  state: 'synchronized' | 'deferred' | 'denied_disclosure';
+  state: 'synchronized' | 'deferred' | 'deferred_daily_limit' | 'denied_disclosure';
   captured: number | null;
   synced: number | null;
-  reason?: 'policy_boundary' | 'capture_unavailable' | 'retention_not_ready';
+  reason?: 'policy_boundary' | 'capture_unavailable' | 'retention_not_ready' | 'daily_limit';
   errorCode?: string;
+  detail?: string;
 };
+
+const DAILY_CONTENT_LIMIT_CODE = 'content_daily_limit_exceeded';
+
+/** The organization's upload allowance for this UTC day is used up, by the server's answer or this device's own count. */
+export function isDailyContentLimit(error: unknown): boolean {
+  const value = error as { serverCode?: unknown; code?: unknown } | null;
+  return value?.serverCode === DAILY_CONTENT_LIMIT_CODE || value?.code === DAILY_CONTENT_LIMIT_CODE;
+}
 
 function bootstrapEvidenceErrorCode(error: unknown): string {
   if (isDefinitiveSecretDisclosureRejection(error)) return 'secret_disclosure_forbidden';
@@ -2157,6 +2167,12 @@ export async function synchronizeBootstrapEvidence(
     const result = await operation();
     return { state: 'synchronized', ...result };
   } catch (error) {
+    // Another device can use up the organization's allowance. The capture has queued its sessions, so setup goes on.
+    if (isDailyContentLimit(error)) {
+      return { state: 'deferred_daily_limit', captured: null, synced: null, reason: 'daily_limit',
+        errorCode: DAILY_CONTENT_LIMIT_CODE,
+        detail: 'The organization used its upload allowance for today. The queued sessions are sent by the relay after 00:00 UTC.' };
+    }
     const errorCode = bootstrapEvidenceErrorCode(error);
     const policyBoundary = /(?:forbidden|redaction|disclosure|policy)/.test(errorCode);
     const retentionNotReady = errorCode === 'agent_fabric_retention_not_ready';
@@ -2188,7 +2204,7 @@ export function requireCompletedBootstrapEvidence(
   result: BootstrapEvidenceSynchronization,
   discovered: number,
 ): void {
-  if (discovered <= 0 || result.state === 'synchronized'
+  if (discovered <= 0 || result.state === 'synchronized' || result.state === 'deferred_daily_limit'
     || (result.reason === 'retention_not_ready' && result.errorCode === 'agent_fabric_retention_not_ready')) return;
   const detail = [result.reason, result.errorCode].filter(Boolean).join(':');
   throw new Error(
@@ -3359,7 +3375,7 @@ export async function createCodexBootstrapCompletionOwner(scope: BootstrapHostSc
         await scope.step(() => assertCodexSetupExecutionLease(lease, prepared.intent));
         const workflow = result.workflowReadiness as Record<string, unknown> | undefined;
         if (result.ok !== true || result.stage !== 'complete' || !workflow
-          || !['synchronized', 'no_eligible_history', 'denied_disclosure'].includes(String(workflow.firstLearning))) {
+          || !['synchronized', 'no_eligible_history', 'denied_disclosure', 'deferred_daily_limit'].includes(String(workflow.firstLearning))) {
           // A startup refusal names its own fixed code; the prefix keeps a later failure with the same code apart.
           const reported = result.stage === 'startup_preflight' ? `startup_preflight:${result.code}` : result.stage;
           if (observeFailure) reportCodexSetupFailure(observeFailure,
@@ -4226,6 +4242,7 @@ async function bootstrap(flags: Map<string, string | boolean>, hostScope?: Boots
   const policyPath = resolve(workspace, '.dharma', 'approved-policy.json');
   const firstLearning = (onboarded as Record<string, unknown>).firstLearningEvidence as Record<string, unknown> | undefined;
   const firstLearningReady = firstLearning?.state === 'synchronized' || firstLearning?.state === 'denied_disclosure'
+    || firstLearning?.state === 'deferred_daily_limit'
     || joinedBindingId !== null && firstLearning?.state === 'shared_package_inherited';
   const relay = setupRelay ?? (flags.has('no-relay-daemon')
     ? { started: false, ...(await waitForRelayReadiness()) }
@@ -5063,7 +5080,15 @@ async function capture(flags: Map<string, string | boolean>, batch = false): Pro
   try {
     const capsules = [];
     const syncResults = [];
-    if (fabric) await syncPendingRetentionCapsules(vault, fabric, policy, registered.workspaceId);
+    // Once a batch meets the daily limit it queues its remaining sessions without an upload; the relay sends them later.
+    let dailyLimit: unknown = null;
+    if (fabric) {
+      try { await syncPendingRetentionCapsules(vault, fabric, policy, registered.workspaceId); }
+      catch (error) {
+        if (!batch || !isDailyContentLimit(error)) throw error;
+        dailyLimit = error;
+      }
+    }
     const echoDigests = excludedValueDigestsBySource(sessions, policy, registered.workspaceId,
       new Set((batch ? sessions : [session]).map((selected) => selected.sourcePath)));
     for (const selected of batch ? sessions : [session]) {
@@ -5130,6 +5155,7 @@ async function capture(flags: Map<string, string | boolean>, batch = false): Pro
       capsules.push(capsule);
       if (fabric) {
         await vault.queueCapsuleSync(capsule.trajectoryId, capsule.revision);
+        if (dailyLimit) continue;
         try {
           await reserveDailyContentUpload(capsule as unknown as Record<string, unknown>, policy);
           // An unknown delivery outcome retains the local advisory reservation.
@@ -5139,11 +5165,14 @@ async function capture(flags: Map<string, string | boolean>, batch = false): Pro
           if (isDefinitiveSecretDisclosureRejection(error)) {
             await vault.discardPendingCapsuleSync(capsule.trajectoryId, capsule.revision, 'secret_disclosure_forbidden');
           }
-          throw error;
+          if (!batch || !isDailyContentLimit(error)) throw error;
+          dailyLimit = error;
+          continue;
         }
         await vault.markCapsuleSynced(capsule.trajectoryId, capsule.revision);
       }
     }
+    if (dailyLimit) throw dailyLimit;
     const output = flags.get('output');
     if (!batch) {
       const capsule = capsules[0]!;
