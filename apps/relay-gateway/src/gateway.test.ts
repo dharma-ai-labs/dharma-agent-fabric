@@ -291,6 +291,63 @@ async function answerFor(t: TestContext, answer: () => Response) {
   return { harness, received, completed: harness.logs.find((line) => line.event === 'relay.request_completed') };
 }
 
+/** Sends one request on its own connection, as the device client does, and returns the answer. */
+async function ask(harness: Harness, forwardedFor: string) {
+  const socket = connect(harness.port, { forwardedFor });
+  assert.ok(await opened(socket));
+  const received = reply(socket);
+  socket.send(JSON.stringify(signedRequest(1)));
+  const answer = await received;
+  socket.close();
+  assert.ok(answer);
+  return { status: answer.status, code: JSON.parse(answer.body).error?.code as string | undefined };
+}
+
+test('one source cannot send more requests to HQ than its limit, over any number of connections', async (t) => {
+  const harness = await start(t, { limits: { maxRequestsPerSource: 2, maxRequests: 100 } });
+  assert.equal((await ask(harness, '203.0.113.7')).status, 200);
+  assert.equal((await ask(harness, '203.0.113.7')).status, 200);
+  const refused = { status: 503, code: 'relay_rate_limited' };
+  assert.deepEqual(await ask(harness, '203.0.113.7'), refused);
+  assert.deepEqual(await ask(harness, '198.51.100.1, 203.0.113.7'), refused, 'an address the client sent does not count');
+  assert.equal(harness.fetches, 2, 'a refused request never reaches HQ');
+  assert.equal((await ask(harness, '198.51.100.9')).status, 200, 'another source is still served');
+});
+
+test('all sources together cannot send more requests to HQ than the total limit', async (t) => {
+  const harness = await start(t, { limits: { maxRequestsPerSource: 2, maxRequests: 3 } });
+  for (const source of ['203.0.113.7', '203.0.113.8', '203.0.113.9']) assert.equal((await ask(harness, source)).status, 200);
+  assert.deepEqual(await ask(harness, '203.0.113.10'), { status: 503, code: 'relay_rate_limited' });
+  assert.equal(harness.fetches, 3);
+});
+
+test('requests refused for one source do not use up the total limit', async (t) => {
+  const harness = await start(t, { limits: { maxRequestsPerSource: 1, maxRequests: 2 } });
+  assert.equal((await ask(harness, '203.0.113.7')).status, 200);
+  for (let attempt = 0; attempt < 3; attempt += 1) assert.equal((await ask(harness, '203.0.113.7')).status, 503);
+  assert.equal((await ask(harness, '198.51.100.9')).status, 200);
+});
+
+test('a source is served again in the next window', async (t) => {
+  const harness = await start(t, { limits: { maxRequestsPerSource: 1, maxRequests: 100, requestWindowMs: 1_000 } });
+  assert.equal((await ask(harness, '203.0.113.7')).status, 200);
+  assert.equal((await ask(harness, '203.0.113.7')).status, 503);
+  await delay(1_100);
+  assert.equal((await ask(harness, '203.0.113.7')).status, 200);
+});
+
+test('request limits have defaults above normal device traffic and can be set from the environment', async () => {
+  const { relayLimits } = await import('./gateway.js');
+  const limits = relayLimits({}) as unknown as Record<string, number>;
+  assert.equal(limits.requestWindowMs, 60_000);
+  assert.equal(limits.maxRequestsPerSource, 3_000);
+  assert.equal(limits.maxRequests, 12_000);
+  const set = relayLimits({
+    RELAY_MAX_REQUESTS_PER_SOURCE: '5', RELAY_MAX_REQUESTS: '6', RELAY_REQUEST_WINDOW_MS: '7',
+  }) as unknown as Record<string, number>;
+  assert.deepEqual([set.maxRequestsPerSource, set.maxRequests, set.requestWindowMs], [5, 6, 7]);
+});
+
 test('a refusal by the edge in front of HQ is reported as temporary, not as an answer of HQ', async (t) => {
   for (const headers of [
     { 'content-type': 'text/html', 'x-vercel-mitigated': 'deny' },
