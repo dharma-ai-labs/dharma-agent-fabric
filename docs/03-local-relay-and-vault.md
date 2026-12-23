@@ -154,29 +154,25 @@ Missing version or unsupported source layout produces `unavailable`, not fallbac
 dharma status
 dharma providers list --json
 dharma workspace add <path>
-dharma workspace pause <id>
-dharma workspace remove <id> --preserve-vault
-dharma evidence preview --workspace <id> --session <id>
+dharma evidence preview --workspace <path> --provider <provider> --policy <path>
 dharma workspace sync <workspace-id> --policy-revision <revision> --apply
 dharma evidence sync --file <capsule.json> --workspace-id <id> --policy <path>
 dharma evidence run-request --policy <policy.json> --workspace-id <id>
-dharma evidence disclosures --workspace <id>
 dharma tasks list
-dharma tasks inspect <id>
-dharma skills status
-dharma skills rollback <bundle-id>
-dharma device revoke
+dharma skills status --workspace-id <id> --provider <provider>
+dharma skills rollback --bundle-id <bundle-id> --confirm
 ```
+
+Revoke a device in the portal. The CLI has no command to log out, revoke a device or remove a workspace.
 
 ## Local user authority
 
 A local user may always:
 
-- pause capture;
-- disable a workspace;
+- stop the relay for all workspaces with `dharma relay stop`. To keep it from starting again by itself, run `dharma relay autostart disable` first;
 - inspect what is pending upload;
 - narrow evidence policy;
-- revoke the device;
+- revoke the device in the portal;
 - preserve or delete local data according to organization and legal policy.
 
 A local user may not silently broaden organization policy or grant the server new write, network, merge, or deployment authority.

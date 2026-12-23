@@ -8,20 +8,18 @@ Every command supports readable output by default and `--json` when used by agen
 
 ```text
 dharma login
-dharma logout
 dharma status
-dharma device <subcommand>
 dharma workspace <subcommand>
 dharma providers <subcommand>
 dharma evidence <subcommand>
 dharma tasks <subcommand>
-dharma messages <subcommand>
 dharma skills <subcommand>
-dharma policy <subcommand>
 dharma relay <subcommand>
 dharma sessions <subcommand>
-dharma diagnostics <subcommand>
 ```
+
+This is not the full list; run `dharma --help`. Revoke a device in the portal.
+The CLI has no command to log out, revoke a device or remove a workspace.
 
 ## Named Session Maintenance
 
@@ -57,23 +55,10 @@ An unsupported service is rejected before a control request. Legacy `stop`
 can interrupt work and is not proof of a drained boundary. These commands neither
 change enrollment nor authorize an upgrade or additional provider work.
 
-## Device
-
-```text
-dharma device status --json
-dharma device rotate-key --json
-dharma device revoke --yes --json
-```
-
 ## Workspace
 
 ```text
-dharma workspace add <path> --organization <id> --json
-dharma workspace list --json
-dharma workspace inspect <id> --json
-dharma workspace pause <id> --json
-dharma workspace resume <id> --json
-dharma workspace remove <id> --preserve-vault --json
+dharma workspace add <path> --organization-id <id> --json
 ```
 
 ## Providers
@@ -92,14 +77,11 @@ are not implemented CLI commands in this release.
 ## Evidence
 
 ```text
-dharma evidence sources --workspace <id> --provider <id> --json
-dharma evidence preview --workspace <id> --latest --json
-dharma evidence capture --workspace <id> --provider <id> --json
+dharma evidence preview --workspace <path> --provider <id> --policy <path> --json
+dharma evidence capture --workspace <path> --provider <id> --policy <path> --json
 dharma workspace sync <id> --policy-revision <revision> --apply
 dharma evidence sync --file <capsule.json> --workspace-id <id> --policy <path> --json
 dharma evidence run-request --policy <policy.json> --workspace-id <id> --json
-dharma evidence disclosures --workspace <id> --json
-dharma evidence export-local <trajectory-id> --output <path> --json
 dharma evidence capture-segments --workspace <path> --provider claude|codex --policy <path> [--lookback-hours <n> | --since <iso>] [--maximum-sessions <n>] [--idle-minutes <n>] [--maximum-upload-bytes <n>] [--sync] [--output <path>]
 ```
 
@@ -264,20 +246,14 @@ grant. Confirmation does not replace signed task, target, policy or budget check
 `run-once` is an execution command, not a routing diagnostic. It requires the
 canonical verified policy of a locally registered workspace, can reconcile
 previously retained task trajectories, and can execute offered work. Do not run it
-merely to discover whether a provider connection works. Server-offered tasks can
-auto-accept only when every authority requirement is pre-approved by local policy.
+merely to discover whether a provider connection works. A task from Dharma runs
+without asking you when its write paths, network access and commands fit the local
+policy. Otherwise the device refuses it.
 
 `tasks inspect`, `accept`, `reject`, `send` and `cancel` are not implemented public
 CLI handlers in this release. Do not use proposed spellings as acceptance or
 rejection controls. Authentication, task enqueue, receipt, provider execution and
 explicit integration acceptance are separate evidence states.
-
-## Messages
-
-```text
-dharma messages list --conversation <id> --json
-dharma messages send --conversation <id> --target <selector> --state <state.json> --content <text> --json
-```
 
 ## Skills
 
@@ -287,17 +263,11 @@ dharma skills verify --provider <codex|claude|agy|hermes> --workspace <path>
 dharma skills sync --workspace-id <id> --provider <codex|claude|agy|hermes> --policy <path> [--install-scope project]
 ```
 
-`skills verify` checks both the repository-scoped Skill and the provider-native managed bootstrap. Its `ready` field means that the generic bootstrap is installed and discoverable; it does not attest an active signed remediation bundle. Agy and Hermes use provider-native activation checks before the device signs an active receipt: Agy returns the signed bundle token through its plugin interface, while Hermes must trust the repository and report every signed Skill identifier through `hermes skills list --source local --enabled-only`. `skills sync` polls for an approved, signed rollout and installs it with a receipt only for providers whose lifecycle capability supports that operation. Active bundle state is workspace-scoped, so one provider installation can retain independently reversible releases for several connected repositories. For Codex and Claude, `--install-scope project` installs the bundle into the workspace's own skill root (`.agents/skills` or `.claude/skills`), so only sessions in that workspace see it; the user skill root must hold no active skills for the workspace. Later syncs and the relay find the project install through the protected active-skill anchor. In a Git checkout, every sync into a project skill root adds the installed skill folders and the managed `.dharma-managed` state to the repository's local `.git/info/exclude`, once, so signed receipts and held-out candidates stay out of commits. When the chosen skill root holds no active bundle yet, the poll and the install receipt name the endpoint's anchored bundle as the previous bundle, but only when a visible user or project skill root holds that bundle's anchored receipt as a clear baseline; otherwise the sync stops. If another skill root is active and no anchor exists, the sync also stops. Bundle inspection, planning, promotion, and rollback remain dashboard/control-plane operations; they are not public CLI commands in this release.
+`skills verify` checks both the repository-scoped Skill and the provider-native managed bootstrap. Its `ready` field means that the generic bootstrap is installed and discoverable; it does not attest an active signed remediation bundle. Agy and Hermes use provider-native activation checks before the device signs an active receipt: Agy returns the signed bundle token through its plugin interface, while Hermes must trust the repository and report every signed Skill identifier through `hermes skills list --source local --enabled-only`. `skills sync` polls for an approved, signed rollout and installs it with a receipt only for providers whose lifecycle capability supports that operation. Active bundle state is workspace-scoped, so one provider installation can retain independently reversible releases for several connected repositories. For Codex and Claude, `--install-scope project` installs the bundle into the workspace's own skill root (`.agents/skills` or `.claude/skills`), so only sessions in that workspace see it; the user skill root must hold no active skills for the workspace. Later syncs and the relay find the project install through the protected active-skill anchor. In a Git checkout, every sync into a project skill root adds the installed skill folders and the managed `.dharma-managed` state to the repository's local `.git/info/exclude`, once, so signed receipts and held-out candidates stay out of commits. When the chosen skill root holds no active bundle yet, the poll and the install receipt name the endpoint's anchored bundle as the previous bundle, but only when a visible user or project skill root holds that bundle's anchored receipt as a clear baseline; otherwise the sync stops. If another skill root is active and no anchor exists, the sync also stops. Bundle inspection and planning remain dashboard/control-plane operations; they are not public CLI commands in this release. `dharma skills rollback --bundle-id <bundle-id> --confirm` rolls back a bundle's rollout in the organization and needs an organization API token.
 
 ## Policy
 
-```text
-dharma policy show --workspace <id> --json
-dharma policy explain --workspace <id> --action <action> --json
-dharma policy local-narrow --workspace <id> --file <policy.yaml> --json
-```
-
-No command broadens organization policy locally.
+The CLI has no `policy` command. No command broadens organization policy locally.
 
 ## Relay
 
@@ -317,14 +287,8 @@ Complete bootstrap starts the registered supervisor and configures per-user star
 
 ## Exit codes
 
-- `0`: completed successfully.
-- `1`: command or operation failed.
-- `2`: invalid arguments or schema.
-- `3`: authentication or authorization denied.
-- `4`: provider or evidence unavailable.
-- `5`: policy denied.
-- `6`: network unavailable with operation safely queued.
-- `7`: partial result requiring inspection.
-- `8`: signature, integrity, or replay failure.
+- `0`: the command returned a result. Check `ok` in the output: some commands, such as `repositories connect` and `relay stop`, can report `ok: false` with exit code `0`.
+- `1`: setup or bootstrap did not complete, `relay sandbox status` refused the sandbox, or no supported Node.js runtime was available.
+- `2`: any other error, including invalid options and denied authorization.
 
-Machine error output uses a stable JSON envelope.
+Errors are written as plain text to standard error.

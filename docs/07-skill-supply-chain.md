@@ -107,7 +107,7 @@ The release service:
 | R1 | Narrow instruction clarification with no new authority | Automatic after held-out pass |
 | R2 | Tool choice, workflow sequence, validation command | Canary, then automatic if healthy |
 | R3 | New repository write path, new network domain, new local command class | Explicit organization approval before release |
-| R4 | Merge, deployment, secret, production, or destructive authority | Explicit security and release-owner approval, restricted rollout |
+| R4 | Merge, deployment, secret, production, or destructive authority | Explicit organization-admin approval before release |
 
 Risk is determined by the effective behavior change, not only the files modified.
 
@@ -128,7 +128,7 @@ A remediation pull request must include:
 - rollback condition;
 - disclosure and reuse boundary.
 
-The remediation producer may not be the sole approver for R3 or R4.
+R3 and R4 releases need one organization-admin approval. Dharma does not check that the approver is a different person from the producer, so set that rule in your team.
 
 ## Automatic installation
 

@@ -3,7 +3,10 @@
 Dharma Agent Fabric connects local coding agents to an organization-scoped
 evaluation, remediation, task-orchestration, and signed Skill release system.
 
-The public edge keeps complete raw trajectories in an encrypted local vault.
+The public edge keeps captured raw trajectories in an encrypted local vault, for
+30 days by default. The standard capture reads up to 8 MiB of a session;
+`dharma evidence capture-segments --sync` reads the whole session, stores it in
+segments and syncs them.
 Workspace-qualified, policy-filtered trajectory capsules leave the device under
 the organization's evidence policy. Local metadata is a triage layer, not the
 semantic endpoint: factual grounding, reasoning validity, evidence
@@ -12,17 +15,23 @@ or a separately governed local semantic evaluator.
 Every connection is outbound initiated; the server never receives an arbitrary
 localhost shell or unrestricted file interface.
 
+Dharma does not protect ordinary Claude and Codex sessions. There, it does not
+ask for approval and does not stop a push, merge, deploy, release, message to
+people or production write. Its checks apply to tasks Dharma sends and to signed
+Skill releases.
+
 ## Cognitive Integrity evidence ladder
 
 Agent Fabric separates four controls that solve different problems:
 
-1. **Local capture and deterministic analysis** keeps complete provider
+1. **Local capture and deterministic analysis** keeps captured provider
    trajectories encrypted on the device and computes coverage, completion,
    runtime, tool-discipline, and policy signals.
 2. **Evidence selection** uses those signals to select exact sessions and spans.
-   An administrator can approve a bounded evidence request. Continuous
-   content-bearing sync is a separate organization policy requiring durable
-   content-class, retention, and secondary-use consent.
+   After an administrator approves an organization content policy, members and
+   tokens with `traces:read` can request bounded evidence from exact sessions.
+   There is no separate approval for each request. The same policy allows
+   content-bearing sync and sets its retention and upload limits.
 3. **Semantic evaluation** uses approved, redacted evidence to test perception,
    inference, evidence boundaries, sycophancy, and task-specific rubrics. Every
    result must record its evidence, model, prompt, rubric, confidence, usage,
@@ -95,16 +104,17 @@ Codex reloads its Skill inventory. The Skill is named `dharma-agent-fabric`.
 After approval, the CLI prints the exact commands to preview and sync an
 automatic capsule and start the outbound relay. The initial organization policy
 uses `local_analysis`: prompts, responses, instructions, tool I/O, execution
-configuration, token metadata, encrypted reasoning, and full raw trajectories
+configuration, token metadata, encrypted reasoning, and raw trajectories
 remain encrypted locally, while deterministic counts, timing, coverage,
 failure signals, and tool-discipline metadata are delivered to HQ.
 
 The client policy contract supports `metadata_only`, `local_analysis`, and
-`customer_authorized_content`. The third mode remains a release candidate until
-HQ durably enforces the matching consent and retention contract; production HQ
-must reject it until that server gate ships. Explicit, purpose-bound evidence
-requests remain the current path to semantic review. Content is still locally
-secret-redacted, workspace-bound, size-capped, previewable, and auditable.
+`customer_authorized_content`. The third mode is off until an organization
+administrator approves a content policy in the portal. That policy sets the
+retention period, the capsule size, and the daily upload limit, and HQ enforces
+them. Evidence requests for exact session spans also need an active content
+policy; without one, HQ refuses them. Content is still locally secret-redacted,
+workspace-bound, size-capped, previewable, and auditable.
 
 The versioned TypeScript client is `@dharma-ai-labs/agent-fabric-sdk`; the Python
 client is `dharma-agent-fabric-sdk`. Both call the organization-scoped API at
@@ -151,9 +161,10 @@ codex mcp login dharma-agent-fabric
 ```
 
 The plugin connects to the OAuth-protected MCP resource at
-`https://mcp.dharma-ai.io/mcp`. Evidence expansion and every mutation require
-explicit confirmation; organization membership and the underlying platform API
-capabilities remain authoritative.
+`https://mcp.dharma-ai.io/mcp`. Evidence expansion and every change need
+`confirmed: true` in the tool call. Your agent sets that value, so keep your
+client's tool approval prompts on. Organization membership and the underlying
+platform API capabilities remain authoritative.
 
 ## Claude Code and Grok (preview) plugin
 
@@ -211,14 +222,19 @@ concurrent device connections, 10,000 relayed request envelopes, and a
 - raw provider evidence stays encrypted locally unless the organization has an
   auditable customer-authorized content policy;
 - only registered workspaces are eligible;
-- secrets, credentials, private keys, excluded paths, and unrelated sessions
-  are removed before capsule creation;
+- recognized secrets, credentials and private keys, excluded paths, and
+  unrelated sessions are removed before capsule creation. Redaction uses
+  patterns and can miss a secret, for example one written inside a sentence, so
+  preview capsules before you enable content sync;
 - remote tasks use isolated worktrees; a task that names registered commands
   is refused with `registered_commands_refused` unless the local relay can run
   them inside a usable operating-system command sandbox, where they run with
   network access denied;
 - installed Skills are immutable signed bundles, never mutable branch heads;
-- merge, deploy, secret, and destructive authority are denied by default.
+- the relay refuses any task that asks for merge or deploy authority, and it
+  never pushes;
+- the coding agent runs as your user, so it can read any secret that user can
+  read.
 
 ## Better Harness attribution
 
