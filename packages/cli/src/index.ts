@@ -8592,15 +8592,24 @@ async function finalizeRecoveredSignedTaskTrajectories(
       });
       continue;
     }
-    const trajectory = await syncSignedTaskTrajectory({
-      fabric, policy: recoveryPolicy, workspace,
-      prepared: {
-        capsule,
-        rawTurn,
-        rawContentId: recovery.prepared.rawContentId,
-        session: recovery.prepared.session,
-      },
-    });
+    let trajectory: Record<string, unknown>;
+    try {
+      trajectory = await syncSignedTaskTrajectory({
+        fabric, policy: recoveryPolicy, workspace,
+        prepared: {
+          capsule,
+          rawTurn,
+          rawContentId: recovery.prepared.rawContentId,
+          session: recovery.prepared.session,
+        },
+      });
+    } catch (error) {
+      // The capsule is already in the upload queue, which the relay sends when the allowance is new. Throwing here
+      // would stop every workspace loop that starts on this device until then.
+      if (!isDailyContentLimit(error)) throw error;
+      trajectory = { ok: false, status: 'queued', reason: DAILY_CONTENT_LIMIT_CODE,
+        trajectoryId: capsule.trajectoryId, revision: capsule.revision };
+    }
     await fabric.acknowledgeRecoveredTaskCompletion(completion.taskId, completion.receiptHash);
     const cleanupVault = await openBootstrapVault({
       root: resolve(dharmaHome(), 'vault'),
