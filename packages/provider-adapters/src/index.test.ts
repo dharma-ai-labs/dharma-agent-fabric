@@ -618,6 +618,22 @@ test('the tool list Codex writes at the start of a session is not a tool call', 
   ]);
 });
 
+test('the notice Codex writes when an MCP tool has finished is not another tool call', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dharma-provider-'));
+  const workspace = join(root, 'repo');
+  const sessions = join(root, 'sessions');
+  await mkdir(workspace);
+  await mkdir(sessions);
+  await writeFile(join(sessions, 'mcp-notice.jsonl'), [
+    { type: 'session_meta', payload: { cwd: workspace } },
+    { type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', call_id: 'call_1' } },
+    { type: 'event_msg', payload: { type: 'item_completed', item: { type: 'McpToolCall', id: 'call_2', server: 'docs', tool: 'search', status: 'completed' } } },
+    { type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'call_1', output: 'ok' } },
+  ].map((value) => JSON.stringify(value)).join('\n'));
+  const result = await codexAdapter.discover({ workspace, roots: [sessions] });
+  assert.deepEqual(result[0]?.records.map((record) => record.kind), ['metadata', 'tool_call', 'metadata', 'tool_result']);
+});
+
 test('Codex discovery strips encrypted reasoning while retaining visible provider evidence', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dharma-provider-'));
   const workspace = join(root, 'repo');
