@@ -1713,6 +1713,16 @@ function normalizedReducedEventKind(value: unknown): string {
   return 'metadata';
 }
 
+/**
+ * A Codex notice that an MCP or dynamic tool has finished. For a call made inside an exec cell it is
+ * the only record of that call, so it counts as a call that already has its result.
+ */
+export function isFinishedToolNotice(record: Pick<SourceRecord, 'kind' | 'native'>): boolean {
+  if (record.kind !== 'tool_call') return false;
+  const payload = objectValue(record.native.payload);
+  return payload?.type === 'item_completed' && /ToolCall$/.test(String(objectValue(payload?.item)?.type));
+}
+
 function buildLocalAnalysis(session: ProviderSession): NonNullable<TrajectoryCapsule['localAnalysis']> {
   const eventKinds: Record<string, number> = {};
   let totalBytes = 0;
@@ -1727,7 +1737,7 @@ function buildLocalAnalysis(session: ProviderSession): NonNullable<TrajectoryCap
     totalBytes += bytes;
     maximumBytes = Math.max(maximumBytes, bytes);
     if (record.kind === 'tool_call' || /tool.*call/i.test(kind)) calls += 1;
-    if (record.kind === 'tool_result' || /tool.*(result|output)/i.test(kind)) results += 1;
+    if (record.kind === 'tool_result' || /tool.*(result|output)/i.test(kind) || isFinishedToolNotice(record)) results += 1;
     if (isErrorRecord(record)) errorRecords += 1;
   }
   const unmatchedCalls = Math.max(0, calls - results);

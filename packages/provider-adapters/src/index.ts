@@ -635,10 +635,8 @@ function inferKind(record: Record<string, unknown>): string {
     .filter((value): value is string => typeof value === 'string')
     .join(' ')
     .toLowerCase();
-  // Codex writes the list of tools of a session, and a notice when an MCP tool has finished. Neither is
-  // a call that waits for a result, and the call itself has its own record.
+  // The list of tools Codex offers a session. It is not a call, and no result ever follows it.
   if (payload.type === 'additional_tools') return 'metadata';
-  if (payload.type === 'item_completed' && item.type === 'McpToolCall') return 'metadata';
   if (raw.includes('user')) return 'user_message';
   if (raw.includes('assistant') || raw.includes('agent')) return 'agent_message';
   if (raw.includes('tool') && (raw.includes('result') || raw.includes('end') || raw.includes('output'))) return 'tool_result';
