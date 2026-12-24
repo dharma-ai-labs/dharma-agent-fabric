@@ -635,6 +635,8 @@ function inferKind(record: Record<string, unknown>): string {
     .filter((value): value is string => typeof value === 'string')
     .join(' ')
     .toLowerCase();
+  // The list of tools Codex offers a session. It is not a call, and no result ever follows it.
+  if (payload.type === 'additional_tools') return 'metadata';
   if (raw.includes('user')) return 'user_message';
   if (raw.includes('assistant') || raw.includes('agent')) return 'agent_message';
   if (raw.includes('tool') && (raw.includes('result') || raw.includes('end') || raw.includes('output'))) return 'tool_result';

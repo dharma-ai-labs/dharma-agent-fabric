@@ -6,6 +6,7 @@ import {
   TRAJECTORY_SEGMENT_TOO_LARGE,
   buildTrajectoryCapsule,
   excludedValueDigests,
+  isFinishedToolNotice,
   sessionSkillVersionsRecord,
   type SessionSkillVersion,
   type SessionSkillVersionsState,
@@ -306,6 +307,7 @@ function pendingAfter(pending: number, record: SourceRecord): number {
     const count = content.filter((block) => (block as { type?: unknown } | null)?.type === type).length;
     return count || 1;
   };
+  if (isFinishedToolNotice(record)) return pending;
   if (record.kind === 'tool_call') return pending + blocks('tool_use');
   if (record.kind === 'tool_result') return Math.max(0, pending - blocks('tool_result'));
   return pending;

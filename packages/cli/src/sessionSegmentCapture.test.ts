@@ -268,6 +268,48 @@ test('one turn larger than a capsule is split only between complete tool exchang
   assert.equal(committed.reduce((total, capsule) => total + capsule.localAnalysis!.recordCount, 0), base.records);
 });
 
+test('an idle Codex session of one turn is captured although it starts with the list of tools', async () => {
+  const base = await fixture('dharma-segments-codex-tools-', 1);
+  await writeFile(base.source, jsonl([
+    { type: 'session_meta', timestamp: at(0), payload: { id: 'session', cwd: base.workspace } },
+    { type: 'event_msg', timestamp: at(0, 1), payload: { type: 'task_started', turn_id: 'turn-1' } },
+    { type: 'response_item', timestamp: at(0, 2), payload: { type: 'additional_tools', role: 'developer', tools: [{ name: 'exec' }] } },
+    { type: 'response_item', timestamp: at(0, 3), payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'list the files' }] } },
+    { type: 'response_item', timestamp: at(0, 4), payload: { type: 'custom_tool_call', name: 'exec', call_id: 'call_1', input: 'ls' } },
+    { type: 'response_item', timestamp: at(0, 5), payload: { type: 'custom_tool_call_output', call_id: 'call_1', output: 'README.md' } },
+    { type: 'response_item', timestamp: at(0, 6), payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'README.md' }] } },
+    { type: 'event_msg', timestamp: at(0, 7), payload: { type: 'task_complete', turn_id: 'turn-1' } },
+  ]));
+  const { store, committed } = fakeStore();
+  const now = await idleNow(base.source);
+  const report = await captureSessionSegments(input(base, { provider: 'codex', store, now: () => now }));
+  assert.equal(report.sessions[0]!.failure, null);
+  assert.equal(report.sessions[0]!.held, false);
+  assert.equal(committed.length, 1);
+  assert.equal(committed[0]!.localAnalysis!.toolDiscipline.unmatchedCalls, 0);
+});
+
+for (const type of ['McpToolCall', 'DynamicToolCall']) test(`an idle Codex session is captured although its last turn ends with a finished ${type}`, async () => {
+  const base = await fixture('dharma-segments-codex-mcp-', 1);
+  await writeFile(base.source, jsonl([
+    { type: 'session_meta', timestamp: at(0), payload: { id: 'session', cwd: base.workspace } },
+    { type: 'event_msg', timestamp: at(0, 1), payload: { type: 'task_started', turn_id: 'turn-1' } },
+    { type: 'response_item', timestamp: at(0, 2), payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'search the docs' }] } },
+    { type: 'response_item', timestamp: at(0, 3), payload: { type: 'custom_tool_call', name: 'exec', call_id: 'call_1', input: 'search' } },
+    { type: 'event_msg', timestamp: at(0, 4), payload: { type: 'item_completed', turn_id: 'turn-1', item: { type, id: 'exec-2', server: 'docs', tool: 'search', status: 'completed' } } },
+    { type: 'response_item', timestamp: at(0, 5), payload: { type: 'custom_tool_call_output', call_id: 'call_1', output: 'found' } },
+    { type: 'response_item', timestamp: at(0, 6), payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'found' }] } },
+    { type: 'event_msg', timestamp: at(0, 7), payload: { type: 'task_complete', turn_id: 'turn-1' } },
+  ]));
+  const { store, committed } = fakeStore();
+  const now = await idleNow(base.source);
+  const report = await captureSessionSegments(input(base, { provider: 'codex', store, now: () => now }));
+  assert.equal(report.sessions[0]!.failure, null);
+  assert.equal(report.sessions[0]!.held, false);
+  assert.equal(committed.length, 1);
+  assert.deepEqual(committed[0]!.localAnalysis!.toolDiscipline, { calls: 2, results: 2, unmatchedCalls: 0, orphanResults: 0 });
+});
+
 test('an idle tail whose last tool call has no result yet is held instead of splitting the call from its result', async () => {
   const later = () => new Date(Date.now() + 3_600_000);
   const assertClosed = (capsules: TrajectoryCapsule[]) => {
