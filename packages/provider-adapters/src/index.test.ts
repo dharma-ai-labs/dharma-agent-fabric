@@ -599,6 +599,25 @@ test('Codex Desktop nested payloads retain semantic event kinds', async () => {
   ]);
 });
 
+test('the tool list Codex writes at the start of a session is not a tool call', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dharma-provider-'));
+  const workspace = join(root, 'repo');
+  const sessions = join(root, 'sessions');
+  await mkdir(workspace);
+  await mkdir(sessions);
+  await writeFile(join(sessions, 'tool-list.jsonl'), [
+    { type: 'session_meta', payload: { cwd: workspace } },
+    { type: 'response_item', payload: { type: 'additional_tools', role: 'developer', tools: [{ name: 'exec' }] } },
+    { type: 'event_msg', payload: { type: 'user_message', message: 'fix it' } },
+    { type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', call_id: 'call_1' } },
+    { type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'call_1', output: 'ok' } },
+  ].map((value) => JSON.stringify(value)).join('\n'));
+  const result = await codexAdapter.discover({ workspace, roots: [sessions] });
+  assert.deepEqual(result[0]?.records.map((record) => record.kind), [
+    'metadata', 'metadata', 'user_message', 'tool_call', 'tool_result',
+  ]);
+});
+
 test('Codex discovery strips encrypted reasoning while retaining visible provider evidence', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dharma-provider-'));
   const workspace = join(root, 'repo');
