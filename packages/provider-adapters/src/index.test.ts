@@ -618,7 +618,8 @@ test('the tool list Codex writes at the start of a session is not a tool call', 
   ]);
 });
 
-test('the notice Codex writes when an MCP tool has finished is not another tool call', async () => {
+test('the notice Codex writes when an MCP tool has finished stays a tool call', async () => {
+  // For a call made inside an exec cell it is the only record of that call.
   const root = await mkdtemp(join(tmpdir(), 'dharma-provider-'));
   const workspace = join(root, 'repo');
   const sessions = join(root, 'sessions');
@@ -631,7 +632,7 @@ test('the notice Codex writes when an MCP tool has finished is not another tool 
     { type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'call_1', output: 'ok' } },
   ].map((value) => JSON.stringify(value)).join('\n'));
   const result = await codexAdapter.discover({ workspace, roots: [sessions] });
-  assert.deepEqual(result[0]?.records.map((record) => record.kind), ['metadata', 'tool_call', 'metadata', 'tool_result']);
+  assert.deepEqual(result[0]?.records.map((record) => record.kind), ['metadata', 'tool_call', 'tool_call', 'tool_result']);
 });
 
 test('Codex discovery strips encrypted reasoning while retaining visible provider evidence', async () => {

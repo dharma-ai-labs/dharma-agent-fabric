@@ -289,14 +289,14 @@ test('an idle Codex session of one turn is captured although it starts with the 
   assert.equal(committed[0]!.localAnalysis!.toolDiscipline.unmatchedCalls, 0);
 });
 
-test('an idle Codex session is captured although its last turn used an MCP tool', async () => {
+for (const type of ['McpToolCall', 'DynamicToolCall']) test(`an idle Codex session is captured although its last turn ends with a finished ${type}`, async () => {
   const base = await fixture('dharma-segments-codex-mcp-', 1);
   await writeFile(base.source, jsonl([
     { type: 'session_meta', timestamp: at(0), payload: { id: 'session', cwd: base.workspace } },
     { type: 'event_msg', timestamp: at(0, 1), payload: { type: 'task_started', turn_id: 'turn-1' } },
     { type: 'response_item', timestamp: at(0, 2), payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'search the docs' }] } },
     { type: 'response_item', timestamp: at(0, 3), payload: { type: 'custom_tool_call', name: 'exec', call_id: 'call_1', input: 'search' } },
-    { type: 'event_msg', timestamp: at(0, 4), payload: { type: 'item_completed', turn_id: 'turn-1', item: { type: 'McpToolCall', id: 'call_2', server: 'docs', tool: 'search', status: 'completed' } } },
+    { type: 'event_msg', timestamp: at(0, 4), payload: { type: 'item_completed', turn_id: 'turn-1', item: { type, id: 'exec-2', server: 'docs', tool: 'search', status: 'completed' } } },
     { type: 'response_item', timestamp: at(0, 5), payload: { type: 'custom_tool_call_output', call_id: 'call_1', output: 'found' } },
     { type: 'response_item', timestamp: at(0, 6), payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'found' }] } },
     { type: 'event_msg', timestamp: at(0, 7), payload: { type: 'task_complete', turn_id: 'turn-1' } },
@@ -307,7 +307,7 @@ test('an idle Codex session is captured although its last turn used an MCP tool'
   assert.equal(report.sessions[0]!.failure, null);
   assert.equal(report.sessions[0]!.held, false);
   assert.equal(committed.length, 1);
-  assert.deepEqual(committed[0]!.localAnalysis!.toolDiscipline, { calls: 1, results: 1, unmatchedCalls: 0, orphanResults: 0 });
+  assert.deepEqual(committed[0]!.localAnalysis!.toolDiscipline, { calls: 2, results: 2, unmatchedCalls: 0, orphanResults: 0 });
 });
 
 test('an idle tail whose last tool call has no result yet is held instead of splitting the call from its result', async () => {
