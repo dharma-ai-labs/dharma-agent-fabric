@@ -193,6 +193,16 @@ Then run `/mcps` in Grok, select `dharma-agent-fabric` and press `i` to sign in.
 Validate with `grok plugin validate plugins/claude/dharma-agent-fabric`. Grok Bot
 and grok.com (preview, not GA) can connect through a custom connector at `https://mcp.dharma-ai.io/mcp`.
 
+## Maintainer status
+
+This public README documents released package behavior and public operating
+boundaries; it is not the consolidated current-status matrix. Dharma
+maintainers with private repository access use the
+[Agent Fabric engineering status hub](https://github.com/dharma-ai-labs/dharmamegha/tree/main/docs/systems/agent-fabric-engineering)
+for current implementation, delivery, proof, governance, evidence, Linear
+gates, and cross-repository activity. Underlying GitHub, npm, Linear,
+deployment, and signed-receipt records remain authoritative for their facts.
+
 ## Development
 
 ```bash
