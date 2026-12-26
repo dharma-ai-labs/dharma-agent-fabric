@@ -1,5 +1,5 @@
 // Pins the ChatGPT app package to the tool profile the hosted server serves to
-// ChatGPT clients. A ChatGPT connection sees only these 17 tools and is refused
+// ChatGPT clients. A ChatGPT connection sees only these 16 tools and is refused
 // every other one, so the catalog profile, the submission declarations and each
 // reviewer test case must stay inside it. No network, server or credentials.
 import assert from 'node:assert/strict';
@@ -11,9 +11,11 @@ const appDir = resolve(import.meta.dirname, '..', 'plugins/dharma-agent-fabric/o
 const readJson = name => JSON.parse(readFileSync(resolve(appDir, name), 'utf8'));
 const catalog = readJson('mcp-tool-catalog.json');
 const submission = readJson('chatgpt-app-submission.json');
+const plugin = readJson('package/plugin.json');
 
 // Copy of CHATGPT_MCP_TOOL_PROFILE in dharma-ai-platform
-// src/lib/agent-fabric/chatgptToolNames.ts (platform #2211), in its order.
+// src/lib/agent-fabric/chatgptToolNames.ts (platform #2211, and the F25 1.0.6
+// change that drops fabric_dispatch_task), in its order.
 // Change both together.
 const SERVED_CHATGPT_PROFILE = [
   'fabric_get_identity',
@@ -31,7 +33,6 @@ const SERVED_CHATGPT_PROFILE = [
   'fabric_list_skills',
   'fabric_list_evals',
   'fabric_list_usage',
-  'fabric_dispatch_task',
   'fabric_control_agent_list_sessions',
 ];
 
@@ -71,18 +72,31 @@ test('the ChatGPT app offers no control-agent conversation tool, and no text poi
   }
 });
 
-test('the dispatch_task and list_sessions justifications are the served descriptions, word for word', () => {
+// 1.0.6: the OpenAI portal scan flagged fabric_dispatch_task on 1.0.5 as a tool
+// that "appears to execute operations that are not individually exposed". The
+// ChatGPT app drops it and declares reads only; other MCP clients keep it.
+test('the ChatGPT app 1.0.6 declares no write tool: fabric_dispatch_task stays for other MCP clients only', () => {
+  const byName = new Map(catalog.tools.map(tool => [tool.name, tool]));
+  assert.ok(byName.has('fabric_dispatch_task'), 'fabric_dispatch_task is still served to other MCP clients');
+  assert.equal(byName.get('fabric_dispatch_task').chatgptProfile, false, 'fabric_dispatch_task must stay out of the ChatGPT profile');
+  assert.equal(Object.hasOwn(submission.tools, 'fabric_dispatch_task'), false, 'the submission must not declare fabric_dispatch_task');
+  for (const name of SERVED_CHATGPT_PROFILE) {
+    assert.ok(['read', 'sensitive_read'].includes(byName.get(name).mode), `${name} is a read`);
+    assert.equal(byName.get(name).annotations.readOnlyHint, true, `${name} is served read-only`);
+  }
+  for (const [name, declaration] of Object.entries(submission.tools)) {
+    assert.equal(declaration.annotations.readOnlyHint, true, `${name} is declared read-only`);
+  }
+  assert.equal(plugin.version, '1.0.6');
+  assert.deepEqual(plugin.extensions['com.openai'].interface.capabilities, ['Interactive', 'Read']);
+});
+
+test('the list_sessions justification is the served description, word for word', () => {
   const snapshot = readJson(catalog.snapshot);
   const served = new Map(snapshot.tools.map(tool => [tool.name, tool.description]));
-  const dispatch = submission.tools.fabric_dispatch_task.justifications.read_only_justification;
   const listSessions = submission.tools.fabric_control_agent_list_sessions.justifications.read_only_justification;
-  assert.equal(dispatch, served.get('fabric_dispatch_task'), 'dispatch_task justification equals the served description');
   assert.equal(listSessions, served.get('fabric_control_agent_list_sessions'),
     'list_sessions justification equals the served description');
-  assert.match(dispatch, /This tool calls no other MCP tool and no other Dharma operation: the server records and signs the task/);
-  assert.match(dispatch, /Depending on the agent, it may run shell commands inside its sandbox\./);
-  assert.match(dispatch, /commandIds can only name commands already registered in the workspace's local command policy; the device refuses any other ID before the agent starts\./);
-  assert.doesNotMatch(dispatch, /free-form|runs no MCP tool/, 'dispatch_task claims no shell or MCP limit the device lacks');
   assert.match(listSessions, /A member sees only the conversations they created; organization owners and admins see every conversation in the organization\./);
   assert.match(listSessions, /Conversations are created in the Dharma portal, the Agent Fabric CLI or another MCP client, not with this tool\./);
 });
