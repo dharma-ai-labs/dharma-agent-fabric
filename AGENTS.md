@@ -103,6 +103,13 @@ Use small conventional commits:
 
 Every commit should leave the repository in a testable state.
 
+## Judgments
+
+Before design, writing, sales, product or process work, read the list for that work from [Judgments: start here](https://linear.app/diannt/document/judgments-start-here-all-dharma-ai-work-adcaa3936fed) in Linear.
+The judgments are guidance. They do not replace contracts, security rules or the rules in this repository.
+When a person on the team gives a new judgment, add it to the list for that work on the same day, with the reason, who decided and the date.
+If you cannot open Linear, say so and continue.
+
 <!-- BEGIN:review-severity-gate -->
 ## Review guidelines
 
