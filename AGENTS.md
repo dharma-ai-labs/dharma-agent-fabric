@@ -110,6 +110,11 @@ The judgments are guidance. They do not replace contracts, security rules or the
 When a person on the team gives a new judgment, add it to the list for that work on the same day, with the reason, who decided and the date.
 If you cannot open Linear, say so and continue.
 
+## Agent identity
+
+An AI agent that writes in Linear or GitHub with a person's account starts each comment, new issue and pull request text with its name and ID: `[Claude · session_...]` or `[Codex · thread ID]`.
+This includes scheduled and automatic posts. An ID shows who wrote the text. It does not prove that the person approved it.
+
 <!-- BEGIN:review-severity-gate -->
 ## Review guidelines
 
