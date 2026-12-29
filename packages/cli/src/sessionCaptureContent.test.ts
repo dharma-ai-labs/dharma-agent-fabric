@@ -544,6 +544,42 @@ test('a ledger from before excluded values were kept collects them once and keep
   assert.ok(Array.isArray(kept.excludedValueDigests) && kept.excludedValueDigests.length > 0, 'the collected values are kept');
 });
 
+test('a long session that has read 20,000 excluded values is still captured, and new values are redacted', async () => {
+  const { readdir, readFile: read, writeFile: write, appendFile } = await import('node:fs/promises');
+  const base = await sessionFixture('codex');
+  const secretValue = 'long-session-route-value-7';
+  const turn = (id: string, second: number, items: unknown[]) => [
+    { type: 'event_msg', timestamp: at(second), payload: { type: 'task_started', turn_id: id } },
+    { type: 'turn_context', timestamp: at(second), payload: { turn_id: id, cwd: base.workspace } },
+    ...items,
+    { type: 'event_msg', timestamp: at(second + 5), payload: { type: 'task_complete', turn_id: id } },
+  ];
+  const message = (second: number, text: string) => ({ type: 'response_item', timestamp: at(second),
+    payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] } });
+  await write(base.source, jsonl([
+    { type: 'session_meta', timestamp: at(0), payload: { id: 'session-long', cwd: base.workspace } },
+    ...turn('77777777-7777-4777-8777-777777777777', 1, [message(2, 'FIRST-TURN')]),
+  ]));
+  await capture('codex', contentPolicy(), 'long', base);
+  const ledgerRoot = join(base.root, 'ledger-long');
+  const ledgerFile = join(ledgerRoot, (await readdir(ledgerRoot, { recursive: true })).map(String).find((name) => name.endsWith('.json'))!);
+  const ledger = JSON.parse(await read(ledgerFile, 'utf8')) as Record<string, unknown>;
+  ledger.excludedValueDigests = Array.from({ length: 20_000 }, (_, index) => index.toString(16).padStart(64, '0'));
+  await write(ledgerFile, `${JSON.stringify(ledger)}\n`);
+  await appendFile(base.source, jsonl(turn('88888888-8888-4888-8888-888888888888', 10, [
+    { type: 'response_item', timestamp: at(11), payload: { type: 'function_call', name: 'shell', call_id: 'call_env',
+      arguments: JSON.stringify({ command: ['bash', '-lc', 'cat .env'] }) } },
+    { type: 'response_item', timestamp: at(12), payload: { type: 'function_call_output', call_id: 'call_env',
+      output: `ROUTE=${secretValue}` } },
+    message(13, `Using ${secretValue}. LONG-SESSION-MARKER`),
+  ])));
+  const later = canonicalize(await capture('codex', contentPolicy(), 'long', base));
+  assert.ok(later.includes('LONG-SESSION-MARKER'), 'the later turn is captured');
+  assert.equal(later.includes(secretValue), false, 'the new value is redacted');
+  const kept = JSON.parse(await read(ledgerFile, 'utf8')) as { excludedValueDigests: string[] };
+  assert.equal(kept.excludedValueDigests.length, 20_001, 'no earlier value is forgotten');
+});
+
 test('after an upgrade, the first segment an earlier version already sent is accepted rather than stopping the session', async () => {
   const { readdir, readFile: read, writeFile: write, appendFile } = await import('node:fs/promises');
   const base = await sessionFixture('codex');
