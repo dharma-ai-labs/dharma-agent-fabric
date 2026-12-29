@@ -125,7 +125,8 @@ export interface SessionSkillState {
   versions?: SessionSkillVersion[];
 }
 
-const MAXIMUM_EXCLUDED_VALUE_DIGESTS = 20_000;
+// A session of 300 to 400 MB reads about 20,000 of them. The ledger holds at most about 7 MB.
+const MAXIMUM_EXCLUDED_VALUE_DIGESTS = 100_000;
 
 /**
  * The state after a unit that ends inside a turn: the part it is in, its Codex
@@ -759,7 +760,8 @@ export function sessionFailureDetail(error: unknown): { failure: string; httpSta
 
 function localFailureCode(error: unknown): string {
   const message = error instanceof Error ? error.message : '';
-  if (message === 'session_segment_ledger_invalid' || message.startsWith('session_capture_requires_')) return message;
+  if (message === 'session_segment_ledger_invalid' || message === 'excluded_value_digest_limit'
+    || message.startsWith('session_capture_requires_')) return message;
   if (message.startsWith('session_segment_upload_unavailable:')) return 'session_segment_upload_unavailable';
   if (message.includes('revision hash conflict')) return 'vault_revision_conflict';
   if (message.startsWith('Trajectory capsule failed schema validation')) return 'capsule_schema_invalid';
