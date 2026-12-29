@@ -72,7 +72,7 @@ import { currentRepositoryRelayFailure, repositoryRelayObservationReady, runRegi
   appendRepositoryRelayFailureHistory, currentRepositoryRelayFailureHistory, recentRepositoryRelayFailure,
   isolateRelayEvidenceStage, REPOSITORY_RELAY_FAILURE_CODES, repositoryRelayFailureRemedy, relayCredentialEpoch, wakeRepositoryRelays,
   type RepositoryRelayFailureHistory, type RepositoryRelayObservation } from './repositoryRelaySupervisor.js';
-import { relayOpenFailureRemedyForHost, setupRelayIdentityStoreCause, setupRelayIdentityStoreFixForHost } from './relayOpenFailure.js';
+import { relayOpenFailureRemedy, relayOpenFailureRemedyForHost, setupRelayIdentityStoreCause, setupRelayIdentityStoreFixForHost } from './relayOpenFailure.js';
 import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, discardUnfinishedRelayStartup, enableRelayAutostart, inspectOwnedRelayAutostart, relayAutostartStatus, relayAutostartTelemetry, relayUpgradeSetupFix, startRelayAutostart, startupPreflightCodes, startupPreflightFailure, stopRelayAutostart, systemdUserBusSecureStoreUnavailable, systemdUserManagerUnavailable, type RelayAutostartState } from './relayAutostart.js';
 import { runOwnedContainerEntrypoint, inspectOwnedContainerStartup, readContainerProcessIdentity } from './containerRelayLifecycle.js';
 import { readCurrentWorkspaceAuthorization } from './workspaceAuthorizationRead.js';
@@ -326,6 +326,10 @@ export function commandExitCode(argv: string[], value: Output): number {
     return flags.get('apply')!==true?receipt.state==='planned'?0:2
       :flags.has('finish-signing-maintenance')?receipt.state==='completed'&&receipt.upgradeComplete===true?0:2
         :receipt.state==='staged'&&receipt.upgradeComplete===false?0:2;
+  }
+  if (positional[0] === 'relay' && positional[1] === 'upgrade' && !flags.has('help')) {
+    const receipt = value as { ok?: unknown; state?: unknown } | null;
+    return receipt?.ok === true || (flags.has('rollback') && receipt?.state === 'rolled_back') ? 0 : 1;
   }
   if(positional[0]==='signing-recovery'){
     if(!value||typeof value!=='object'||Array.isArray(value))return 2;
@@ -2349,6 +2353,12 @@ async function relayUpgrade(flags: Map<string, string | boolean>): Promise<Outpu
   const config = await readDeviceConfig();
   if (!config) throw new Error('relay_upgrade_enrollment_required');
   if (flags.has('dry-run') && flags.has('apply')) throw new Error('relay_upgrade_flags_conflict');
+  // With expired signing trust no version can connect, so the upgrade would only stop the relay and fail.
+  if (!maintenance && !flags.has('rollback')
+    && Date.parse(config.serverSigningKeyset?.expiresAt ?? '') <= Date.now()) {
+    throw new Error('relay_upgrade_signing_trust_expired: run dharma login --reauthenticate and approve this device in the browser.'
+      + ' If an earlier upgrade failed, run its relay upgrade --rollback --apply next. Then upgrade again.');
+  }
   const workspace = await realpath(String(flags.get('workspace') || '.'));
   const selected = selectDeviceWorkspace(await registry(), {
     organizationId: config.organizationId, deviceId: config.deviceId, path: workspace,
@@ -4956,7 +4966,7 @@ async function login(flags: Map<string, string | boolean>): Promise<Output> {
 async function reauthenticateExistingDevice(config: DeviceConfig, flags: Map<string, string | boolean>): Promise<Record<string, unknown>> {
   const release = await acquirePidLock(`${configPath()}.enrollment.lock`, 10_000, 'connection_enrollment_busy');
   try {
-    await assertDeviceEnrollmentAnchorAbsent({config, hostScope: currentBootstrapHostScope()});
+    await assertDeviceEnrollmentAnchorAbsent({config, hostScope: currentBootstrapHostScope(), orExpiredTrust: true});
     const identity = await enrolledDeviceIdentity(config).catch(() => {throw new Error('connection_identity_requires_recovery');});
     if (identity.publicKeyEd25519 !== config.publicKeyEd25519) throw new Error('connection_identity_requires_recovery');
     const fetcher: typeof fetch = (url, init) => fetch(url, {...init, redirect: 'error', signal: AbortSignal.timeout(30_000)});
@@ -4982,8 +4992,9 @@ async function reauthenticateExistingDevice(config: DeviceConfig, flags: Map<str
       const result = await pollEnrollment({hqUrl: config.hqUrl, deviceCode: approval.deviceCode, fetcher})
         .catch(() => {throw new Error('connection_reauthentication_transport_unavailable');});
       if (result.status === 'approved') {
-        // Browser approval can restore this exact identity's missing anchor. A
-        // replacement identity, endpoint or trust root requires separate recovery.
+        // Browser approval can restore this exact identity's missing anchor, or renew
+        // one whose signing trust expired while the device was off. A replacement
+        // identity, endpoint or trust root requires separate recovery.
         if (result.organizationId !== config.organizationId || result.deviceId !== config.deviceId || result.relayUrl !== config.relayUrl
           || result.serverPublicKeyEd25519 !== config.serverPublicKeyEd25519) {
           throw new Error('connection_reauthentication_identity_mismatch');
@@ -4992,11 +5003,11 @@ async function reauthenticateExistingDevice(config: DeviceConfig, flags: Map<str
         const current = await readDeviceConfig();
         if (!current || canonicalize(current) !== canonicalize(config)) throw new Error('connection_state_changed');
         await assertInstallationContinuity(config, installationIdentityPath());
-        await assertDeviceEnrollmentAnchorAbsent({config, hostScope: currentBootstrapHostScope()});
+        await assertDeviceEnrollmentAnchorAbsent({config, hostScope: currentBootstrapHostScope(), orExpiredTrust: true});
         const next = successor ? {...config, serverSigningKeyset: successor} : config;
         // The protected anchor is the write-ahead record. If the process stops
         // before device.json is replaced, startup recovery completes it (C9).
-        await saveDeviceEnrollmentAnchor({config: next, hostScope: currentBootstrapHostScope(), requireAbsent: true});
+        await saveDeviceEnrollmentAnchor({config: next, hostScope: currentBootstrapHostScope(), requireAbsent: true, orExpiredTrust: true});
         if (successor) await saveDeviceConfig(configPath(), next, currentBootstrapHostScope());
         return {ok: true, status: 'reauthenticated', deviceId: config.deviceId, organizationId: config.organizationId,
           connected: false, browserOpened, providerAuthentication: 'not_checked'};
@@ -11414,7 +11425,12 @@ export async function run(argv: string[]): Promise<Output> {
       ? currentRelayChildFailure(await readFile(relayChildFailurePath(), 'utf8')
         .then(value => JSON.parse(value) as unknown).catch(() => null), supervisorPid) : null;
     const childRemedy = childFailure ? await relayOpenFailureRemedyForHost(childFailure.code) : undefined;
-    const lastFailure = sessionOpenFailure ?? (childFailure ? { ...childFailure, ...(childRemedy ? { remedy: childRemedy } : {}) } : null);
+    const relayFailure = sessionOpenFailure ?? (childFailure ? { ...childFailure, ...(childRemedy ? { remedy: childRemedy } : {}) } : null);
+    // A device that was off past its signing trust fails with a code that names no next step.
+    const trustExpired = relayFailure !== null && !('remedy' in relayFailure) && await readFile(configPath(), 'utf8')
+      .then(value => Date.parse((JSON.parse(value) as DeviceConfig).serverSigningKeyset?.expiresAt ?? '') <= Date.now()).catch(() => false);
+    const lastFailure = trustExpired
+      ? { ...relayFailure, remedy: relayOpenFailureRemedy('connection_trust_requires_recovery') } : relayFailure;
     // #514: a later success hides lastFailure, so name each workspace that failed in the last 24 hours.
     const failureHistories = relay === 'running' ? await currentRepositoryRelayFailureHistories()
       : new Map<string, RepositoryRelayFailureHistory>();

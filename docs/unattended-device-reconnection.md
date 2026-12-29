@@ -122,6 +122,14 @@ then restores that exact enrollment anchor without replacing configuration or ke
 Both current and historical protected anchor slots must be verifiably absent before
 approval starts and again before restoration. Existing, mismatched, corrupt or
 unavailable protected state requires supported recovery and is preserved.
+
+The same command brings back a device that was off until its signing trust expired.
+Its own anchor may then remain, when it holds the same expired keyset as the
+configuration. After the approval, a keyset that the pinned root signed at a higher
+generation replaces the expired one in the anchor and the configuration. The device
+ID, key, workspaces and limits stay. If an upgrade failed before that, run its
+`relay upgrade --rollback --apply` next, then upgrade again.
+
 Restoration, setup claims, legacy migration, consistency recovery and signing-keyset
 installation share an OS-user and protected-account process lock, independent of
 configured homes and temporary-directory overrides. POSIX lock directories must
@@ -147,7 +155,7 @@ any cleanup. Do not manually remove locks or retry enrollment to clear this stat
 For a legacy configuration without a keyset, a current approval's keyset must verify
 under the same original root and organization with valid dates and signature. It is
 checked as approval evidence and is not installed into the legacy configuration.
-An existing keyset must match exactly; this path does not rotate or repair trust.
+An existing keyset must match exactly or be replaced by its verified successor.
 A missing private key or changed server identity requires device-bound support recovery.
 This recovery does not establish connection readiness; run the normal resume afterward.
 
@@ -157,7 +165,8 @@ This recovery does not establish connection readiness; run the normal resume aft
 | Existing preference/installation/pending/registry without completed configuration | Preserve state; resume its supported pending setup or recover the installation |
 | Corrupt/empty/invalid or unreadable configuration | Preserve the file; restore or recover the same installation |
 | Missing/corrupt private key or locked/unavailable store | Restore availability or use device-bound support recovery; no plaintext or replacement-key fallback |
-| Anchor mismatch or expired signing trust | Supported trust/device recovery; no manual trust edit or reenrollment retry |
+| Expired signing trust with the original anchor and private key | Explicit `login --reauthenticate` and fresh exact-device browser approval |
+| Anchor mismatch | Supported trust/device recovery; no manual trust edit or reenrollment retry |
 | Missing historical anchor with the original private key | Explicit `login --reauthenticate` and fresh exact-device browser approval |
 | Missing device/member admission response | Wait for a compatible reviewed server/runtime; do not weaken the check |
 | Current server authority rejected | Normal supported approval or recovery for the exact current member/device/scope |
