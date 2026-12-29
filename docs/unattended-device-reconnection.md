@@ -127,8 +127,9 @@ The same command brings back a device that was off until its signing trust expir
 Its own anchor may then remain, when it holds the same expired keyset as the
 configuration. After the approval, a keyset that the pinned root signed at a higher
 generation replaces the expired one in the anchor and the configuration. The device
-ID, key, workspaces and limits stay. If an upgrade failed before that, run its
-`relay upgrade --rollback --apply` next, then upgrade again.
+ID, key, workspaces and limits stay. If an upgrade failed before that, the next
+`relay upgrade` prints the command that undoes it. That command uses the release that
+started the failed upgrade, because only that release can undo it.
 
 Restoration, setup claims, legacy migration, consistency recovery and signing-keyset
 installation share an OS-user and protected-account process lock, independent of

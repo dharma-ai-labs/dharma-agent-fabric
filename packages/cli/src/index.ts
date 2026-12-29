@@ -2357,7 +2357,7 @@ async function relayUpgrade(flags: Map<string, string | boolean>): Promise<Outpu
   if (!maintenance && !flags.has('rollback')
     && Date.parse(config.serverSigningKeyset?.expiresAt ?? '') <= Date.now()) {
     throw new Error('relay_upgrade_signing_trust_expired: run dharma login --reauthenticate and approve this device in the browser.'
-      + ' If an earlier upgrade failed, run its relay upgrade --rollback --apply next. Then upgrade again.');
+      + ' Then upgrade again.');
   }
   const workspace = await realpath(String(flags.get('workspace') || '.'));
   const selected = selectDeviceWorkspace(await registry(), {
