@@ -34,6 +34,12 @@ test('pending preparation contract accepts only bounded non-activating records',
       { repositoryPackage: {} }, { preparedAt: 'not-a-date' }, { extra: 'not allowed' }]) {
       assert.equal(await validate({ ...record, ...changes }), false);
     }
+    const organizationApproval = { id: AGENT, approvedAt: new Date().toISOString() };
+    const withApproval = (value: unknown) => ({ ...record, bundle: { ...f.bundle, organizationApproval: value } });
+    assert.equal(await validate(withApproval(organizationApproval)), true);
+    for (const value of [true, { id: AGENT }, { ...organizationApproval, id: 'lesson' }, { ...organizationApproval, approvedBy: 'somebody' }]) {
+      assert.equal(await validate(withApproval(value)), false);
+    }
   } finally { await rm(f.home, { recursive: true, force: true }); }
 });
 async function fixture() {

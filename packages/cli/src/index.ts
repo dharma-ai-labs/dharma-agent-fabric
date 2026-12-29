@@ -32,6 +32,7 @@ import {
   type AgentFabricManagedEvaluationTaskPackage,
 } from '@dharma-ai-labs/agent-fabric-sdk';
 import { reanchorFirstInstallReceipt } from './skillEndpointAncestor.js';
+import { organizationApprovalIdFor } from './skillBundleApproval.js';
 import { contentHash, getActiveSkillBundleAuthorization, getExpiredSkillBundleAuthorizationForReplacement, getLegacySkillBundleIdForUpgrade, installSkillBundle, readVerifiedRepositoryKnowledge, rollbackUnconfirmedSkillBundle, verifySkillBundle, type SkillBundle } from '@dharma-ai-labs/agent-fabric-skill-manager';
 import {
   assertContainedTaskAdmission,
@@ -206,7 +207,7 @@ import {inspectNamedCodexRecoveryToolDeclaration} from './codexSigningRecoveryTo
 import {captureCredentialEnvironment, credentialVariable, relayChildEnvironment} from './credentialEnvironment.js';
 import {smokeCommandPolicy} from './smokeCommandEnvironment.js';
 
-const VERSION = '0.2.261';
+const VERSION = '0.2.262';
 const USAGE = CLI_USAGE;
 const execFileAsync = promisify(execFile);
 const LOCAL_PROVIDER_IDS = ['codex', 'claude', 'agy', 'hermes'] as const;
@@ -10151,7 +10152,8 @@ async function activatePreparedSkillUpdate(input: {
   const { prepared, workspaceId, provider, policyPath, flags } = input;
   const { workspace, policy, config, destination, fabric, rollout, bundle, sourceRoot, repositoryDelivery } = prepared;
   try {
-    const organizationApprovalId = typeof flags.get('approval-id') === 'string' ? String(flags.get('approval-id')) : undefined;
+    const organizationApprovalId = organizationApprovalIdFor(bundle,
+      typeof flags.get('approval-id') === 'string' ? String(flags.get('approval-id')) : undefined);
     const smokeCommandId = typeof flags.get('smoke-command') === 'string' ? String(flags.get('smoke-command')) : undefined;
     if ((bundle.riskClass === 'R3' || bundle.riskClass === 'R4') && !organizationApprovalId) {
       throw new SkillActivationError('approval_required',

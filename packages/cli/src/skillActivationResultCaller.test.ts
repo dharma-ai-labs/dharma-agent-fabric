@@ -45,6 +45,13 @@ test('actual activation refuses an R3 or R4 bundle without approval before insta
   assert.ok(activation.indexOf('try {') < refusal, 'the prepared source must still be removed on refusal');
 });
 
+test('actual activation asks for the approval only when the signed bundle does not carry it', async () => {
+  const text = await source();
+  const activation = text.slice(text.indexOf('async function activatePreparedSkillUpdate('), text.indexOf('async function skillSync('));
+  assert.match(activation, /const organizationApprovalId = organizationApprovalIdFor\(bundle,/);
+  assert.match(activation, /await installSkillBundle\(\{[\s\S]*?\n {6}organizationApprovalId,/);
+});
+
 test('actual setup readiness wait explains a pending result from the relay record', async () => {
   const text = await source();
   const wait = text.slice(text.indexOf("withOnboardingStage('readiness', workspaceId, resumeCommand,"),
