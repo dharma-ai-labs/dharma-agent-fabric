@@ -37,6 +37,8 @@ export interface SkillBundle {
   bundleHash: string;
   createdAt: string;
   expiresAt?: string | null;
+  /** The approval an administrator recorded in HQ for exactly this bundle. */
+  organizationApproval?: { id: string; approvedAt: string };
   signature: string;
 }
 
@@ -129,6 +131,15 @@ export function verifySkillBundle(bundle: SkillBundle, serverPublicKey: KeyObjec
     || selectors.providers.some((value) => !['codex', 'claude', 'agy', 'hermes'].includes(value))) {
     throw new Error('Skill bundle target selectors are invalid.');
   }
+}
+
+/** R4 always needs an approval id from a person; R3 only when the signed bundle does not carry the approval. Call it for a verified bundle. */
+export function skillBundleNeedsApproval(bundle: SkillBundle): boolean {
+  if (bundle.riskClass === 'R4') return true;
+  if (bundle.riskClass !== 'R3') return false;
+  const approval = bundle.organizationApproval as { id?: unknown; approvedAt?: unknown } | undefined;
+  return typeof approval?.id !== 'string' || !approval.id
+    || typeof approval.approvedAt !== 'string' || !Number.isFinite(Date.parse(approval.approvedAt));
 }
 
 function assertTargetSelector(selector: string[], value: string, label: string): void {

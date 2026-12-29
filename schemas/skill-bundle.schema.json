@@ -191,6 +191,16 @@
       ],
       "format": "date-time"
     },
+    "organizationApproval": {
+      "type": "object",
+      "description": "The approval an administrator recorded in HQ for exactly this bundle. An R3 bundle that carries it installs without an approval id; R4 never does.",
+      "additionalProperties": false,
+      "required": ["id", "approvedAt"],
+      "properties": {
+        "id": { "type": "string", "format": "uuid" },
+        "approvedAt": { "type": "string", "format": "date-time" }
+      }
+    },
     "signature": {
       "type": "string",
       "minLength": 1

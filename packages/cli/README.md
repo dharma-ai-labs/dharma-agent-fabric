@@ -255,7 +255,8 @@ codes only. When setup ends with `shared_repository_pending`, the result's
 - `repository_package_expired`: the package delivery expired; HQ must issue a
   fresh one.
 - `repository_package_access_denied` or another HQ code: HQ refused the delivery.
-- `approval_required`: the release is R3 or R4. Install it with
+- `approval_required`: the release is R4, or R3 without the recorded approval of
+  an administrator in its signed bundle. Install it with
   `dharma skills sync --approval-id <evaluation-authorization-id>`.
 - `rollout_not_offered`: HQ offered no release to this endpoint.
 - `repository_release_cleared`: HQ's current release for this repository is

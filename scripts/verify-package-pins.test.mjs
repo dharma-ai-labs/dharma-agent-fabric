@@ -624,3 +624,17 @@ test('CLI release with a provider-adapters change ships every package that pins 
   assert.deepEqual([...source.matchAll(/^const VERSION = '([^']+)';$/gm)].map(match => match[1]), [cli.version]);
   assert.equal(lock.packages['packages/cli'].version, cli.version);
 });
+
+test('CLI release that installs an approved bundle by itself ships the skill manager that does it', async () => {
+  const read = async (...path) => JSON.parse(await readFile(resolve(sourceRoot, ...path), 'utf8'));
+  const cli = await read('packages', 'cli', 'package.json');
+  const manager = await read('packages', 'skill-manager', 'package.json');
+  const lock = await read('package-lock.json');
+  // On npm, skill-manager 0.2.11 and CLI 0.2.261 refuse every R3 bundle without an approval id.
+  for (const [name, version, minimum] of [['skill-manager', manager.version, '0.2.12'], ['CLI', cli.version, '0.2.262']]) {
+    assert.ok(version.localeCompare(minimum, undefined, {numeric: true}) >= 0, `${name} ${version} is already published without the change`);
+  }
+  assert.equal(cli.dependencies['@dharma-ai-labs/agent-fabric-skill-manager'], manager.version);
+  assert.equal(lock.packages['packages/skill-manager'].version, manager.version);
+  assert.equal(lock.packages['packages/cli'].dependencies['@dharma-ai-labs/agent-fabric-skill-manager'], manager.version);
+});

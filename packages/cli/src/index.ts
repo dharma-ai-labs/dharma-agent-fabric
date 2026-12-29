@@ -32,7 +32,7 @@ import {
   type AgentFabricManagedEvaluationTaskPackage,
 } from '@dharma-ai-labs/agent-fabric-sdk';
 import { reanchorFirstInstallReceipt } from './skillEndpointAncestor.js';
-import { contentHash, getActiveSkillBundleAuthorization, getExpiredSkillBundleAuthorizationForReplacement, getLegacySkillBundleIdForUpgrade, installSkillBundle, readVerifiedRepositoryKnowledge, rollbackUnconfirmedSkillBundle, verifySkillBundle, type SkillBundle } from '@dharma-ai-labs/agent-fabric-skill-manager';
+import { contentHash, getActiveSkillBundleAuthorization, getExpiredSkillBundleAuthorizationForReplacement, getLegacySkillBundleIdForUpgrade, installSkillBundle, readVerifiedRepositoryKnowledge, rollbackUnconfirmedSkillBundle, skillBundleNeedsApproval, verifySkillBundle, type SkillBundle } from '@dharma-ai-labs/agent-fabric-skill-manager';
 import {
   assertContainedTaskAdmission,
   ContainedTaskRefusedError,
@@ -206,7 +206,7 @@ import {inspectNamedCodexRecoveryToolDeclaration} from './codexSigningRecoveryTo
 import {captureCredentialEnvironment, credentialVariable, relayChildEnvironment} from './credentialEnvironment.js';
 import {smokeCommandPolicy} from './smokeCommandEnvironment.js';
 
-const VERSION = '0.2.261';
+const VERSION = '0.2.262';
 const USAGE = CLI_USAGE;
 const execFileAsync = promisify(execFile);
 const LOCAL_PROVIDER_IDS = ['codex', 'claude', 'agy', 'hermes'] as const;
@@ -10153,7 +10153,7 @@ async function activatePreparedSkillUpdate(input: {
   try {
     const organizationApprovalId = typeof flags.get('approval-id') === 'string' ? String(flags.get('approval-id')) : undefined;
     const smokeCommandId = typeof flags.get('smoke-command') === 'string' ? String(flags.get('smoke-command')) : undefined;
-    if ((bundle.riskClass === 'R3' || bundle.riskClass === 'R4') && !organizationApprovalId) {
+    if (skillBundleNeedsApproval(bundle) && !organizationApprovalId) {
       throw new SkillActivationError('approval_required',
         `${bundle.riskClass} skill bundles require organization approval; run dharma skills sync with --approval-id.`);
     }
