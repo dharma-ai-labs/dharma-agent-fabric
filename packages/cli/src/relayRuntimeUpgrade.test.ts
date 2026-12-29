@@ -247,8 +247,9 @@ test('cross-version recovery admission cannot authorize an upgrade, unknown pair
     const launcher = await readFile(join(f.input.workspace, '.dharma', 'bin', 'dharma'), 'utf8');
     const deps = { ...f.deps, recoverableJournal: (version: string, previous: string) =>
       mode !== 'unapproved' && version === '0.2.151' && previous === '0.2.149' };
+    // A valid journal of another release names that release; a changed one stays invalid.
     await assert.rejects(upgradeRelayRuntime({ ...f.input, version: '0.2.152', rollback: mode !== 'upgrade' }, deps),
-      /journal_invalid/);
+      mode === 'foreign' || mode === 'tampered' ? /journal_invalid/ : /recovery_required/);
     assert.equal(await readFile(path, 'utf8'), before);
     assert.equal(await readFile(join(f.input.workspace, '.dharma', 'bin', 'dharma'), 'utf8'), launcher);
   }
@@ -497,6 +498,27 @@ test('a stopped interrupted transaction restores mixed old and new launchers', a
   const result = await upgradeRelayRuntime({ ...f.input, rollback: true }, f.deps);
   assert.equal(result.state, 'rolled_back');
   assert.equal(await readFile(join(f.input.workspace, '.dharma', 'bin', 'dharma.cmd'), 'utf8'), f.old.windows);
+});
+
+test('an unfinished upgrade names the release and command that undo it, also from a later release', async () => {
+  const { upgradeRelayRuntime } = await import(modulePath);
+  for (const [version, rollback] of [['0.2.118', false], ['0.2.119', false], ['0.2.119', true]] as const) {
+    const f = await fixture();
+    await upgradeRelayRuntime(f.input, f.deps);
+    const path = join(f.input.home, 'relay', 'runtime-upgrade.json');
+    const journal = JSON.parse(await readFile(path, 'utf8'));
+    await writeFile(path, JSON.stringify({ ...journal, state: 'rollback_failed' }));
+    const before = await readFile(path, 'utf8');
+    f.calls.length = 0;
+    await assert.rejects(upgradeRelayRuntime({ ...f.input, version, rollback }, f.deps), (error: Error) => {
+      assert.match(error.message, /^relay_upgrade_recovery_required: the upgrade to CLI 0\.2\.118 did not finish\./);
+      assert.ok(error.message.includes('npm exec --yes -- @dharma-ai-labs/agent-fabric@0.2.118 relay upgrade'
+        + ` --workspace "${f.input.workspace}" --rollback --apply`), error.message);
+      return true;
+    });
+    assert.deepEqual(f.calls.filter(call => call !== 'stopped'), []);
+    assert.equal(await readFile(path, 'utf8'), before);
+  }
 });
 
 test('journal recovery rejects changed device, organization and undeclared credential fields', async () => {
