@@ -48,7 +48,8 @@ test('actual activation refuses an R3 or R4 bundle without approval before insta
 test('actual activation asks for the approval only when the signed bundle does not carry it', async () => {
   const text = await source();
   const activation = text.slice(text.indexOf('async function activatePreparedSkillUpdate('), text.indexOf('async function skillSync('));
-  assert.match(activation, /if \(skillBundleNeedsApproval\(bundle\) && !organizationApprovalId\) \{\s*throw new SkillActivationError\('approval_required'/);
+  assert.match(activation, /const organizationApprovalId = organizationApprovalIdFor\(bundle,/);
+  assert.match(activation, /await installSkillBundle\(\{[\s\S]*?\n {6}organizationApprovalId,/);
 });
 
 test('actual setup readiness wait explains a pending result from the relay record', async () => {

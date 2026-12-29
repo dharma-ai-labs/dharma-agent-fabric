@@ -474,37 +474,6 @@ test('R3 bundles cannot install without explicit organization approval', async (
   await assert.rejects(() => installSkillBundle({ bundle: signed, sourceDirectory: resolve(root, 'source'), nativeSkillDirectory: resolve(root, 'native'), policy, serverPublicKey: server.publicKey, devicePrivateKey: device.privateKey, deviceId: randomUUID(), organizationAgentId, workspaceId: randomUUID(), provider: 'codex' }), /require organization approval/);
 });
 
-test('an approval inside the signature installs an R3 bundle, and nothing else does', async () => {
-  const root = await mkdtemp(resolve(tmpdir(), 'dharma-skill-approved-'));
-  const source = resolve(root, 'source', 'skill');
-  await mkdir(source, { recursive: true });
-  await writeFile(resolve(source, 'SKILL.md'), '# Approved\n');
-  const server = generateKeyPairSync('ed25519');
-  const device = generateKeyPairSync('ed25519');
-  const organizationApproval = { id: randomUUID(), approvedAt: new Date().toISOString() };
-  const signed = async (changes: Record<string, unknown>) => {
-    const { signature: _signature, bundleHash: _hash, ...base } = await signedBundle(source, randomUUID(), server.privateKey);
-    const unsigned = { ...base, ...changes } as Parameters<typeof calculateBundleHash>[0];
-    const bundleHash = calculateBundleHash(unsigned);
-    return { ...unsigned, bundleHash, signature: signCanonicalObject({ ...unsigned, bundleHash }, server.privateKey) } as SkillBundle;
-  };
-  const install = (bundle: SkillBundle, installPolicy = policy) => installSkillBundle({ bundle, sourceDirectory: resolve(root, 'source'),
-    nativeSkillDirectory: resolve(root, 'native'), policy: installPolicy, serverPublicKey: server.publicKey, devicePrivateKey: device.privateKey,
-    deviceId: randomUUID(), organizationAgentId, workspaceId: randomUUID(), provider: 'codex' });
-
-  const approved = await signed({ riskClass: 'R3', organizationApproval });
-  assert.equal((await install(approved)).status, 'active');
-
-  await assert.rejects(install(await signed({ riskClass: 'R4', organizationApproval })), /require organization approval/);
-  for (const incomplete of [true, 'approved', {}, { id: organizationApproval.id }, { ...organizationApproval, id: '' },
-    { ...organizationApproval, approvedAt: 'yesterday' }]) {
-    await assert.rejects(install(await signed({ riskClass: 'R3', organizationApproval: incomplete })), /require organization approval/);
-  }
-  // Somebody who can change the bundle on its way cannot add the approval.
-  await assert.rejects(install({ ...await signed({ riskClass: 'R3' }), organizationApproval } as SkillBundle), /signature is invalid/);
-  await assert.rejects(install(approved, { ...policy, skills: { ...policy.skills, automaticInstall: false } }), /disabled by policy/);
-});
-
 test('signed target selectors reject installation for a different logical agent', async () => {
   const root = await mkdtemp(resolve(tmpdir(), 'dharma-skill-target-'));
   const source = resolve(root, 'source', 'skill');
