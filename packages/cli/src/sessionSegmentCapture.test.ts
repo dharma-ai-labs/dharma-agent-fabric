@@ -742,6 +742,7 @@ test('a command with a backwards bracket range is captured instead of stopping t
 
 test('a failure without a code reports its error class and never its message', () => {
   assert.equal(sessionFailureCode(new SyntaxError('Invalid regular expression: /private/')), 'capture_syntax_error');
+  assert.equal(sessionFailureCode(new Error('excluded_value_digest_limit')), 'excluded_value_digest_limit');
   assert.equal(sessionFailureCode(new RangeError('private')), 'capture_range_error');
   assert.equal(sessionFailureCode(new TypeError('private')), 'capture_type_error');
   assert.equal(sessionFailureCode(new Error('private')), 'unexpected');
