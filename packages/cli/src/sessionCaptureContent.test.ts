@@ -580,6 +580,44 @@ test('a long session that has read 20,000 excluded values is still captured, and
   assert.equal(kept.excludedValueDigests.length, 20_001, 'no earlier value is forgotten');
 });
 
+test('a session above the excluded value limit sends nothing, keeps its ledger and names the reason', async () => {
+  const { readdir, readFile: read, writeFile: write, appendFile } = await import('node:fs/promises');
+  const base = await sessionFixture('codex');
+  const turn = (id: string, second: number, items: unknown[]) => [
+    { type: 'event_msg', timestamp: at(second), payload: { type: 'task_started', turn_id: id } },
+    { type: 'turn_context', timestamp: at(second), payload: { turn_id: id, cwd: base.workspace } },
+    ...items,
+    { type: 'event_msg', timestamp: at(second + 5), payload: { type: 'task_complete', turn_id: id } },
+  ];
+  await write(base.source, jsonl([
+    { type: 'session_meta', timestamp: at(0), payload: { id: 'session-limit', cwd: base.workspace } },
+    ...turn('99999999-9999-4999-8999-999999999999', 1, [{ type: 'response_item', timestamp: at(2),
+      payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'FIRST-TURN' }] } }]),
+  ]));
+  await capture('codex', contentPolicy(), 'limit', base);
+  const ledgerRoot = join(base.root, 'ledger-limit');
+  const ledgerFile = join(ledgerRoot, (await readdir(ledgerRoot, { recursive: true })).map(String).find((name) => name.endsWith('.json'))!);
+  const ledger = JSON.parse(await read(ledgerFile, 'utf8')) as Record<string, unknown>;
+  ledger.excludedValueDigests = Array.from({ length: 100_000 }, (_, index) => index.toString(16).padStart(64, '0'));
+  const full = `${JSON.stringify(ledger)}\n`;
+  await write(ledgerFile, full);
+  await appendFile(base.source, jsonl(turn('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 10, [
+    { type: 'response_item', timestamp: at(11), payload: { type: 'function_call', name: 'shell', call_id: 'call_env',
+      arguments: JSON.stringify({ command: ['bash', '-lc', 'cat .env'] }) } },
+    { type: 'response_item', timestamp: at(12), payload: { type: 'function_call_output', call_id: 'call_env',
+      output: 'ROUTE=one-value-above-the-limit-8' } },
+  ])));
+  const stored: string[] = [];
+  const report = await captureSessionSegments({
+    organizationId: ORGANIZATION, deviceId: DEVICE, workspaceId: WORKSPACE_ID, workspacePath: base.workspace,
+    provider: 'codex', sources: [base.source], policy: contentPolicy(), ledgerRoot, idleMinutes: 30, now: () => new Date(Date.now() + 3_600_000),
+    store: { async commit() { stored.push('commit'); }, async head() { return null; }, async sync() { stored.push('sync'); } },
+  });
+  assert.deepEqual(report.sessions.map((session) => session.failure), ['excluded_value_digest_limit']);
+  assert.deepEqual(stored, [], 'nothing is kept or sent');
+  assert.equal(await read(ledgerFile, 'utf8') === full, true, 'the ledger is unchanged');
+});
+
 test('after an upgrade, the first segment an earlier version already sent is accepted rather than stopping the session', async () => {
   const { readdir, readFile: read, writeFile: write, appendFile } = await import('node:fs/promises');
   const base = await sessionFixture('codex');
