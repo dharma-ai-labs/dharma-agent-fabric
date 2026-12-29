@@ -767,7 +767,7 @@ async function installSkillBundleInScope(input: {
   assertBundleTargetsEndpoint(input.bundle, input);
   if (input.bundle.operation === 'clear' && input.bundle.skills.length !== 0) throw new Error('Clear bundles cannot contain skills.');
   if (input.bundle.operation === 'install' && input.bundle.skills.length === 0) throw new Error('Install bundles must contain at least one skill.');
-  if ((input.bundle.riskClass === 'R3' || input.bundle.riskClass === 'R4') && !input.organizationApprovalId) {
+  if (skillBundleNeedsApproval(input.bundle) && !input.organizationApprovalId) {
     throw new Error(`${input.bundle.riskClass} skill bundles require organization approval.`);
   }
   if (!input.policy.skills.automaticInstall) throw new Error('Automatic skill installation is disabled by policy.');
