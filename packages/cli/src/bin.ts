@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import './launchDirectory.js';
 import { fileURLToPath } from 'node:url';
 import { CLI_USAGE, printsGlobalUsage } from './usage.js';
 import {
