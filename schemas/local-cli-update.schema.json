@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.dharma-ai.io/local-cli-update/v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "state", "version", "code", "at"],
+  "properties": {
+    "schema": { "const": "dharma.local-cli-update/v1" },
+    "state": { "enum": ["ready", "completed", "failed"] },
+    "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$", "maxLength": 64 },
+    "code": { "type": ["string", "null"], "pattern": "^[a-z][a-z0-9_]{0,79}$" },
+    "at": { "type": "string", "format": "date-time" }
+  }
+}

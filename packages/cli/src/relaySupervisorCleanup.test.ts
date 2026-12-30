@@ -8,7 +8,7 @@ import ts from 'typescript';
 
 // The unchanged caller is compiled; only its OS/storage/service boundaries are
 // synthetic. This does not qualify native Linux startup or client readiness.
-async function fixture(serviceError?: string, service: 'relay' | 'session' = 'relay') {
+async function fixture(serviceError?: string, service: 'relay' | 'session' = 'relay', updateReady?: 'alone' | 'with a stop signal') {
   const source = await readFile(new URL('../src/index.ts', import.meta.url), 'utf8');
   const ast = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true);
   const declarations = ast.statements.filter(node => ts.isFunctionDeclaration(node)
@@ -29,8 +29,12 @@ async function fixture(serviceError?: string, service: 'relay' | 'session' = 're
     acquireRelaySupervisorLease: async () => async () => {events.push('lease-released');},
     createDemoWatchHealthRecorder: () => ({available: () => true, record() {}, drain: async () => {events.push('health-drained');}}),
     writeJsonAtomic: async () => {events.push('binding-written');},
-    runDemoSupervisor: async (options: {signal: AbortSignal}) => {signal = options.signal; return {};},
-    superviseRelay: async () => {if (serviceError && service === 'relay') throw new Error(serviceError); return {restarts: 0};},
+    runDemoSupervisor: async (options: {signal: AbortSignal}) => {signal = options.signal;
+      if (updateReady) await new Promise(done => options.signal.addEventListener('abort', done, {once: true}));
+      return {};},
+    superviseRelay: async () => {if (serviceError && service === 'relay') throw new Error(serviceError);
+      if (updateReady === 'with a stop signal') runtime.emit('SIGTERM');
+      return {restarts: 0, ...(updateReady ? {updateReady} : {})};},
     superviseNamedSessions: async () => {if (serviceError && service === 'session') throw new Error(serviceError);},
     superviseRelayCodexQueueWatchers: async () => {},
     readFile: async () => JSON.stringify({pid: runtime.pid}),
@@ -67,4 +71,12 @@ test('actual supervisor caller preserves its binding and lease after unconfirmed
   await assert.rejects(f.run(), /^Error: relay_supervisor_child_stop_unconfirmed$/);
   assert.deepEqual(f.events, ['binding-written', 'health-drained']);
   assert.equal(f.signal()?.aborted, true);
+});
+
+test('actual supervisor caller ends every service for a ready update, unless it was told to stop', async () => {
+  const ready = await fixture(undefined, 'relay', 'alone');
+  assert.equal(Boolean((await ready.run()).updateReady), true);
+  assert.deepEqual(ready.events, ['binding-written', 'health-drained', 'binding-removed', 'lease-released']);
+  const stopped = await fixture(undefined, 'relay', 'with a stop signal');
+  assert.equal(Boolean((await stopped.run()).updateReady), false);
 });

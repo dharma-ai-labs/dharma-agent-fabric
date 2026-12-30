@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { lstat, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, posix } from 'node:path';
+import { dirname, isAbsolute, join, posix, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import { assertContainerStartupOwnership, containerEntrypointAvailable, containerStartupControl, containerStartupState, ownsContainerStartup,
   containerStartupPaused,writeContainerRegistration, readContainerRegistration, type ContainerRuntime, type ContainerRelayRegistration } from './containerRelayLifecycle.js';
@@ -913,4 +913,34 @@ export async function stopRelayAutostart(options: RelayAutostartOptions) {
       + `Stop-ScheduledTask -TaskName ${psLiteral(registration.taskName || '')}`));
   }
   return { state: 'stop_requested' as const, backend: registration.backend, version: registration.version };
+}
+
+/** For an update that the running supervisor hosts. The startup entry does not hold the version, so only the receipt
+ * changes; registering the entry again would make the service manager end the updater. */
+export async function recordRelayAutostartVersion(options: RelayAutostartOptions, version: string): Promise<void> {
+  if (!VERSION.test(version)) throw new Error('Autostart version must be a bounded release version.');
+  const registration = await readRegistration(options);
+  if (registration?.backend === 'container-entrypoint') throw new Error('relay_update_container_managed');
+  if (!registration || !await ownsStartupFile(options, registration)) {
+    throw new Error('autostart_conflict: a verified owned startup entry is required.');
+  }
+  const path = registrationPath(options.home), temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, `${JSON.stringify({ ...registration, version }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    await rename(temporary, path);
+  } finally { await rm(temporary, { force: true }); }
+}
+
+/** The command the registered startup entry runs, for a supervisor that hosts it. */
+export function relayStartupCommand(registration: Pick<Registration, 'backend' | 'launcher' | 'policy' | 'workspace'>,
+  home: string, env: NodeJS.ProcessEnv = process.env): { file: string; args: string[]; cwd: string } {
+  if (registration.backend === 'container-entrypoint') throw new Error('relay_update_container_managed');
+  if (registration.policy === null) throw new Error('relay_update_policy_required');
+  if (registration.backend === 'windows-task') {
+    const root = env.SystemRoot || env.SYSTEMROOT || '';
+    return { file: win32.join(win32.isAbsolute(root) ? root : 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      args: ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-File', win32.join(home, 'relay', 'autostart.ps1')],
+      cwd: registration.workspace };
+  }
+  return { file: registration.launcher, args: ['relay', 'supervise', '--policy', registration.policy], cwd: registration.workspace };
 }

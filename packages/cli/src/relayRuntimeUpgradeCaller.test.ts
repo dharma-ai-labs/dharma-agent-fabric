@@ -619,3 +619,64 @@ test('actual upgrade leaves off a guessed provider that fails the check, and ref
     assert.deepEqual(JSON.parse(JSON.stringify(verified)), ['agy'], label);
   }
 });
+
+test('a supervised upgrade never calls the service manager and ends the release it proved', async () => {
+  for (const state of ['completed', 'rolled_back']) {
+    const f = await fixture(), child = {}, locks = ['running', 'stopped'];
+    Object.assign(f.deps, {
+      recordRelayAutostartVersion: async (_options: unknown, version: string) => { f.calls.push(`record ${version}`); },
+      relayStartupCommand: () => ({ file: '/fixtures/start', args: ['relay', 'supervise'], cwd: '/fixtures' }),
+      relayChildEnvironment: () => ({}),
+      spawn: (file: string, args: string[]) => { f.calls.push(`spawn ${file} ${args.join(' ')}`); return child; },
+      watchOwnedChild: (value: unknown) => { assert.equal(value, child); return { exited: Promise.resolve() }; },
+      readdir: async (path: string) => path.endsWith('skill-activation-locks') ? ['one.lock'] : [],
+      pidProcessState: async () => locks.shift() ?? 'stopped',
+      upgradeRelayRuntime: async (_input: unknown, hooks: Record<'configureStartup', (version: string) => Promise<unknown>>
+        & Record<'start' | 'stop', () => Promise<unknown>>) => {
+        await hooks.configureStartup('0.2.118'); await hooks.start();
+        if (state === 'rolled_back') { await hooks.stop(); await hooks.configureStartup('0.2.116'); await hooks.start(); }
+        return { state };
+      } });
+    f.flags.set('apply', true); f.flags.set('supervised', true);
+    assert.deepEqual(await f.run()(f.flags), { state });
+    const started = 'spawn /fixtures/start relay supervise';
+    assert.deepEqual(f.calls, ['lock', 'record 0.2.118', started,
+      ...(state === 'rolled_back' ? ['relay_stop', 'record 0.2.116', started] : []), 'relay_stop']);
+    assert.deepEqual(locks, [], 'a skill installation ends before the proved release is stopped');
+  }
+});
+
+test('a supervised upgrade that never started its own release stops nothing', async () => {
+  const f = await fixture();
+  f.deps.upgradeRelayRuntime = async () => { throw new Error('relay_upgrade_runtime_busy'); };
+  f.flags.set('apply', true); f.flags.set('supervised', true);
+  await assert.rejects(f.run()(f.flags), /^Error: relay_upgrade_runtime_busy$/);
+  assert.deepEqual(f.calls, ['lock']);
+});
+
+test('a supervised upgrade is refused without --apply, with --rollback and for signing maintenance', async () => {
+  for (const other of [[], ['apply', 'rollback'], ['apply', 'stage-signing-maintenance']]) {
+    const f = await fixture();
+    for (const flag of ['supervised', ...other]) f.flags.set(flag, true);
+    await assert.rejects(f.run()(f.flags), /^Error: relay_upgrade_supervised_options_invalid$/);
+    assert.deepEqual(f.calls, []);
+  }
+});
+
+test('an upgrade waits five minutes for the first poll of a slow computer', async () => {
+  for (const [readyAfter, passes] of [[250, true], [Infinity, false]] as const) {
+    const f = await fixture();
+    let attempts = 0;
+    const read = f.deps.readFile as (path: string) => Promise<string>;
+    Object.assign(f.deps, {
+      relaySupervisorProcessState: async () => { attempts += 1; return attempts > readyAfter ? 'running' : 'stopped'; },
+      relayProcessState: async () => 'running', readFile: read,
+      upgradeRelayRuntime: async (_input: unknown, hooks: { verify(version: string, since: string): Promise<void> }) => {
+        await hooks.verify('0.2.118', new Date(0).toISOString()); return { state: 'completed' };
+      } });
+    f.flags.set('apply', true);
+    if (passes) assert.deepEqual(await f.run()(f.flags), { state: 'completed' });
+    else await assert.rejects(f.run()(f.flags), /^Error: relay_upgrade_receiver_unconfirmed$/);
+    assert.equal(attempts, passes ? 251 : 300);
+  }
+});
