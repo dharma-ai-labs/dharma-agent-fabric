@@ -979,6 +979,25 @@ test('repository candidate status polling is independent of repository source ob
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+test('repository candidate status polling returns the reason the server gives for a refusal', async () => {
+  for (const [errorCode, expected] of [['repository_package_candidate_source_denied', 'repository_package_candidate_source_denied'],
+    ['Not a code\u001b[31m', undefined], [null, undefined]] as const) {
+    const root = await mkdtemp(join(tmpdir(), 'dharma-candidate-'));
+    try {
+      const scope = { organizationId: 'org_fixture', ...ids }, outboxRoot = join(root, 'outbox');
+      const candidate = { candidateId: '77f61652-a5eb-46e4-930c-9478cd4a9c31', operationId: `sha256:${'e'.repeat(64)}`,
+        snapshotHash: `sha256:${'f'.repeat(64)}`, state: 'accepted' as const, releaseId: null };
+      await adoptRepositoryCandidate({ scope, outboxRoot, candidate, sourceManifestHash: `sha256:${'d'.repeat(64)}`,
+        consolidationMode: 'initial_repository' });
+      const current = await pollRepositoryCandidate({ scope, outboxRoot, transport: { signedGet: async () => ({
+        ok: true, organizationId: scope.organizationId, candidate: { ...candidate, state: 'blocked' }, errorCode }) } });
+      assert.equal(current?.state, 'blocked');
+      assert.equal(current?.candidateId, candidate.candidateId);
+      assert.equal((current as { errorCode?: string }).errorCode, expected);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  }
+});
+
 test('repository candidate rejects tampered durable metadata before transport', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dharma-candidate-'));
   let calls = 0;

@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { canonicalize, validateContract } from '@dharma-ai-labs/agent-fabric-contracts';
+import { inventoryRepositoryPackage } from './repositoryPackage.js';
 import { validateRepositoryReleaseMetadata, type RepositoryReleaseMetadataFile } from './repositoryReleaseMetadata.js';
+import { validateRepositorySourceAuthorization } from './repositorySourceAuthorization.js';
 
 const ROOT = '.agents/skills/dharma-agent-fabric/';
 const CATALOG = `${ROOT}knowledge/CATALOG.json`;
@@ -396,4 +401,52 @@ test('canonical release public schemas accept emitted shapes and reject addition
     value.signatureVerified = true;
     assert.equal((await validateContract(directory, id!, value)).ok, false);
   }
+});
+
+test('a repository document that two skills link to stays out of the package, and the release still installs', async t => {
+  const workspace = await mkdtemp(join(tmpdir(), 'repository-linked-document-'));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  for (const [path, text] of [
+    ['docs/shared.md', '# Shared report\n'],
+    ['.agents/skills/build/SKILL.md', '# Build\n[Report](../../../docs/shared.md)\n[Steps](references/steps.md)\n'],
+    ['.agents/skills/build/references/steps.md', '# Steps\n'],
+    ['.agents/skills/review/SKILL.md', '# Review\n[Report](../../../docs/shared.md)\n'],
+    ['.agents/skills/plain/SKILL.md', '# Plain\n'],
+  ] as const) {
+    await mkdir(dirname(join(workspace, path)), { recursive: true });
+    await writeFile(join(workspace, path), text);
+  }
+  const scope = { organizationId: org, workspaceId: '056b63dc-ebed-48ed-85d8-02c72f623ea8',
+    repositoryBindingId: '73a95988-fd64-41ba-a0b9-6c8867d03788', repositoryAgentId: agent };
+  const generationId = '1a731db0-d1bb-469c-8ffd-e1f10bece914';
+  const policy = { action: 'authorize', confirmed: true, requestId: '5ff2ee1b-6cb3-459e-a977-ea99c757bf30',
+    repositoryBindingId: scope.repositoryBindingId, expectedRevision: 0,
+    allowedContentClasses: ['approved_outputs', 'repository_content', 'repository_skills'],
+    approvedRepositoryPaths: ['docs'], approvedOutputFolders: ['output'], automaticValidatedPublication: true,
+    retentionDays: 30, maximumFileBytes: 262144, maximumSnapshotBytes: 4194304, maximumDailyUploadBytes: 8388608, expiresAt: null };
+  const sourceAuthorization = validateRepositorySourceAuthorization({ schema: 'dharma.repository-source-authorization/v1',
+    ...scope, revision: 1, generationId, receiptId: `repo_consent_${generationId}`,
+    policyRevision: `repository-source-${generationId}`, policyHash: hash(canonicalize(policy)),
+    confirmedAt: '2020-01-01T00:00:00+00:00', policy }, scope, new Date());
+  const { manifest, blobs } = await inventoryRepositoryPackage({ ...scope, workspace, sourceAuthorization });
+
+  const document = manifest.files.find(entry => entry.path === 'docs/shared.md');
+  assert.equal(document?.role, 'repository_content');
+  assert.equal(document?.sha256, hash('# Shared report\n'));
+  assert.equal(document?.managedPath, undefined, 'the publisher refuses a repository document that has an install path');
+  assert.deepEqual(manifest.skills.map(skill => [skill.path, skill.availability, skill.filePaths]), [
+    ['.agents/skills/build', 'partial', ['.agents/skills/build/SKILL.md', '.agents/skills/build/references/steps.md']],
+    ['.agents/skills/plain', 'available', ['.agents/skills/plain/SKILL.md']],
+    ['.agents/skills/review', 'partial', ['.agents/skills/review/SKILL.md']],
+  ]);
+
+  // The publisher copies skill and dependency files only, and signs the skills as the snapshot names them.
+  const input = fixture();
+  const packaged = manifest.files.filter(entry => entry.role === 'skill' || entry.role === 'dependency');
+  input.files = [...input.files.filter(entry => !entry.path.startsWith(`${ROOT}skills/source/`)),
+    ...packaged.map(entry => file(`${ROOT}skills/source/${entry.path}`,
+      Buffer.from(blobs.find(blob => blob.sha256 === entry.sha256)!.contentBase64, 'base64').toString('utf8')))];
+  inventory(input);
+  editManifest(input, value => { value.sourceSkills = manifest.skills; });
+  assert.equal((await validateRepositoryReleaseMetadata(input)).stage, 'repository_release_metadata_observed');
 });
