@@ -11256,6 +11256,9 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
 }
 
 export async function run(argv: string[]): Promise<Output> {
+  // Windows looks a program name up in the working directory, here often a repository, before PATH. Node reads this
+  // from its own environment at every start of a program.
+  if (process.platform === 'win32') process.env.NoDefaultCurrentDirectoryInExePath = '1';
   const { positional, flags, repeated } = parseCliOptions(argv);
   const [command, subcommand] = positional;
   const setupScope = currentBootstrapHostScope();
