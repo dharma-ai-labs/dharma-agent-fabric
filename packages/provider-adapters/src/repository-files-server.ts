@@ -91,8 +91,9 @@ export function repositoryFiles(directory: string) {
       let seen = 0, files = 0, bytesRead = 0, complete = true;
       for await (const file of walk(root, path)) {
         const { size } = await stat(file);
-        if (++files > MAXIMUM_FILES || bytesRead + size > MAXIMUM_SEARCH_BYTES) return { matches, nextOffset: null, complete: false };
+        if (++files > MAXIMUM_FILES) return { matches, nextOffset: null, complete: false };
         if (size > MAXIMUM_FILE_BYTES) { complete = false; continue; }
+        if (bytesRead + size > MAXIMUM_SEARCH_BYTES) return { matches, nextOffset: null, complete: false };
         const bytes = await readFile(file);
         bytesRead += bytes.length;
         if (bytes.includes(0)) continue;

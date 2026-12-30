@@ -79,6 +79,43 @@ test('task file tools refuse everything outside the repository copy, links out o
   assert.equal((await call('read_file', { path: 'docs' })).text, 'repository_file_not_text');
 });
 
+test('Git data stays closed in any spelling and at any depth', async t => {
+  const { root } = await repository(t);
+  await mkdir(join(root, 'module'));
+  await writeFile(join(root, 'module', '.git'), 'gitdir: CANARY_MODULE needle');
+  const { call } = await connected(t, root);
+  for (const path of ['.GIT/config', '.Git', 'module/.git', 'MODULE/.GIT']) {
+    assert.equal((await call('read_file', { path })).text, 'repository_path_refused', path);
+  }
+  assert.ok(!(await call('list_files', {})).text.includes('.git'));
+  assert.ok(!(await call('search_text', { query: 'needle' })).text.includes('CANARY'));
+});
+
+test('Windows spellings do not lead out of the repository copy or into Git data', { skip: process.platform !== 'win32' }, async t => {
+  const { parent, root } = await repository(t);
+  const { call } = await connected(t, root);
+  const outside = join(parent, 'private', 'secret.txt');
+  for (const path of ['.git::$INDEX_ALLOCATION/config', '.git/config::$DATA', 'package.json:stream', '.git./config', '.git /config',
+    'GIT~1/config', 'Z:\\secret.txt', `\\\\?\\${outside}`, `\\\\localhost\\${outside.replace(':', '$')}`, 'C:secret.txt', 'NUL', 'docs\\..\\.git\\config',
+    '..\\private\\secret.txt']) {
+    const result = await call('read_file', { path });
+    assert.equal(result.refused, true, path);
+    assert.doesNotMatch(result.text, /CANARY/, path);
+    assert.match(result.text, /^repository_[a-z_]+$/, path);
+  }
+  assert.equal((await call('read_file', { path: 'DOCS\\Deep\\GUIDE.md' })).value.path, 'docs/deep/guide.md');
+});
+
+test('a file that is too large is refused, and a search goes on without it and says so', async t => {
+  const { root } = await repository(t);
+  await writeFile(join(root, 'a-large.txt'), Buffer.alloc(5_000_001, 'needle '));
+  const { call } = await connected(t, root);
+  assert.equal((await call('read_file', { path: 'a-large.txt' })).text, 'repository_file_too_large');
+  const { value } = await call('search_text', { query: 'needle' });
+  assert.deepEqual([value.matches.map((match: { path: string }) => match.path), value.nextOffset, value.complete],
+    [['docs/deep/guide.md'], null, false]);
+});
+
 test('listing and searching stay inside the repository copy', async t => {
   const { root } = await repository(t);
   const { call } = await connected(t, root);
