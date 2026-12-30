@@ -267,6 +267,15 @@ test('relay accepts only bounded evidence poll and response routes', () => {
   }), /route_not_allowed/);
 });
 
+test('relay accepts only the exact release check of an enrolled computer', () => {
+  const pathname = '/api/v1/orgs/org_customer/agent-fabric/cli-release/poll';
+  assert.doesNotThrow(() => parseRelayRequest({ ...request, pathname }));
+  for (const refused of ['/api/v1/orgs/org_customer/agent-fabric/cli-release', `${pathname}/all`, `${pathname}?version=1`]) {
+    assert.throws(() => parseRelayRequest({ ...request, pathname: refused }), /route_not_allowed/);
+  }
+  assert.throws(() => parseRelayRequest({ ...request, method: 'GET', body: '', pathname }), /route_not_allowed/);
+});
+
 test('relay accepts the organization capsule ceiling and rejects larger bodies', () => {
   assert.doesNotThrow(() => parseRelayRequest({
     ...request,
