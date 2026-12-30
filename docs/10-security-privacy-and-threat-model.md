@@ -104,7 +104,8 @@ bubblewrap or user namespaces), on WSL2 (`wsl2_unqualified`, below), or when the
 `deny`. There is no opt-out. A sandbox that fails to start fails the task; the
 command is never re-run on the host. Claude gets no command tools for these
 tasks, so it cannot run the same commands unsandboxed during its turn. Codex
-keeps its own shell under its own sandbox setting (see the residuals). The
+keeps its own shell under its own sandbox setting (see the residuals); on
+native Windows it has no shell in a task, only file tools. The
 relay's own Git calls for a task, including the write-scope checks
 after the provider and after each command, run nothing the task could have
 written. Only the calls before any task code runs (reading the operator's
@@ -172,8 +173,8 @@ with, or `unavailable` when its journal entry predates the tuple.
 - The provider process is a trusted component, not a sandboxed one. Codex keeps
   its own shell under its own sandbox setting, which limits writes and network
   but not reads, so code it runs during its turn, including code the task wrote,
-  can read what the relay's user can read. Other providers' own tools are
-  outside this boundary.
+  can read what the relay's user can read. On native Windows Codex has no shell
+  in a task. Other providers' own tools are outside this boundary.
 - Kernel flaws in namespaces or bubblewrap are out of scope.
 - No seccomp filter yet. On bubblewrap below 0.8.0 (for example Ubuntu 22.04),
   nested user namespaces are not blocked.

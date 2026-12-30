@@ -176,6 +176,14 @@ that may write, the relay starts Codex with `--sandbox workspace-write` and
 `-c sandbox_workspace_write.network_access=false`: its shell can write the task
 worktree and Codex's default extra roots (the system temporary folders), with
 no network. For a read-only task it starts Codex with `--sandbox read-only`.
+On Windows a Codex task has no shell: without the user's configuration Codex
+refuses every command there, and its sandbox mode that needs no administrator
+leaves the internet open to a command. It gets three tools instead: read a
+file, list files and search text. They see only the task's copy of the
+repository: no Git data, no link that leads out of it and no other folder.
+Codex still receives the text of a required skill, but cannot open other files
+of a skill that are not in the repository. A task that may write also starts
+that sandbox mode, for Codex's own file edits.
 `--ignore-user-config` and `--ignore-rules` stop the operator's own Codex
 configuration, and user or project exec-policy rules, from being loaded, so an
 earlier "always allow" answer cannot run a command outside that sandbox. A

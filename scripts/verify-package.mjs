@@ -16,6 +16,7 @@ const required = [
   'plugins/dharma-agent-fabric/skills/dharma-agent-fabric/SKILL.md',
   'packages/cli/dist/index.js',
   'packages/provider-adapters/dist/knowledge-server.js',
+  'packages/provider-adapters/dist/repository-files-server.js',
   'packages/cli/dist/schemas/trajectory-capsule.schema.json',
   'packages/cli/dist/schemas/evidence-request.schema.json',
   'packages/cli/dist/schemas/evidence-response.schema.json',
@@ -118,6 +119,9 @@ for (const workspace of workspaceDirectories) {
   }
   if (workspace === 'packages/provider-adapters' && !packedPaths.has('dist/knowledge-server.js')) {
     throw new Error(`${manifest.name} tarball does not contain the task knowledge server.`);
+  }
+  if (workspace === 'packages/provider-adapters' && !packedPaths.has('dist/repository-files-server.js')) {
+    throw new Error(`${manifest.name} tarball does not contain the repository file tools.`);
   }
   if (workspace === 'packages/local-vault' && (!packedPaths.has('dist/setupReadiness.js')
     || !packedPaths.has('dist/setupReadiness.d.ts'))) throw new Error('Local-vault readiness export is absent from its tarball.');
