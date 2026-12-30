@@ -90,7 +90,8 @@ export function relayOpenFailureRemedy(code: unknown, platform: NodeJS.Platform 
     case 'connection_identity_store_busy':
       return 'The credential store did not answer in time; the relay keeps retrying.';
     case 'connection_trust_requires_recovery':
-      return 'Device enrollment trust cannot be verified. Run dharma login to re-authenticate this device.';
+      return 'The signing trust of this device expired or cannot be verified. '
+        + 'Run dharma login --reauthenticate and approve this device in the browser.';
     case 'workspace_policy_authorization_missing': return POLICY_AUTHORIZATION_REMEDY;
     case 'connection_anchor_lock_unavailable':
       return 'The device enrollment lock cannot be checked. Close other Dharma relays for this user; the relay retries on its own.';

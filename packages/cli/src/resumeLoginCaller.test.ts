@@ -8,7 +8,7 @@ import ts from 'typescript';
 import {canonicalize} from '@dharma-ai-labs/agent-fabric-contracts';
 import {generateKeyPairSync, sign, randomUUID} from 'node:crypto';
 import {verifyServerAuthorizedPolicy} from '@dharma-ai-labs/agent-fabric-policy';
-import {AgentFabricClient, parseDeviceConfig, readDeviceConnectionPreference, saveDeviceConnectionPreference, loadOrCreateDeviceIdentity, saveDeviceEnrollmentAnchor, installTrustedServerSigningKeyset, type DeviceConfig, type SecureSecretStore} from '@dharma-ai-labs/agent-fabric-relay-client';
+import {AgentFabricClient, parseDeviceConfig, readDeviceConnectionPreference, saveDeviceConnectionPreference, loadOrCreateDeviceIdentity, saveDeviceEnrollmentAnchor, assertDeviceEnrollmentAnchorAbsent, loadDeviceEnrollmentAnchor, installTrustedServerSigningKeyset, type DeviceConfig, type SecureSecretStore} from '@dharma-ai-labs/agent-fabric-relay-client';
 import {isIsolatedDeviceSession, runInIsolatedDeviceSession} from './connectionSessionScope.js';
 import {admitSignedRequests} from './signedRequestAdmission.js';
 import {assertConnectionScope, assertInstallationContinuity, assertUnenrolledHome, assertReauthenticationSigningTrust, connectionPreference, resumeDeviceConnection} from './deviceConnection.js';
@@ -518,6 +518,54 @@ test('an expired device plus browser authorization of the same device is re-admi
   assert.equal((await login(new Map([['reauthenticate', true]])))?.status, 'reauthenticated');
   assert.deepEqual(JSON.parse(await readFile(f.configPath, 'utf8')).serverSigningKeyset, f.keyset);
   assert.equal(JSON.parse(await readFile(f.configPath, 'utf8')).deviceId, f.config.deviceId);
+});
+
+// The real protected-store calls. A stubbed "absent" answer hid that an expired device still holds its anchor.
+async function offlineDevice(t: {after(fn: () => Promise<void>): void}, storedExpiry: number) {
+  const now = Date.now(), values = new Map<string, string>();
+  const f = await c9Reauthentication(t, root => c9Keyset(root, 2, storedExpiry - 29 * C9_DAY, storedExpiry),
+    root => c9Keyset(root, 12, now - 60_000, now + 29 * C9_DAY));
+  const store: SecureSecretStore = {backend: 'windows-credential-manager', get: async account => values.get(account) ?? null,
+    put: async (account, value) => {values.set(account, value);}, delete: async () => {throw Error('unexpected delete');},
+    compareAndPutEnrollmentAnchor: async input => {
+      if ((values.get(input.account) ?? null) !== input.expectedCurrent
+        || (values.get(input.legacyAccount) ?? null) !== input.expectedLegacy) return false;
+      values.set(input.account, input.secret); return true;
+    }};
+  await saveDeviceEnrollmentAnchor({config: f.config as DeviceConfig, store});
+  f.deps.assertDeviceEnrollmentAnchorAbsent = (input: Parameters<typeof assertDeviceEnrollmentAnchorAbsent>[0]) =>
+    assertDeviceEnrollmentAnchorAbsent({...input, store});
+  f.deps.saveDeviceEnrollmentAnchor = (input: Parameters<typeof saveDeviceEnrollmentAnchor>[0]) => {
+    f.effects.push('anchor-write'); return saveDeviceEnrollmentAnchor({...input, store});
+  };
+  return {...f, store, values, protectedBefore: new Map(values)};
+}
+
+test('a computer that was off past its signing trust comes back with browser approval and keeps its device', async t => {
+  const f = await offlineDevice(t, Date.now() - 11 * C9_DAY);
+  const login = await caller('login', f.deps);
+  assert.equal((await login(new Map([['reauthenticate', true]])))?.status, 'reauthenticated');
+  assert.deepEqual(f.effects, ['enrollment', 'browser', 'anchor-write', 'config-write']);
+  const saved = JSON.parse(await readFile(f.configPath, 'utf8')) as DeviceConfig;
+  assert.deepEqual(saved, {...f.config, serverSigningKeyset: f.keyset});
+  assert.deepEqual((await loadDeviceEnrollmentAnchor({config: saved, store: f.store})).serverSigningKeyset, f.keyset);
+});
+
+test('an expired computer changes nothing when the owner denies the approval', async t => {
+  const f = await offlineDevice(t, Date.now() - 11 * C9_DAY);
+  f.deps.pollEnrollment = async () => ({status: 'denied'});
+  const login = await caller('login', f.deps);
+  await assert.rejects(login(new Map([['reauthenticate', true]])), /connection_reauthentication_rejected/);
+  assert.equal(await readFile(f.configPath, 'utf8'), f.before);
+  assert.deepEqual(f.values, f.protectedBefore);
+});
+
+test('a computer with current signing trust and its anchor is refused before the browser opens', async t => {
+  const f = await offlineDevice(t, Date.now() + 5 * C9_DAY);
+  const login = await caller('login', f.deps);
+  await assert.rejects(login(new Map([['reauthenticate', true]])), /connection_existing_anchor_requires_recovery/);
+  assert.deepEqual(f.effects, []);
+  assert.deepEqual(f.values, f.protectedBefore);
 });
 
 test('a byte-identical current keyset still reauthenticates without rewriting device.json', async t => {

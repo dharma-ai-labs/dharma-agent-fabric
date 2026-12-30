@@ -231,7 +231,7 @@ test('status gives a one-line remedy when the relay cannot open its device ident
     connection_identity_store_unavailable: win32 ? windows
       : 'The OS credential store cannot be read. Unlock it for this user; the relay retries on its own.',
     connection_identity_store_busy: 'The credential store did not answer in time; the relay keeps retrying.',
-    connection_trust_requires_recovery: 'Device enrollment trust cannot be verified. Run dharma login to re-authenticate this device.',
+    connection_trust_requires_recovery: TRUST_REMEDY,
     connection_anchor_lock_unavailable: 'The device enrollment lock cannot be checked. Close other Dharma relays for this user; '
       + 'the relay retries on its own.',
   };
@@ -243,7 +243,8 @@ test('status gives a one-line remedy when the relay cannot open its device ident
   }
 });
 
-const TRUST_REMEDY = 'Device enrollment trust cannot be verified. Run dharma login to re-authenticate this device.';
+const TRUST_REMEDY = 'The signing trust of this device expired or cannot be verified. '
+  + 'Run dharma login --reauthenticate and approve this device in the browser.';
 const POLICY_AUTHORIZATION_REMEDY = 'The workspace policy lost its server authorization. '
   + 'Run dharma workspace sync to fetch a signed policy again.';
 
@@ -260,6 +261,17 @@ test('status gives the recovery remedy when a running relay stops at the workspa
   const {failureCode: _failureCode, ...uncoded} = f.receipt;
   await f.writeReceipt({...uncoded, stage: 'policy_verification'});
   assert.equal((await f.reconnect()).state, 'awaiting_acknowledgement');
+});
+
+test('status names the approval step when the relay fails because the stored signing trust expired', async t => {
+  const f = await runningRelayHome(t);
+  const failure = {code: 'workspace_policy_authorization_renewal_failed', at: f.at, stage: 'policy_verification', category: 'unexpected'};
+  await f.writeReceipt({...f.receipt, stage: 'policy_verification', failureCode: failure.code});
+  for (const [days, remedy] of [[-1, {remedy: TRUST_REMEDY}], [1, {}]] as const) {
+    await fs.writeFile(join(f.home, 'device.json'), JSON.stringify({organizationId: 'org_test', deviceId: 'device_test',
+      serverSigningKeyset: {expiresAt: new Date(Date.now() + days * 86_400_000).toISOString()}}));
+    assert.deepEqual(await f.reconnect(), {state: 'failing', lastSuccessfulPollAt: null, lastFailure: {...failure, ...remedy}});
+  }
 });
 
 test('status gives the recovery remedy when the supervised relay child stops at the workspace policy check', async t => {
