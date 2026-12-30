@@ -998,6 +998,27 @@ test('repository candidate status polling returns the reason the server gives fo
   }
 });
 
+test('repository candidate status asks again for a refusal reason only when the caller has none', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dharma-candidate-'));
+  try {
+    const scope = { organizationId: 'org_fixture', ...ids }, outboxRoot = join(root, 'outbox');
+    const candidate = { candidateId: '77f61652-a5eb-46e4-930c-9478cd4a9c31', operationId: `sha256:${'e'.repeat(64)}`,
+      snapshotHash: `sha256:${'f'.repeat(64)}`, state: 'blocked' as const, releaseId: null };
+    await adoptRepositoryCandidate({ scope, outboxRoot, candidate, sourceManifestHash: `sha256:${'d'.repeat(64)}`,
+      consolidationMode: 'initial_repository' });
+    let requests = 0;
+    const poll = (refusalReasonMissing: boolean) => {
+      const input = { scope, outboxRoot, refusalReasonMissing, transport: { signedGet: async () => { requests++;
+        return { ok: true, organizationId: scope.organizationId, candidate, errorCode: 'repository_package_candidate_source_denied' }; } } };
+      return pollRepositoryCandidate(input);
+    };
+    assert.equal((await poll(false))?.state, 'blocked');
+    assert.equal(requests, 0, 'a stored refusal needs no request');
+    assert.equal((await poll(true) as { errorCode?: string }).errorCode, 'repository_package_candidate_source_denied');
+    assert.equal(requests, 1);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test('repository candidate rejects tampered durable metadata before transport', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dharma-candidate-'));
   let calls = 0;

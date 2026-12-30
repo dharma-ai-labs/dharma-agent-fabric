@@ -512,8 +512,8 @@ test('actual relay that started before setup saved the first package follows tha
     const f = await fixture(false);
     const base = { path: f.home, workspaceId: WORKSPACE, organizationId: 'org_test', repositoryAgentId: f.record.repositoryAgentId };
     let record: Record<string, any> = { ...base, ...before };
-    let passes = 0;
-    const relay = (serverErrorCode?: string) => runActualRelay(f, 0, message => t.diagnostic(message), false, tools => ({
+    let passes = 0; let asked = 0;
+    const relay = (stored = true) => runActualRelay(f, 0, message => t.diagnostic(message), false, tools => ({
       registry: async () => [structuredClone(record)],
       saveWorkspaceRecord: async (entry: Record<string, unknown>, guard?: {
         expected: unknown; afterSave?: (saved: Record<string, unknown>) => Promise<void> }) => {
@@ -523,8 +523,13 @@ test('actual relay that started before setup saved the first package follows tha
       advanceRepositorySourceBaseline, repositorySourcePollInvalidatesWatcher,
       checkpointRepositoryRestorationRegistry: async () => {},
       recoverPublishedLocalSourceBaseline: async () => null, repositorySourceComparisonBaseline: () => null,
-      pollRepositoryCandidate: async () => record.repositoryPackage?.candidateId
-        ? { ...candidate, state: 'blocked', ...(serverErrorCode ? { errorCode: serverErrorCode } : {}) } : null,
+      // A stored answer is final and carries no reason, unless the relay says that it has none.
+      pollRepositoryCandidate: async (input: { refusalReasonMissing?: boolean }) => {
+        if (!record.repositoryPackage?.candidateId) return null;
+        if (stored && input.refusalReasonMissing) asked++;
+        return { ...candidate, state: 'blocked', ...(!stored || input.refusalReasonMissing
+          ? { errorCode: 'repository_package_candidate_source_denied' } : {}) };
+      },
       waitForRelayRefresh: async (ms: number) => {
         tools.advance(ms); passes++;
         // Setup binds the repository and sends its first package while the relay is already running.
@@ -533,15 +538,20 @@ test('actual relay that started before setup saved the first package follows tha
       },
     }));
     try {
-      await relay('repository_package_candidate_source_denied');
+      await relay(false);
       assert.equal(record.repositoryPackage.state, 'blocked', `relay started ${started}`);
       assert.equal(record.repositoryPackage.candidateId, candidate.candidateId);
       assert.deepEqual({ ...record.repositoryPackage.candidateRefusal },
         { candidateId: candidate.candidateId, errorCode: 'repository_package_candidate_source_denied' });
-      // After a restart the stored answer is final, so the server is not asked for the reason again.
       await relay();
-      assert.equal(record.repositoryPackage.state, 'blocked');
+      assert.equal(record.repositoryPackage.state, 'blocked', 'after a restart');
       assert.equal(record.repositoryPackage.candidateRefusal.errorCode, 'repository_package_candidate_source_denied');
+      assert.equal(asked, 0, 'a known reason is not asked for again');
+      // Setup rebuilds the record from the server's answer, which has no reason in it.
+      delete record.repositoryPackage.candidateRefusal;
+      await relay();
+      assert.equal(record.repositoryPackage.candidateRefusal?.errorCode, 'repository_package_candidate_source_denied');
+      assert.equal(asked, 1);
     } finally { await rm(f.home, { recursive: true, force: true }); }
   }
 });
