@@ -601,11 +601,11 @@ test('CLI release with a provider-adapters change ships every package that pins 
   const cli = await read('packages', 'cli', 'package.json');
   const lock = await read('package-lock.json');
   const reached = (version, minimum) => version.localeCompare(minimum, undefined, {numeric: true}) >= 0;
-  // The versions just below these are on npm and hold back a finished Codex session. Task-runner, evidence-reduction and
+  // The versions just below these are on npm and do not find the Codex app on Windows. Task-runner, evidence-reduction and
   // local-vault move because each pins, directly or through the next, provider-adapters.
   const versions = {};
-  for (const [name, minimum] of [['provider-adapters', '0.1.54'], ['task-runner', '0.1.59'], ['evidence-reduction', '0.2.59'],
-    ['local-vault', '0.1.58']]) {
+  for (const [name, minimum] of [['provider-adapters', '0.1.55'], ['task-runner', '0.1.61'], ['evidence-reduction', '0.2.60'],
+    ['local-vault', '0.1.59']]) {
     const manifest = await read('packages', name, 'package.json');
     versions[name] = manifest.version;
     assert.ok(reached(manifest.version, minimum), `${name} ${manifest.version} is already published without the change`);
@@ -619,7 +619,7 @@ test('CLI release with a provider-adapters change ships every package that pins 
     assert.equal(manifest.dependencies[`@dharma-ai-labs/agent-fabric-${dependency}`], versions[dependency]);
     assert.equal(lock.packages[`packages/${name}`].dependencies[`@dharma-ai-labs/agent-fabric-${dependency}`], versions[dependency]);
   }
-  assert.ok(reached(cli.version, '0.2.261'), `CLI ${cli.version} is already published without the change`);
+  assert.ok(reached(cli.version, '0.2.265'), `CLI ${cli.version} is already published without the change`);
   const source = await readFile(resolve(sourceRoot, 'packages', 'cli', 'src', 'index.ts'), 'utf8');
   assert.deepEqual([...source.matchAll(/^const VERSION = '([^']+)';$/gm)].map(match => match[1]), [cli.version]);
   assert.equal(lock.packages['packages/cli'].version, cli.version);
