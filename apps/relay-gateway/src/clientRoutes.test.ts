@@ -61,6 +61,8 @@ const HAND_WRITTEN: HandWritten[] = [
     why: 'Wraps fabric.signedGet in place. Each route comes from a caller of fabric.signedGet, which the guard reads.' },
   { file: 'packages/cli/src/signedRequestAdmission.ts', text: 'signedPost.call(fabric, route, body)', routes: [],
     why: 'Wraps fabric.signedPost in place. Each route comes from a caller of fabric.signedPost, which the guard reads.' },
+  { file: 'packages/cli/src/approvalGuardCheck.ts', text: 'client.signedPost(route, body)', routes: [],
+    why: 'Approval checks go directly to HQ, never through the gateway: the relay address in the device file is not protected.' },
 ];
 
 // Client routes the gateway is known to reject, each with the issue that decides what happens to it.
