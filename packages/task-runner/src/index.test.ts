@@ -2341,9 +2341,8 @@ test('the pinned index copy is removed after the task on every exit path', async
   await t.test('a checkout refused before the provider runs', async (child) => {
     const fixture = await requiredArtifactFixture(child, []);
     await commitFixtureFiles(fixture.workspace, { 'docs/readme.md': 'docs\n', 'notes/tracked.txt': 'original\n' });
-    const sparse = spawnSync('git', ['sparse-checkout', 'set', '--no-cone', '/reports/', '/docs/'],
-      { cwd: fixture.workspace, windowsHide: true, encoding: 'utf8' });
-    assert.equal(sparse.status, 0, sparse.stderr);
+    const unchanged = spawnSync('git', ['config', 'core.ignoreStat', 'true'], { cwd: fixture.workspace, windowsHide: true, encoding: 'utf8' });
+    assert.equal(unchanged.status, 0, unchanged.stderr);
     let calls = 0;
     const receipt = await executeTask({ ...fixture.input, task: fixture.signed(),
       providerExecutor: async () => { calls++; return fixture.providerResult; } });
@@ -2353,37 +2352,76 @@ test('the pinned index copy is removed after the task on every exit path', async
   });
 });
 
-// Git 2.36 and later copy the operator's sparse-checkout settings into the task worktree, whose index
-// then marks the files outside the sparse set skip-worktree, and Git does not compare those files with
-// the worktree. Git clears the flag when such a file is present, unless the repository sets
-// `sparse.expectFilesOutsideOfPatterns`; then a write there is not listed at all.
-test('a checkout whose index has entries Git does not compare is refused before the provider runs', async (t) => {
+// Git 2.36 and later copy the operator's sparse-checkout settings into the task worktree. Its index would then mark
+// the files outside the sparse set skip-worktree, and Git would not compare those files with the worktree, not even
+// when a task writes them (`sparse.expectFilesOutsideOfPatterns`). So the task always gets a complete checkout.
+test('a task in a sparse checkout gets every file, and a write outside its paths is still found', async (t) => {
   const cases: Record<string, string[][]> = {
-    'a sparse checkout': [],
-    'a sparse checkout that expects files outside its patterns': [['config', 'sparse.expectFilesOutsideOfPatterns', 'true']],
+    'a sparse checkout': [['sparse-checkout', 'set', '--no-cone', '/reports/', '/docs/']],
+    'a sparse checkout in cone mode with a sparse index': [['sparse-checkout', 'set', '--cone', '--sparse-index', 'docs']],
+    'a sparse checkout that expects files outside its patterns': [['sparse-checkout', 'set', '--no-cone', '/reports/', '/docs/'],
+      ['config', 'sparse.expectFilesOutsideOfPatterns', 'true']],
   };
-  for (const [name, settings] of Object.entries(cases)) {
-    await t.test(name, async (child) => {
+  for (const [name, settings] of Object.entries(cases)) for (const writes of [false, true]) {
+    await t.test(`${name}, ${writes ? 'a write outside the paths' : 'no write'}`, async (child) => {
       const fixture = await requiredArtifactFixture(child, []);
       await commitFixtureFiles(fixture.workspace, { 'docs/readme.md': 'docs\n', 'notes/tracked.txt': 'original\n' });
-      for (const argv of [['sparse-checkout', 'set', '--no-cone', '/reports/', '/docs/'], ...settings]) {
+      for (const argv of settings) {
         const result = spawnSync('git', argv, { cwd: fixture.workspace, windowsHide: true, encoding: 'utf8' });
         assert.equal(result.status, 0, result.stderr);
       }
-      let calls = 0;
+      let seen = '';
       const receipt = await executeTask({ ...fixture.input, task: fixture.signed(),
         providerExecutor: async ({ workspace }) => {
-          calls++;
-          await mkdir(resolve(workspace, 'notes'), { recursive: true });
-          await writeFile(resolve(workspace, 'notes', 'tracked.txt'), 'changed by the task\n');
+          seen = await readFile(resolve(workspace, 'notes', 'tracked.txt'), 'utf8').catch(() => 'absent');
+          if (writes) await writeFile(resolve(workspace, 'notes', 'tracked.txt'), 'changed by the task\n');
           return fixture.providerResult;
         } });
       const stderr = receipt.commandResults.at(-1)?.stderr || '';
-      assert.equal(receipt.status, 'failed', stderr);
-      assert.match(stderr, /relay_git_isolation_failed/, `status ${receipt.status}: ${stderr}`);
-      assert.equal(calls, 0);
+      assert.equal(seen.trim(), 'original', stderr);
+      assert.equal(receipt.status, writes ? 'failed' : 'completed', stderr);
+      if (writes) assert.match(stderr, /outside the signed task authority/);
+      // The operator's own checkout stays sparse.
+      await assert.rejects(readFile(resolve(fixture.workspace, 'notes', 'tracked.txt')), { code: 'ENOENT' });
     });
   }
+});
+
+// Without `core.longpaths` Git on Windows cannot write a path of more than 260 characters.
+test('a task gets files with long paths without a Git setting of the operator', async (t) => {
+  const fixture = await requiredArtifactFixture(t, []);
+  const run = (argv: string[], input?: string) => {
+    const result = spawnSync('git', argv, { cwd: fixture.workspace, windowsHide: true, encoding: 'utf8', input });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const path = `notes/${'a'.repeat(120)}/${'b'.repeat(120)}/file.txt`;
+  // Straight into the index: the operator's own checkout does not need the file.
+  run(['update-index', '--add', '--cacheinfo', `100644,${run(['hash-object', '-w', '--stdin'], 'long\n')},${path}`]);
+  run(['commit', '-m', 'long path']);
+  run(['config', 'core.longpaths', 'false']);
+  let seen = '';
+  const receipt = await executeTask({ ...fixture.input, task: fixture.signed(),
+    providerExecutor: async ({ workspace }) => {
+      seen = await readFile(resolve(workspace, path), 'utf8').catch(() => 'absent');
+      return fixture.providerResult;
+    } });
+  assert.equal(seen.trim(), 'long', receipt.commandResults.at(-1)?.stderr);
+  assert.equal(receipt.status, 'completed', receipt.commandResults.at(-1)?.stderr);
+});
+
+test('a checkout whose index has entries Git does not compare is refused before the provider runs', async (t) => {
+  const fixture = await requiredArtifactFixture(t, []);
+  await commitFixtureFiles(fixture.workspace, { 'notes/tracked.txt': 'original\n' });
+  // Git then marks every file it checks out assume-unchanged.
+  const setting = spawnSync('git', ['config', 'core.ignoreStat', 'true'], { cwd: fixture.workspace, windowsHide: true, encoding: 'utf8' });
+  assert.equal(setting.status, 0, setting.stderr);
+  let calls = 0;
+  const receipt = await executeTask({ ...fixture.input, task: fixture.signed(),
+    providerExecutor: async () => { calls++; return fixture.providerResult; } });
+  assert.equal(receipt.status, 'failed');
+  assert.match(receipt.commandResults.at(-1)?.stderr || '', /relay_git_isolation_failed/);
+  assert.equal(calls, 0);
 });
 
 // On a case-insensitive file system Git reads `.GITIGNORE` as the folder's ignore file. On a
