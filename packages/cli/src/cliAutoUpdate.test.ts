@@ -118,9 +118,17 @@ test('the server hears of the last failed update, and that release waits', async
 });
 
 test('an update waits while a named session is working', async () => {
-  const run = check({ sessionWorking: async () => true });
+  const run = check({ sessionWorking: async () => true, ...{ wait: async () => {} } });
   assert.equal(await run.result, 'waiting');
   assert.deepEqual(run.records, []);
+});
+
+test('a session that is busy only for a moment does not hold an update back', async () => {
+  // An idle session looks for new messages every few seconds and is busy while it does.
+  const looks = [true, true, false], waits: number[] = [];
+  const run = check({ sessionWorking: async () => looks.shift()!, ...{ wait: async (delay: number) => { waits.push(delay); } } });
+  assert.equal(await run.result, 'ready');
+  assert.deepEqual(waits, [3_000, 3_000]);
 });
 
 test('no offer, a bad offer or a bad package leaves the running release alone', async () => {
@@ -170,16 +178,16 @@ test('the prepared release is installed once and its result is recorded', async 
     writeRecord: async () => assert.fail('nothing to record'), upgrade: async () => assert.fail('nothing to install') });
 });
 
-test('updates are checked every hour and handed over only between tasks, with no session working', async () => {
+test('updates are checked every hour and handed over only between tasks, once no session works', async () => {
   const controller = new AbortController(), waits: number[] = [], events: string[] = [];
-  const outcomes = ['current', 'failed', 'ready', 'ready'] as const, working = [true, false];
+  const outcomes = ['current', 'failed', 'ready', 'ready'] as const, working = [...Array<boolean>(10).fill(true), true, false];
   let checks = 0;
   await runCliUpdateChecks({ signal: controller.signal, handOver: () => { events.push('hand over'); },
     wait: async delay => { waits.push(delay); },
     check: async () => { events.push('check'); return outcomes[checks++]!; },
     exclusive: async operation => { events.push('slot'); const value = await operation(); events.push('end'); return value; },
     sessionWorking: async () => working.shift()! });
-  assert.deepEqual(waits, [600_000, 3_600_000, 3_600_000, 3_600_000]);
+  assert.deepEqual(waits, [600_000, 3_600_000, 3_600_000, ...Array<number>(9).fill(3_000), 3_600_000, 3_000]);
   assert.deepEqual(events, ['check', 'check', 'check', 'slot', 'end', 'check', 'slot', 'hand over', 'end']);
 });
 

@@ -12,6 +12,8 @@ const RETRY_MS = 24 * 60 * 60_000;
 const CLOCK_SKEW_MS = 5 * 60_000;
 const FIRST_CHECK_MS = 10 * 60_000;
 const CHECK_MS = 60 * 60_000;
+const SESSION_LOOKS = 10;
+const SESSION_LOOK_MS = 3_000;
 
 export interface CliUpdateRecord { schema: 'dharma.local-cli-update/v1'; state: 'ready' | 'completed' | 'failed';
   version: string; code: string | null; at: string }
@@ -53,10 +55,24 @@ export function cliUpdateAttemptDue(record: CliUpdateRecord | null, version: str
   return record?.state !== 'failed' || record.version !== version || now.getTime() - Date.parse(record.at) >= RETRY_MS;
 }
 
+const waitUnlessAborted = (signal?: AbortSignal) => (delayMs: number): Promise<void> =>
+  delay(delayMs, undefined, { signal }).catch(() => undefined);
+
+/** An idle session looks for new messages every few seconds and counts as working while it does. One that is busy at
+ * every look is really working. */
+async function staysBusy(sessionWorking: () => Promise<boolean>, wait: (delayMs: number) => Promise<void>): Promise<boolean> {
+  for (let look = 1; await sessionWorking(); look++) {
+    if (look === SESSION_LOOKS) return true;
+    await wait(SESSION_LOOK_MS);
+  }
+  return false;
+}
+
 export async function checkForCliUpdate(input: CliReleaseScope & {
   now: () => Date; readRecord(): Promise<CliUpdateRecord | null>; writeRecord(record: CliUpdateRecord): Promise<void>;
   poll(body: Record<string, unknown>): Promise<Record<string, unknown>>;
   prepare(release: CliRelease): Promise<void>; sessionWorking(): Promise<boolean>; signal?: AbortSignal;
+  wait?: (delayMs: number) => Promise<void>;
 }): Promise<'current' | 'waiting' | 'failed' | 'ready'> {
   const last = await input.readRecord();
   let release: CliRelease | null;
@@ -76,7 +92,7 @@ export async function checkForCliUpdate(input: CliReleaseScope & {
     await record('failed', CODE.test(message) ? message : 'cli_update_prepare_failed');
     return 'failed';
   }
-  if (await input.sessionWorking()) return 'waiting';
+  if (await staysBusy(input.sessionWorking, input.wait ?? waitUnlessAborted(input.signal)) || input.signal?.aborted) return 'waiting';
   await record('ready', null);
   return 'ready';
 }
@@ -96,12 +112,12 @@ export async function installCliUpdate(input: { now: () => Date; readRecord(): P
 export async function runCliUpdateChecks(input: { signal: AbortSignal; wait?: (delayMs: number) => Promise<void>;
   check(): Promise<'current' | 'waiting' | 'failed' | 'ready'>; exclusive<T>(operation: () => Promise<T>): Promise<T>;
   sessionWorking(): Promise<boolean>; handOver(): void }): Promise<void> {
-  const wait = input.wait ?? (delayMs => delay(delayMs, undefined, { signal: input.signal }).catch(() => undefined));
+  const wait = input.wait ?? waitUnlessAborted(input.signal);
   await wait(FIRST_CHECK_MS);
   while (!input.signal.aborted) {
     try {
       if (await input.check() === 'ready' && await input.exclusive(async () => {
-        if (input.signal.aborted || await input.sessionWorking()) return false;
+        if (await staysBusy(input.sessionWorking, wait) || input.signal.aborted) return false;
         input.handOver();
         return true;
       })) return;
