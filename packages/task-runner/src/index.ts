@@ -820,7 +820,7 @@ async function assertRepositoryPinned(pinned: PinnedRepository): Promise<void> {
 // turns off external diff and text-conversion drivers.
 async function relayGit(repository: string, argv: string[], isolation: RelayGitIsolation,
   options: { requireCompleteOutput?: boolean; pinned?: PinnedRepository; operator?: boolean; input?: string;
-    maximumOutputBytes?: number; writeScope?: boolean } = {}) {
+    maximumOutputBytes?: number; writeScope?: boolean; timeoutMs?: number } = {}) {
   const { pinned, requireCompleteOutput, operator, input, maximumOutputBytes, writeScope } = options;
   if (writeScope && !pinned?.index) throw new Error('Write-scope check has no pinned index.');
   if (writeScope && await pinnedIndexDigest(pinned!.index!) !== pinned!.indexSha256) {
@@ -849,7 +849,7 @@ async function relayGit(repository: string, argv: string[], isolation: RelayGitI
     ...configuration, ...globalOptions, ...argv,
   ], {
     cwd: isolation.home,
-    timeoutMs: 30_000,
+    timeoutMs: options.timeoutMs ?? 30_000,
     childEnvironment: operator ? operatorGitEnvironment(process.env, process.platform)
       : { ...relayGitEnvironment(process.env, process.platform, isolation), ...(writeScope ? { GIT_INDEX_FILE: pinned!.index! } : {}) },
     ...(requireCompleteOutput ? { requireCompleteOutput } : {}),
@@ -872,7 +872,7 @@ async function pinnedIndexDigest(path: string): Promise<string | null> {
 }
 
 async function git(repository: string, argv: string[], isolation: RelayGitIsolation,
-  options: { pinned?: PinnedRepository; operator?: boolean } = {}): Promise<void> {
+  options: { pinned?: PinnedRepository; operator?: boolean; timeoutMs?: number } = {}): Promise<void> {
   const result = await relayGit(repository, argv, isolation, options);
   if (result.exitCode !== 0) throw new Error(`Git operation failed: ${result.stderr.slice(0, 500)}`);
 }
@@ -989,9 +989,9 @@ async function pinGitlinks(pinned: PinnedRepository, startingCommit: string): Pr
 
 /**
  * Copies the worktree index right after the checkout, before any task code runs (see `PinnedRepository.index`).
- * Git does not compare skip-worktree entries (tag `S`; a sparse checkout, whose settings Git 2.36 and
- * later copy into a new worktree) or assume-unchanged entries (a lowercase tag) with the worktree, so
- * a change to such a file outside the write paths would not be listed. The relay refuses the task.
+ * Git does not compare skip-worktree entries (tag `S`) or assume-unchanged entries (a lowercase tag)
+ * with the worktree, so a change to such a file outside the write paths would not be listed. A
+ * complete checkout has none of them. If there is one, the relay refuses the task.
  */
 async function pinIndex(pinned: PinnedRepository): Promise<void> {
   const index = resolve(pinned.isolation.scratch, `index-${randomUUID()}`);
@@ -1952,7 +1952,9 @@ export async function executeTask(input: {
       await mkdir(worktreeRoot, { recursive: true, mode: 0o700 });
       await rm(worktree, { recursive: true, force: true });
       const gitIsolation = await prepareRelayGitIsolation(input.relayStateDirectory, input.workspace);
-      await git(input.workspace, ['worktree', 'add', '--detach', worktree, 'HEAD'], gitIsolation, { operator: true });
+      // A large repository on a slow disk needs more time than the other calls.
+      await git(input.workspace, ['worktree', 'add', '--detach', worktree, 'HEAD'], gitIsolation,
+        { operator: true, timeoutMs: Math.max(1, Math.min(300_000, remainingTaskMs())) });
       const pinnedRepository = await pinRepository(worktree, gitIsolation);
       await git(worktree, ['switch', '-c', branch], gitIsolation, { pinned: pinnedRepository });
       const startingCommit = (await gitOutput(worktree, ['rev-parse', 'HEAD'], gitIsolation, pinnedRepository)).trim();
