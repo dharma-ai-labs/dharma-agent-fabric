@@ -65,6 +65,9 @@ import { claudeSignInPreflight } from './claudeSignInPreflight.js';
 import {runDeviceSigningMaintenanceController} from './deviceSigningMaintenanceController.js';
 import {withLegacySigningMaintenanceBoundary,type LegacySigningMaintenanceBoundary} from './legacySigningMaintenanceBoundary.js';
 import { superviseRelay } from './relaySupervisor.js';
+import { watchOwnedChild } from './ownedChildLifecycle.js';
+import { hostRelay, RELAY_HOSTED_RESTART_EXIT, RELAY_UPDATE_READY_EXIT } from './relayHost.js';
+import { checkForCliUpdate, installCliUpdate, prepareCliRelease, runCliUpdateChecks, type CliUpdateRecord } from './cliAutoUpdate.js';
 import { currentRelayChildFailure, relayChildExitReceipt, relayStartFailureReceipt } from './relayChildFailure.js';
 import { currentRepositoryRelayFailure, repositoryRelayObservationReady, runRegisteredRepositoryRelays,
   selectRepositoryRelayRegistrations, serializeRelayWork, waitForRelayRefresh,
@@ -73,7 +76,7 @@ import { currentRepositoryRelayFailure, repositoryRelayObservationReady, runRegi
   isolateRelayEvidenceStage, REPOSITORY_RELAY_FAILURE_CODES, repositoryRelayFailureRemedy, relayCredentialEpoch, wakeRepositoryRelays,
   type RepositoryRelayFailureHistory, type RepositoryRelayObservation } from './repositoryRelaySupervisor.js';
 import { relayOpenFailureRemedy, relayOpenFailureRemedyForHost, setupRelayIdentityStoreCause, setupRelayIdentityStoreFixForHost } from './relayOpenFailure.js';
-import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, discardUnfinishedRelayStartup, enableRelayAutostart, inspectOwnedRelayAutostart, relayAutostartStatus, relayAutostartTelemetry, relayUpgradeSetupFix, startRelayAutostart, startupPreflightCodes, startupPreflightFailure, stopRelayAutostart, systemdUserBusSecureStoreUnavailable, systemdUserManagerUnavailable, type RelayAutostartState } from './relayAutostart.js';
+import { assertRelayStartupOwnership,assertRelayAutostartPaused, disableRelayAutostart, discardUnfinishedRelayStartup, enableRelayAutostart, inspectOwnedRelayAutostart, recordRelayAutostartVersion, relayAutostartStatus, relayAutostartTelemetry, relayStartupCommand, relayUpgradeSetupFix, startRelayAutostart, startupPreflightCodes, startupPreflightFailure, stopRelayAutostart, systemdUserBusSecureStoreUnavailable, systemdUserManagerUnavailable, type RelayAutostartState } from './relayAutostart.js';
 import { runOwnedContainerEntrypoint, inspectOwnedContainerStartup, readContainerProcessIdentity } from './containerRelayLifecycle.js';
 import { readCurrentWorkspaceAuthorization } from './workspaceAuthorizationRead.js';
 import { readWorkspaceRegistry } from './workspaceRegistry.js';
@@ -326,6 +329,10 @@ export function commandExitCode(argv: string[], value: Output): number {
     return flags.get('apply')!==true?receipt.state==='planned'?0:2
       :flags.has('finish-signing-maintenance')?receipt.state==='completed'&&receipt.upgradeComplete===true?0:2
         :receipt.state==='staged'&&receipt.upgradeComplete===false?0:2;
+  }
+  if (positional[0] === 'relay' && (positional[1] === 'start' || positional[1] === 'supervise')) {
+    const receipt = value as { updateReady?: unknown; exitCode?: unknown } | null;
+    return receipt?.updateReady === true ? RELAY_UPDATE_READY_EXIT : typeof receipt?.exitCode === 'number' ? receipt.exitCode : 0;
   }
   if (positional[0] === 'relay' && positional[1] === 'upgrade' && !flags.has('help')) {
     const receipt = value as { ok?: unknown; state?: unknown } | null;
@@ -2350,6 +2357,12 @@ async function relayUpgrade(flags: Map<string, string | boolean>): Promise<Outpu
     ||['stage-signing-maintenance','finish-signing-maintenance'].some(key=>flags.has(key)&&flags.get(key)!==true)
     ||maintenance&&['apply','dry-run'].some(key=>flags.has(key)&&flags.get(key)!==true)
     ||flags.has('previous-upgrade-sha256')&&!stageMaintenance)throw new Error('relay_signing_maintenance_options_invalid');
+  // The running supervisor starts this for an automatic update. It hosts the next release, so the service manager,
+  // which would end the supervisor and this process, is never called.
+  const supervised = flags.has('supervised');
+  if (supervised && (maintenance || flags.has('rollback') || flags.get('supervised') !== true || flags.get('apply') !== true)) {
+    throw new Error('relay_upgrade_supervised_options_invalid');
+  }
   const config = await readDeviceConfig();
   if (!config) throw new Error('relay_upgrade_enrollment_required');
   if (flags.has('dry-run') && flags.has('apply')) throw new Error('relay_upgrade_flags_conflict');
@@ -2388,6 +2401,20 @@ async function relayUpgrade(flags: Map<string, string | boolean>): Promise<Outpu
       throw new Error('relay_upgrade_runtime_busy: finish current work, then stop the owned relay before upgrading.');
     }
     await assertSessionsStopped();
+  };
+  // Ends the release this command started for its proof, after a skill installation that it may have begun.
+  let proof: Promise<void> | undefined;
+  const stopSupervised = async () => {
+    const locks = resolve(home, 'registry', 'skill-activation-locks');
+    for (let attempt = 0; attempt < 60; attempt++) {
+      const names = await readdir(locks).catch(() => [] as string[]);
+      const states = await Promise.all(names.filter(name => name.endsWith('.lock')).map(name => pidProcessState(resolve(locks, name))));
+      if (!states.includes('running')) break;
+      await new Promise(resolveWait => setTimeout(resolveWait, 1000));
+    }
+    const stopped = await relayStop() as Record<string, unknown>;
+    if (stopped.ok !== true) throw new Error('relay_upgrade_stop_unconfirmed');
+    await proof;
   };
   return withRelayStartupMutation(async () => {
     const npmCliPath = process.platform === 'linux' && !flags.has('rollback') ? await resolveRepositoryNpmCli() : undefined;
@@ -2470,12 +2497,18 @@ async function relayUpgrade(flags: Map<string, string | boolean>): Promise<Outpu
       recordNextLaunchers: process.platform === 'linux',
       verifyRecoveryLaunchers: (version, contents) => verifyRollbackRepositoryLaunchers(version, contents),
       verifyNextLaunchers: (version, contents) => verifyRollbackRepositoryLaunchers(version, contents, launcherProviders),
-      configureStartup: (version, restore) => enableRelayAutostart({ ...startupOptions, workspace,
+      configureStartup: (version, restore) => supervised ? recordRelayAutostartVersion(startupOptions, version) : enableRelayAutostart({ ...startupOptions, workspace,
         launcher: startup.launcher, policy: startup.policy, version,
         ...(restore ? {restoreCodexHome: restore.codexHome}
           : {codexHome: process.platform === 'linux' ? process.env.CODEX_HOME : undefined}) }),
-      start: () => startRelayAutostart(startupOptions),
+      start: async () => {
+        if (!supervised) return startRelayAutostart(startupOptions);
+        const command = relayStartupCommand(startup, home);
+        proof = watchOwnedChild(spawn(command.file, command.args, { cwd: command.cwd, stdio: 'ignore',
+          windowsHide: true, env: relayChildEnvironment() })).exited;
+      },
       stop: async () => {
+        if (supervised) return stopSupervised();
         await assertSessionsStopped();
         const activationLocks = resolve(home, 'registry', 'skill-activation-locks');
         const locks = await readdir(activationLocks).catch(error => {
@@ -2495,7 +2528,8 @@ async function relayUpgrade(flags: Map<string, string | boolean>): Promise<Outpu
         if (stopped.ok !== true) throw new Error('relay_upgrade_stop_unconfirmed');
       },
       verify: async (version, since) => {
-        for (let attempt = 0; attempt < 90; attempt++) {
+        // The first poll of a slow computer can take minutes; a failure would undo a good upgrade.
+        for (let attempt = 0; attempt < 300; attempt++) {
           const read = (name: string) => readFile(resolve(home, 'relay', name), 'utf8').catch(() => 'null');
           const supervisorPid = Number((await read('supervisor.pid')).trim());
           const relayPid = Number((await read('relay.pid')).trim());
@@ -2504,11 +2538,11 @@ async function relayUpgrade(flags: Map<string, string | boolean>): Promise<Outpu
           if (await relaySupervisorProcessState(home) === 'running' && await relayProcessState(home) === 'running'
             && relayRuntimeObservationReady({ version, workspaceId: selected.workspaceId, since,
               supervisorPid, relayPid, supervisor, lastPoll, allowLegacyPoll: version !== VERSION })) return;
-          if (attempt < 89) await new Promise(resolveWait => setTimeout(resolveWait, 1000));
+          if (attempt < 299) await new Promise(resolveWait => setTimeout(resolveWait, 1000));
         }
         throw new Error('relay_upgrade_receiver_unconfirmed');
       },
-    });
+    }).finally(() => proof ? stopSupervised() : undefined);
     const validation = await validateContract(resolve(fileURLToPath(new URL('.', import.meta.url)), 'schemas'),
       maintenance?'https://schemas.dharma-ai.io/local-signing-maintenance-upgrade/v1'
         :'https://schemas.dharma-ai.io/local-relay-upgrade/v1', receipt);
@@ -2682,7 +2716,7 @@ async function supervisedDemoCycle(registration: DemoWatchRegistration, signal: 
   });
 }
 
-async function relaySupervise(flags: Map<string, string | boolean>): Promise<Output> {
+async function relaySupervise(flags: Map<string, string | boolean>) {
   const demoOnly = flags.has('demo-only');
   if (demoOnly && flags.has('policy')) throw new Error('Demo-only supervision cannot select a standard policy.');
   const policyPath = demoOnly ? null : resolve(required(flags, 'policy'));
@@ -2704,7 +2738,8 @@ async function relaySupervise(flags: Map<string, string | boolean>): Promise<Out
   const releaseLease = await acquireRelaySupervisorLease();
   const bindingPath = resolve(dharmaHome(), 'relay', 'supervisor-workspace.json');
   const controller = new AbortController();
-  const stop = () => controller.abort();
+  let stopRequested = false;
+  const stop = () => { stopRequested = true; controller.abort(); };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
   const services: Promise<unknown>[] = [];
@@ -2727,7 +2762,7 @@ async function relaySupervise(flags: Map<string, string | boolean>): Promise<Out
       },
     });
     services.push(demo);
-    const standard = policyPath ? superviseRelay({
+    const standard: ReturnType<typeof superviseRelay> = policyPath ? superviseRelay({
       signal: controller.signal,
       start: () => spawn(process.execPath, [fileURLToPath(import.meta.url), 'relay', 'start', '--policy', policyPath], {
         cwd: dirname(dirname(policyPath)),
@@ -2741,13 +2776,16 @@ async function relaySupervise(flags: Map<string, string | boolean>): Promise<Out
       },
     }) : Promise.resolve({ restarts: 0 });
     services.push(standard);
+    // The next release needs every service of this one stopped.
+    void standard.then(result => { if (result.updateReady) controller.abort(); }, () => undefined);
     const sessions = policyPath ? superviseNamedSessions(controller.signal) : Promise.resolve();
     services.push(sessions);
     // One `sessions watch` per codex_queue name attached on this device: automatic receive needs no manual step.
     const codexWatchers = policyPath ? superviseRelayCodexQueueWatchers(controller.signal) : Promise.resolve();
     services.push(codexWatchers);
     const [demoResult, standardResult] = await Promise.all([demo, standard, sessions, codexWatchers]);
-    return { ok: true, stopped: true, ...standardResult, demo: demoResult };
+    return { ok: true, stopped: true, restarts: standardResult.restarts, demo: demoResult,
+      ...(standardResult.updateReady && !stopRequested ? { updateReady: true } : {}) };
   } finally {
     controller.abort();
     const settled = await Promise.allSettled(services);
@@ -2764,6 +2802,122 @@ async function relaySupervise(flags: Map<string, string | boolean>): Promise<Out
     if (binding?.pid === process.pid) await rm(bindingPath, { force: true });
     await releaseLease();
   }
+}
+
+function cliUpdatePath() { return resolve(dharmaHome(), 'relay', 'cli-update.json'); }
+
+async function readCliUpdate(): Promise<CliUpdateRecord | null> {
+  const value = await readFile(cliUpdatePath(), 'utf8').then(text => JSON.parse(text) as unknown).catch(() => null);
+  const checked = await validateContract(resolve(fileURLToPath(new URL('.', import.meta.url)), 'schemas'),
+    'https://schemas.dharma-ai.io/local-cli-update/v1', value);
+  return checked.ok ? value as CliUpdateRecord : null;
+}
+
+/** npm as the launcher of this release uses it, outside every repository so that no project setting applies. */
+async function runCliUpdateNpm(args: string[], signal?: AbortSignal): Promise<string> {
+  const npm = process.platform === 'linux' ? await resolveRepositoryNpmCli() : process.env.npm_execpath;
+  if (!npm || !isAbsolute(npm) || basename(npm) !== 'npm-cli.js') throw new Error('cli_update_npm_unavailable');
+  const { stdout } = await execFileAsync(process.execPath, [npm, ...args], { cwd: dharmaHome(), env: relayChildEnvironment(),
+    encoding: 'utf8', windowsHide: true, timeout: 20 * 60_000, maxBuffer: 1_048_576, ...(signal ? { signal } : {}) });
+  return stdout;
+}
+
+/** The startup entry that this supervisor runs from, when an automatic update can change it. A container image decides
+ * its own version, and a relay that something else starts has no entry to change. */
+async function updatableRelayStartup(policyPath: string) {
+  const startup = await inspectOwnedRelayAutostart({ home: dharmaHome() }).catch(() => null);
+  return startup && startup.backend !== 'container-entrypoint' && startup.policy === policyPath ? startup : null;
+}
+
+async function installPreparedCliUpdate(workspace: string): Promise<void> {
+  await installCliUpdate({ now: () => new Date(), readRecord: readCliUpdate,
+    writeRecord: record => writeJsonAtomic(cliUpdatePath(), record),
+    upgrade: async version => {
+      try {
+        await runCliUpdateNpm(['exec', '--yes', '--umask=077', '--', `@dharma-ai-labs/agent-fabric@${version}`,
+          'relay', 'upgrade', '--workspace', workspace, '--apply', '--supervised', '--json']);
+        return null;
+      } catch (error) {
+        const output = error as { stdout?: unknown; stderr?: unknown };
+        return /^relay_[a-z_]{1,72}/m.exec(String(output.stderr ?? ''))?.[0]
+          ?? (/"state":\s*"rolled_back"/.test(String(output.stdout ?? '')) ? 'relay_upgrade_rolled_back' : 'cli_update_upgrade_failed');
+      }
+    } });
+}
+
+/**
+ * Supervises this device's relay and, when its receiver has prepared a newer release, installs that release and hosts it.
+ * The process that the service manager watches stays, so there is never more than one process above the supervisor.
+ */
+async function superviseUpdatingRelay(flags: Map<string, string | boolean>): Promise<Output> {
+  for (;;) {
+    const result = await relaySupervise(flags);
+    if (!result.updateReady) return result;
+    const startup = await updatableRelayStartup(resolve(String(flags.get('policy'))));
+    if (!startup) continue;
+    // Whatever happened to the update, a release must run: Windows does not start this process again.
+    await installPreparedCliUpdate(startup.workspace).catch(() => {
+      process.stderr.write(`${JSON.stringify({ event: 'cli_update', outcome: 'unrecorded' })}\n`);
+    });
+    if (process.env.DHARMA_RELAY_HOSTED === '1') return { ok: true, stopped: true, exitCode: RELAY_HOSTED_RESTART_EXIT };
+    const controller = new AbortController(), stop = () => controller.abort();
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+    try {
+      const command = relayStartupCommand(startup, dharmaHome());
+      const exitCode = await hostRelay({ signal: controller.signal, start: () => spawn(command.file, command.args, {
+        // Windows: only a child without inherited output gets its own console, and this one's console host can have ended.
+        cwd: command.cwd, stdio: process.platform === 'win32' ? 'ignore' : ['ignore', 'inherit', 'inherit'], windowsHide: true,
+        env: { ...relayChildEnvironment(), DHARMA_RELAY_HOSTED: '1' } }) });
+      return { ok: exitCode === 0, stopped: true, exitCode };
+    } finally {
+      process.removeListener('SIGINT', stop);
+      process.removeListener('SIGTERM', stop);
+    }
+  }
+}
+
+/** A named session answers while it works; one that does not answer counts as working. */
+async function namedSessionWorking(): Promise<boolean> {
+  const home = dharmaHome();
+  const entries = await readdir(resolve(home, 'sessions'), { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !/^[a-z][a-z0-9-]{0,47}$/.test(entry.name)
+      || await pidProcessState(resolve(home, 'sessions', entry.name, 'service.lock')) === 'stopped') continue;
+    const status = await namedSessionRequest(home, entry.name, { action: 'status' }).catch(() => null) as
+      { admission?: { pending?: unknown } } | null;
+    if (status?.admission?.pending !== 0) return true;
+  }
+  return false;
+}
+
+/** Calls `handOver` once a newer release is prepared and this receiver may make way for it. Only a receiver of a
+ * supervisor of the same release checks: nobody else would install the update. */
+async function checkForRelayCliUpdates(input: { signal: AbortSignal; policyPath: string; config: DeviceConfig;
+  exclusive: ReturnType<typeof serializeRelayWork>; handOver(): void }): Promise<void> {
+  const binding = await readFile(resolve(dharmaHome(), 'relay', 'supervisor-workspace.json'), 'utf8')
+    .then(value => JSON.parse(value) as { pid?: unknown; version?: unknown } | null).catch(() => null);
+  if (binding?.pid !== process.ppid || binding.version !== VERSION) return;
+  let trusted: ReturnType<typeof createActionDecisionPublicKeyResolver> = () => null;
+  await runCliUpdateChecks({ signal: input.signal, exclusive: input.exclusive, handOver: input.handOver,
+    sessionWorking: namedSessionWorking,
+    check: async () => {
+      if (!await updatableRelayStartup(input.policyPath)) return 'current';
+      const outcome = await checkForCliUpdate({ organizationId: input.config.organizationId, deviceId: input.config.deviceId,
+        currentVersion: VERSION, now: () => new Date(), signal: input.signal, readRecord: readCliUpdate,
+        writeRecord: record => writeJsonAtomic(cliUpdatePath(), record),
+        // The trusted keys can change while the relay runs.
+        resolvePublicKey: version => trusted(version),
+        poll: async body => {
+          const keyset = (await readDeviceConfig())?.serverSigningKeyset;
+          trusted = keyset ? createActionDecisionPublicKeyResolver(keyset) : () => null;
+          return await (await client({}, 'relay:cli-update')).signedPost('/agent-fabric/cli-release/poll', body) as Record<string, unknown>;
+        },
+        prepare: release => prepareCliRelease({ ...release, npm: args => runCliUpdateNpm(args, input.signal) }),
+        sessionWorking: namedSessionWorking });
+      if (outcome !== 'current') process.stderr.write(`${JSON.stringify({ event: 'cli_update', outcome })}\n`);
+      return outcome;
+    } });
 }
 
 /** The relay supervisor's codex_queue watchers. The platform directory is read at most once a minute, and only while a
@@ -10510,8 +10664,11 @@ async function relayStart(flags: Map<string, string | boolean>,
   process.once('SIGTERM', stop);
   const serialized = serializeRelayWork();
   const pace: RelayPace = { emptyTaskPoll: null, taskRunning: false };
+  let updateReady = false;
   try {
     if (flags.has('once')) return await relayWorkspaceLoop(flags, controller.signal, serialized);
+    const updates = checkForRelayCliUpdates({ signal: controller.signal, policyPath: anchor, config, exclusive: serialized,
+      handOver: () => { updateReady = true; controller.abort(); } }).catch(() => undefined);
     const relayPidState = stat(resolve(dharmaHome(), 'relay', 'relay.pid'))
       .then(value => ({ relayPidMtimeMs: value.mtimeMs, relayPidCtimeMs: value.ctimeMs }))
       .catch(() => null);
@@ -10543,7 +10700,9 @@ async function relayStart(flags: Map<string, string | boolean>,
       process.stderr.write(`${JSON.stringify({ event: 'repository_relay', ...event })}\n`);
       await recordRelayFailure(event);
     } });
-    return { ok: true, stopped: true };
+    controller.abort();
+    await updates;
+    return { ok: true, stopped: true, ...(updateReady ? { updateReady } : {}) };
   } finally {
     controller.abort();
     process.removeListener('SIGINT', stop);
@@ -11449,7 +11608,9 @@ export async function run(argv: string[]): Promise<Output> {
     };
     try {
       const config = JSON.parse(await readFile(configPath(), 'utf8')) as DeviceConfig;
+      const cliUpdate = await readCliUpdate();
       const status: Record<string, unknown> = { version: VERSION, enrolled: true, relay, supervisor, autostart, reconnect,
+        ...(cliUpdate ? { cliUpdate } : {}),
         ...(recentRelayFailures.length ? { recentRelayFailures } : {}) };
       // Each codex_queue name attached here: its relay watcher's state, wake mode and last delivery.
       try {
@@ -11559,7 +11720,7 @@ export async function run(argv: string[]): Promise<Output> {
     if (positional[2] === 'disable') return withRelayStartupMutation(() => disableRelayAutostart({ home: dharmaHome() }));
     throw new Error('Use dharma relay autostart status, pause or disable.');
   }
-  if (command === 'relay' && subcommand === 'supervise') return relaySupervise(flags);
+  if (command === 'relay' && subcommand === 'supervise') return superviseUpdatingRelay(flags);
   if (command === 'relay' && subcommand === 'start') return relayStartWithFailureReceipt(flags);
   if (command === 'skills' && subcommand === 'sync') return skillSync(flags);
   if (command === 'skills' && subcommand === 'status') {
