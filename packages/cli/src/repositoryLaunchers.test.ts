@@ -1168,7 +1168,7 @@ test('the launcher runs the npm of its own runtime, whatever the calling directo
     const {stdout} = windows
       ? await promisify(execFile)(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', `""${launcher}" status --json"`],
         {cwd: repository, env, windowsHide: true, windowsVerbatimArguments: true})
-      : await promisify(execFile)('/bin/sh', [launcher, 'status', '--json'], {cwd: repository, env});
+      : await promisify(execFile)('/bin/sh', [launcher, 'status', '--json'], {cwd: repository, env, windowsHide: true});
     const [directory, called, argv] = JSON.parse(stdout) as [string, string, string[]];
     assert.equal(directory, windows ? nodeDirectory : '/');
     assert.equal(called, repository);
