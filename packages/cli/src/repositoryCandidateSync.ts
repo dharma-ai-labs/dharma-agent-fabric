@@ -29,6 +29,8 @@ export type RepositoryCandidateReceipt = {
   snapshotHash: string;
   state: RepositoryCandidateState;
   releaseId: string | null;
+  /** The server's reason for `blocked`, on the poll that first reports it. */
+  errorCode?: string;
 };
 
 type CandidateOutbox = {
@@ -579,11 +581,12 @@ export async function pollRepositoryCandidate(input: {
   }
   const route = `/agent-fabric/repository-agents/${encodeURIComponent(scope.repositoryAgentId)}/package-candidates`;
   const query = new URLSearchParams({ workspaceId: scope.workspaceId, operationId: pending.operationId });
-  const current = receipt(await input.transport.signedGet(
-    `${route}/${encodeURIComponent(pending.candidateId!)}?${query}`,
-  ), scope, pending.operationId, pending.snapshotHash, pending.restoration?.priorReleaseId);
+  const response = await input.transport.signedGet(`${route}/${encodeURIComponent(pending.candidateId!)}?${query}`);
+  const current = receipt(response, scope, pending.operationId, pending.snapshotHash, pending.restoration?.priorReleaseId);
   await writeOutbox(path, { ...pending, candidateId: current.candidateId, state: current.state, releaseId: current.releaseId });
-  return current;
+  const { errorCode } = response;
+  return current.state === 'blocked' && typeof errorCode === 'string' && /^[a-z][a-z0-9_]{0,119}$/.test(errorCode)
+    ? { ...current, errorCode } : current;
 }
 
 export async function adoptRepositoryCandidate(input: {

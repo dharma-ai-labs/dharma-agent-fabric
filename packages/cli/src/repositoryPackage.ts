@@ -478,8 +478,10 @@ export async function inventoryRepositoryPackage(input: RepositoryPackageInvento
       seen.add(file);
       for (const target of edges.get(file) || []) { owned.add(target); if (!seen.has(target)) pending.push(target); }
     }
-    const filePaths = [...owned].filter(file => files.has(file)).sort(compare);
-    const partial = [...owned].some(file => !files.has(file)) || [...affectedPaths].some(file => file === path || file.startsWith(`${path}/`) || owned.has(file));
+    // Only skill and dependency files are packaged. A linked document keeps its own role in the repository.
+    const packaged = (file: string) => ['skill', 'dependency'].includes(files.get(file)?.role ?? '');
+    const filePaths = [...owned].filter(packaged).sort(compare);
+    const partial = [...owned].some(file => !packaged(file)) || [...affectedPaths].some(file => file === path || file.startsWith(`${path}/`) || owned.has(file));
     skills.push({ path, managedPath: copyPath(path), providerRoot, entryPath: `${path}/SKILL.md`, filePaths,
       contentHash: digest(canonicalize(filePaths.map(file => ({ path: file, sha256: files.get(file)!.sha256 })))),
       availability: !files.has(`${path}/SKILL.md`) ? 'unavailable' : partial ? 'partial' : 'available',

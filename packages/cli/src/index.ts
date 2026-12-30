@@ -256,6 +256,7 @@ interface WorkspaceRecord {
     publishedLocalSnapshotHash?: string | null;
     pendingLocalSnapshotHash?: string | null;
     pendingLocalOperationId?: string | null;
+    candidateRefusal?: { candidateId: string; errorCode: string };
   };
   repositoryRole?: { revision: number; profileHash: string } | null;
   repositoryAgentKey?: string | null;
@@ -5983,6 +5984,10 @@ async function repositoriesList(flags: Map<string, string | boolean>): Promise<O
       controlBranch: item.controlBranch || null,
       connected: Boolean(item.repositoryAgentId && item.controlBranch),
       repositoryPackageState: item.repositoryPackage?.state || 'unknown',
+      repositoryPackageCandidateId: item.repositoryPackage?.candidateId ?? null,
+      repositoryPackageError: item.repositoryPackage?.state === 'blocked'
+        && item.repositoryPackage.candidateRefusal?.candidateId === item.repositoryPackage.candidateId
+        ? item.repositoryPackage.candidateRefusal?.errorCode ?? null : null,
       sharedRepositoryReady: await repositorySharedReady(item),
       ...(verbose ? { localPath: item.path, sourceFingerprint: item.repositoryRemoteHash } : {}),
     }))),
@@ -10790,10 +10795,10 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
   const repositorySourceWatcher = new RepositorySourceWatcher();
   const blockedRepositorySourceRetry = new BlockedRepositorySourceRetry();
   let repositorySourceBaselineAvailable = true;
-  let publishedLocalSnapshotHash = canonicalWorkspace.repositoryPackage?.publishedLocalSnapshotHash
-    || (canonicalWorkspace.repositoryPackage?.state === 'published'
-      && canonicalWorkspace.repositoryPackage.snapshotHash === canonicalWorkspace.repositoryPackage.localBaselineSnapshotHash
-      ? canonicalWorkspace.repositoryPackage.snapshotHash : null);
+  const publishedLocalSnapshot = ({ repositoryPackage }: WorkspaceRecord) => repositoryPackage?.publishedLocalSnapshotHash
+    || (repositoryPackage?.state === 'published' && repositoryPackage.snapshotHash === repositoryPackage.localBaselineSnapshotHash
+      ? repositoryPackage.snapshotHash : null);
+  let publishedLocalSnapshotHash = publishedLocalSnapshot(canonicalWorkspace);
   if (canonicalWorkspace.accessMode !== 'knowledge_only' && canonicalWorkspace.repositoryPackage
     && canonicalWorkspace.repositoryBindingId && canonicalWorkspace.repositoryAgentId) {
     try {
@@ -10993,6 +10998,16 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
           fabric, workspace: canonicalWorkspace, policyPath, held: policy }));
         nextPolicyRefreshAt = Date.now() + 60_000;
       }
+      if (!sourceScanFlight) {
+        // Setup can bind this repository and send its package after this loop started. Before that package exists,
+        // the held record stays: the first package is setup's to send, not the source scan's.
+        const registered = (await registry().catch(() => [])).find(item => item.workspaceId === canonicalWorkspace.workspaceId
+          && item.organizationId === canonicalWorkspace.organizationId && item.path === canonicalWorkspace.path);
+        if (registered?.repositoryPackage?.candidateId && canonicalize(registered) !== canonicalize(canonicalWorkspace)) {
+          canonicalWorkspace = registered;
+          publishedLocalSnapshotHash = publishedLocalSnapshot(registered);
+        }
+      }
       if (canonicalWorkspace.accessMode !== 'knowledge_only' && !sourceScanFlight
         && canonicalWorkspace.repositoryBindingId && canonicalWorkspace.repositoryAgentId) {
         try {
@@ -11013,6 +11028,7 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
               state: current.state, candidateId: current.candidateId, operationId: current.operationId,
               snapshotHash: current.snapshotHash, releaseId: current.releaseId,
               ...baseline,
+              ...(current.errorCode ? { candidateRefusal: { candidateId: current.candidateId, errorCode: current.errorCode } } : {}),
               generation: current.state === 'published' ? Math.max(1, canonicalWorkspace.repositoryPackage.generation) : canonicalWorkspace.repositoryPackage.generation } };
             await saveWorkspaceRecord(updatedWorkspace, { expected: previousWorkspace,
               afterSave: async saved => {
