@@ -1119,3 +1119,84 @@ test('relay and setup accept a provider PATH entry written with a trailing or do
     }
   } finally {await rm(root, {recursive: true, force: true});}
 });
+
+test('from 0.2.267 a launcher starts npm outside the repository and records where it was called', async () => {
+  const {stableRepositoryLauncherContents, recordedRepositoryNodeDirectory} = await import('./repositoryLaunchers.js');
+  const linux = {platform: 'linux' as const, nodeDirectory: '/approved/node/bin',
+    npmCliPath: '/approved/npm/bin/npm-cli.js', providerDirectory: '/approved/codex/bin'};
+  const windows = {platform: 'win32' as const, nodeDirectory: 'C:\\approved\\%pinned%\\bin'};
+  assert.deepEqual(stableRepositoryLauncherContents('0.2.267', linux).shell,
+    `#!/bin/sh\nexport PATH='/approved/node/bin':"$PATH"\nexport PATH='/approved/codex/bin':"$PATH"\n`
+    + `export DHARMA_LAUNCH_DIRECTORY="$PWD"\ncd /\numask 077\n`
+    + `exec '/approved/node/bin/node' '/approved/npm/bin/npm-cli.js' exec --yes --umask=077 -- @dharma-ai-labs/agent-fabric@0.2.267 "$@"\n`);
+  assert.deepEqual(stableRepositoryLauncherContents('0.2.267', windows).windows,
+    '@echo off\r\nsetlocal DisableDelayedExpansion\r\nset "PATH=C:\\approved\\%%pinned%%\\bin;%PATH%"\r\n'
+    + 'set "NoDefaultCurrentDirectoryInExePath=1"\r\nset "DHARMA_LAUNCH_DIRECTORY=%CD%"\r\ncd /d "C:\\approved\\%%pinned%%\\bin"\r\n'
+    + 'npm exec --yes -- @dharma-ai-labs/agent-fabric@0.2.267 %*\r\n');
+  for (const [runtime, half] of [[linux, 'shell'], [windows, 'windows']] as const) {
+    const contents = stableRepositoryLauncherContents('0.2.267', runtime);
+    assert.equal(recordedRepositoryNodeDirectory('0.2.267', contents, runtime.platform), runtime.nodeDirectory);
+    const line = contents[half].split('\n').find(text => text.startsWith('cd '))!;
+    assert.equal(recordedRepositoryNodeDirectory('0.2.267', {...contents, [half]: contents[half].replace(`${line}\n`, '')},
+      runtime.platform), undefined);
+    // Launchers written by earlier releases keep their bytes, so an upgrade and its undo still recognize them.
+    const earlier = stableRepositoryLauncherContents('0.2.266', runtime);
+    assert.ok(!/DHARMA_LAUNCH_DIRECTORY|\ncd /.test(earlier.shell + earlier.windows));
+    assert.equal(recordedRepositoryNodeDirectory('0.2.266', earlier, runtime.platform), runtime.nodeDirectory);
+  }
+});
+
+test('the launcher runs the npm of its own runtime, whatever the calling directory holds', async () => {
+  const {stableRepositoryLauncherContents} = await import('./repositoryLaunchers.js');
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'fabric launcher & ')));
+  const windows = process.platform === 'win32';
+  const nodeDirectory = join(root, 'node 100%'), repository = join(root, 'repository & more');
+  await mkdir(nodeDirectory); await mkdir(repository);
+  const npm = windows ? 'npm.cmd' : 'npm';
+  // The stand-in reports what npm would see: its own directory, the recorded one and the arguments.
+  await writeFile(join(root, 'report.cjs'),
+    'console.log(JSON.stringify([process.cwd(), process.env.DHARMA_LAUNCH_DIRECTORY, process.argv.slice(2)]))');
+  await writeFile(join(nodeDirectory, npm), windows ? '@"%FIXTURE_NODE%" "%FIXTURE_REPORT%" %*\r\n'
+    : '#!/bin/sh\nexec "$FIXTURE_NODE" "$FIXTURE_REPORT" "$@"\n', {mode: 0o700});
+  await writeFile(join(repository, npm), windows ? '@echo calling directory\r\n' : '#!/bin/sh\necho calling directory\n', {mode: 0o700});
+  const contents = stableRepositoryLauncherContents('0.2.267', {platform: process.platform, nodeDirectory});
+  const launcher = join(root, windows ? 'dharma.cmd' : 'dharma');
+  await writeFile(launcher, windows ? contents.windows : contents.shell, {mode: 0o700});
+  const env = {...process.env, FIXTURE_NODE: process.execPath, FIXTURE_REPORT: join(root, 'report.cjs')} as NodeJS.ProcessEnv;
+  for (const name of Object.keys(env)) if (/^NoDefaultCurrentDirectoryInExePath$/i.test(name)) delete env[name];
+  try {
+    const {stdout} = windows
+      ? await promisify(execFile)(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', `""${launcher}" status --json"`],
+        {cwd: repository, env, windowsHide: true, windowsVerbatimArguments: true})
+      : await promisify(execFile)('/bin/sh', [launcher, 'status', '--json'], {cwd: repository, env});
+    const [directory, called, argv] = JSON.parse(stdout) as [string, string, string[]];
+    assert.equal(directory, windows ? nodeDirectory : '/');
+    assert.equal(called, repository);
+    assert.deepEqual(argv.slice(-3), ['@dharma-ai-labs/agent-fabric@0.2.267', 'status', '--json']);
+  } finally {await rm(root, {recursive: true, force: true});}
+});
+
+test('the CLI goes back to the directory the launcher was called from before it does anything else', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'fabric-launch-directory-')));
+  const start = new URL('./launchDirectory.js', import.meta.url).href;
+  const observe = async (recorded?: string) => {
+    const env = {...process.env} as NodeJS.ProcessEnv;
+    delete env.DHARMA_LAUNCH_DIRECTORY;
+    if (recorded !== undefined) env.DHARMA_LAUNCH_DIRECTORY = recorded;
+    const {stdout} = await promisify(execFile)(process.execPath, ['--input-type=module', '-e',
+      `await import(${JSON.stringify(start)}); console.log(JSON.stringify([process.cwd(), process.env.DHARMA_LAUNCH_DIRECTORY ?? null, process.env.PWD ?? null]))`],
+      {cwd: dirname(root), env, windowsHide: true});
+    return JSON.parse(stdout) as [string, string | null, string | null];
+  };
+  try {
+    const [directory, recorded, shellDirectory] = await observe(root);
+    assert.equal(directory, root);
+    assert.equal(recorded, null);
+    if (process.platform !== 'win32') assert.equal(shellDirectory, root);
+    assert.equal((await observe())[0], dirname(root));
+    await assert.rejects(observe(join(root, 'missing')));
+    // Imports run in order, so nothing in the CLI may be loaded before it.
+    const entry = await readFile(new URL('./bin.js', import.meta.url), 'utf8');
+    assert.equal(/^import .*$/m.exec(entry)?.[0], "import './launchDirectory.js';");
+  } finally {await rm(root, {recursive: true, force: true});}
+});
