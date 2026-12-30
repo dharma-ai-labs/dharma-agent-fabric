@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { canonicalize, validateContract } from '@dharma-ai-labs/agent-fabric-contracts';
+import { initializeRepositoryKnowledge } from './repositoryKnowledge.js';
 import { inventoryRepositoryPackage } from './repositoryPackage.js';
 import { validateRepositoryReleaseMetadata, type RepositoryReleaseMetadataFile } from './repositoryReleaseMetadata.js';
 import { validateRepositorySourceAuthorization } from './repositorySourceAuthorization.js';
@@ -406,7 +407,10 @@ test('canonical release public schemas accept emitted shapes and reject addition
 test('a repository document that two skills link to stays out of the package, and the release still installs', async t => {
   const workspace = await mkdtemp(join(tmpdir(), 'repository-linked-document-'));
   t.after(() => rm(workspace, { recursive: true, force: true }));
+  const scope = { organizationId: org, workspaceId: '056b63dc-ebed-48ed-85d8-02c72f623ea8',
+    repositoryBindingId: '73a95988-fd64-41ba-a0b9-6c8867d03788', repositoryAgentId: agent };
   for (const [path, text] of [
+    [`${ROOT}.dharma-agent-fabric.json`, JSON.stringify({ managedBy: 'dharma-agent-fabric', workspaceId: scope.workspaceId })],
     ['docs/shared.md', '# Shared report\n'],
     ['.agents/skills/build/SKILL.md', '# Build\n[Report](../../../docs/shared.md)\n[Steps](references/steps.md)\n'],
     ['.agents/skills/build/references/steps.md', '# Steps\n'],
@@ -416,8 +420,7 @@ test('a repository document that two skills link to stays out of the package, an
     await mkdir(dirname(join(workspace, path)), { recursive: true });
     await writeFile(join(workspace, path), text);
   }
-  const scope = { organizationId: org, workspaceId: '056b63dc-ebed-48ed-85d8-02c72f623ea8',
-    repositoryBindingId: '73a95988-fd64-41ba-a0b9-6c8867d03788', repositoryAgentId: agent };
+  await initializeRepositoryKnowledge({ ...scope, workspace });
   const generationId = '1a731db0-d1bb-469c-8ffd-e1f10bece914';
   const policy = { action: 'authorize', confirmed: true, requestId: '5ff2ee1b-6cb3-459e-a977-ea99c757bf30',
     repositoryBindingId: scope.repositoryBindingId, expectedRevision: 0,
