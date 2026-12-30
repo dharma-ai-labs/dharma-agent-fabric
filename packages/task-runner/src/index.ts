@@ -629,7 +629,7 @@ const RELAY_GIT_ISOLATION_MESSAGES: Record<RelayGitIsolationReason, string> = {
   git_files_changed: 'The repository configuration, the Git-directory attributes or exclude file, or a relay Git file changed during the task.',
   attributes_changed: 'The task changed a .gitattributes file, and this Git cannot read attributes from the starting commit (Git 2.41 or later can).',
   ignore_rules_changed: 'The task changed or added a .gitignore file that could hide files outside its write paths from the write-scope check.',
-  index_flags_set: 'The checkout has index entries Git does not compare (sparse checkout or assume-unchanged).',
+  index_flags_set: 'The checkout has index entries Git does not compare (assume-unchanged or skip-worktree).',
   index_changed: "The relay's pinned copy of the worktree index changed during the task.",
 };
 
@@ -660,7 +660,7 @@ interface RelayGitIsolation {
   hooks: string;
   emptyFile: string;
   scratch: string;
-  /** `-c name=value` arguments for the operator's line-ending, long-path and Git LFS settings. */
+  /** `-c name=value` arguments for the operator's line-ending and Git LFS settings. */
   checkoutSettings: string[];
   /** The operator's global exclude file, or the empty file. */
   excludesFile: string;
@@ -668,7 +668,7 @@ interface RelayGitIsolation {
 
 // Operator settings that decide how the checkout writes files. Later relay Git calls compare the
 // worktree with the same settings.
-const OPERATOR_CHECKOUT_SETTINGS = '^(core\\.(autocrlf|eol|longpaths)|filter\\.lfs\\.)';
+const OPERATOR_CHECKOUT_SETTINGS = '^(core\\.(autocrlf|eol)|filter\\.lfs\\.)';
 
 async function prepareRelayGitIsolation(relayStateDirectory: string, workspace: string): Promise<RelayGitIsolation> {
   const root = resolve(relayStateDirectory, 'relay-git');
@@ -807,7 +807,9 @@ async function assertRepositoryPinned(pinned: PinnedRepository): Promise<void> {
 
 // Relay Git runs from a relay-owned folder (`-C` names the repository), so a program the task wrote
 // into the worktree is never found as `git` (Windows looks in the working folder first). It uses a
-// relay-owned empty hooks folder and turns off the file-system monitor and the untracked cache.
+// relay-owned empty hooks folder and turns off the file-system monitor and the untracked cache. A
+// sparse checkout of the operator does not carry over, so the task gets every file, and Git on
+// Windows may write paths of more than 260 characters.
 // Calls with `operator` run before any task code (the checkout and the reads of the operator's
 // settings) and use the operator's Git configuration, so the task worktree matches the operator's
 // checkout. Every other call never reads the system or global configuration, turns off the global
@@ -843,6 +845,7 @@ async function relayGit(repository: string, argv: string[], isolation: RelayGitI
   const result = await runProcess('git', [
     '-C', repository,
     '-c', `core.hooksPath=${isolation.hooks}`, '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
+    '-c', 'core.sparseCheckout=false', '-c', 'core.longpaths=true',
     ...configuration, ...globalOptions, ...argv,
   ], {
     cwd: isolation.home,
