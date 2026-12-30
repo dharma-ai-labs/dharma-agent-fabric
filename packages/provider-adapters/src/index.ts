@@ -310,6 +310,26 @@ const CODEX_LOCAL_TOOLS_ONLY = [
   '-c', 'features.apps=false', '-c', 'features.plugins=false', '-c', 'web_search="disabled"',
 ];
 
+/**
+ * A task ignores the user's Codex configuration, and on Windows only that switches Codex's command sandbox on. Without it
+ * Codex refuses every command and every edit of its own. The mode that needs no administrator leaves the internet open to
+ * a command. So on Windows a task gets no shell but tools that read its copy of the repository, and that mode is on only
+ * for the edits of a write task.
+ */
+function codexWindowsTools(workspace: string, allowWrites: boolean): string[] {
+  if (process.platform !== 'win32') return [];
+  const server = 'mcp_servers.dharma_repository_files';
+  return [
+    '-c', 'features.shell_tool=false',
+    '-c', `${server}.command=${JSON.stringify(process.execPath)}`,
+    '-c', `${server}.args=${JSON.stringify([fileURLToPath(new URL('./repository-files-server.js', import.meta.url)), workspace])}`,
+    '-c', `${server}.required=true`,
+    '-c', `${server}.default_tools_approval_mode="auto"`,
+    '-c', `${server}.enabled_tools=["read_file","list_files","search_text"]`,
+    ...(allowWrites ? ['-c', 'windows.sandbox="unelevated"'] : []),
+  ];
+}
+
 export async function executeProviderTask(input: {
   provider: ProviderId;
   workspace: string;
@@ -362,8 +382,8 @@ export async function executeProviderTask(input: {
       '-c', 'mcp_servers.dharma_task_knowledge.enabled_tools=["read_document","catalog_search","catalog_concept"]',
     ] : [];
     argv = input.allowWrites
-      ? ['exec', '--ignore-user-config', '--json', '--ignore-rules', ...(configuredModel ? ['--model', configuredModel] : []), '--color', 'never', '--sandbox', 'workspace-write', '-c', 'sandbox_workspace_write.network_access=false', ...CODEX_LOCAL_TOOLS_ONLY, '-C', input.workspace, '-']
-      : ['exec', '--ignore-user-config', '--json', '--ignore-rules', ...(configuredModel ? ['--model', configuredModel] : []), '--color', 'never', '--sandbox', 'read-only', ...CODEX_LOCAL_TOOLS_ONLY, ...knowledgeConfig, '-C', input.workspace, '-'];
+      ? ['exec', '--ignore-user-config', '--json', '--ignore-rules', ...(configuredModel ? ['--model', configuredModel] : []), '--color', 'never', '--sandbox', 'workspace-write', '-c', 'sandbox_workspace_write.network_access=false', ...CODEX_LOCAL_TOOLS_ONLY, ...codexWindowsTools(input.workspace, true), '-C', input.workspace, '-']
+      : ['exec', '--ignore-user-config', '--json', '--ignore-rules', ...(configuredModel ? ['--model', configuredModel] : []), '--color', 'never', '--sandbox', 'read-only', ...CODEX_LOCAL_TOOLS_ONLY, ...codexWindowsTools(input.workspace, false), ...knowledgeConfig, '-C', input.workspace, '-'];
   } else if (input.provider === 'claude') {
     command = 'claude';
     const configuredModel = (process.env.DHARMA_CLAUDE_MODEL || '').trim();
