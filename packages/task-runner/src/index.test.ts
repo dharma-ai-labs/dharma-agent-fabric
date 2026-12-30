@@ -2410,6 +2410,20 @@ test('a task gets files with long paths without a Git setting of the operator', 
   assert.equal(receipt.status, 'completed', receipt.commandResults.at(-1)?.stderr);
 });
 
+// A complete checkout of a large repository can take longer than the 30 seconds of the other relay Git calls.
+test('a checkout that takes more than 30 seconds still completes', async (t) => {
+  const fixture = await requiredArtifactFixture(t, []);
+  await commitFixtureFiles(fixture.workspace, { '.gitattributes': 'slow.txt filter=slow\n', 'slow.txt': 'content\n' });
+  const script = resolve(fixture.root, 'slow-filter.cjs');
+  await writeFile(script, 'setTimeout(() => process.stdin.pipe(process.stdout), 32_000);\n');
+  const shellPath = (path: string) => `'${path.replace(/\\/g, '/')}'`;
+  const setting = spawnSync('git', ['config', 'filter.slow.smudge', `${shellPath(process.execPath)} ${shellPath(script)}`],
+    { cwd: fixture.workspace, windowsHide: true, encoding: 'utf8' });
+  assert.equal(setting.status, 0, setting.stderr);
+  const receipt = await executeTask({ ...fixture.input, task: fixture.signed(), providerExecutor: async () => fixture.providerResult });
+  assert.equal(receipt.status, 'completed', receipt.commandResults.at(-1)?.stderr);
+});
+
 test('a checkout whose index has entries Git does not compare is refused before the provider runs', async (t) => {
   const fixture = await requiredArtifactFixture(t, []);
   await commitFixtureFiles(fixture.workspace, { 'notes/tracked.txt': 'original\n' });
