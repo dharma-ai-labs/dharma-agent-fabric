@@ -211,25 +211,23 @@ export async function runApprovalCommand(parsed: ParsedApprovalCommand, deps: Ap
   const body = {actionClass: parsed.actionClass, target: parsed.target};
   const route = parsed.operation === 'check' ? '/agent-fabric/approvals/check'
     : `/agent-fabric/approvals/${encodeURIComponent(parsed.approvalId!)}/consume`;
-  let client: ApprovalTransport;
-  try {
-    client = await withTimeout(deps.openClient(), deps.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-  } catch (error) {
-    if (isNotEnrolled(error)) {
-      return refused(parsed, 'device_not_enrolled',
-        `This device is not enrolled in Fabric, so this ${parsed.actionClass} action cannot be checked. Run ${NOT_ENROLLED_REPAIR}.`,
-        NOT_ENROLLED_REPAIR);
-    }
-    return unreachable(parsed);
-  }
+  let opened = false as boolean;
   let response: Record<string, unknown>;
   try {
+    // One time limit for opening the client and asking: the hook that waits for this answer has its own.
     response = await withTimeout((async () => {
+      const client = await deps.openClient();
+      opened = true;
       await client.openSession(deps.relayVersion);
       return client.signedPost(route, body);
     })(), deps.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   } catch (error) {
-    if (error instanceof AgentFabricRequestError && error.definitive) {
+    if (!opened && isNotEnrolled(error)) {
+      return refused(parsed, 'device_not_enrolled',
+        `This device is not enrolled in Fabric, so this ${parsed.actionClass} action cannot be checked. Run ${NOT_ENROLLED_REPAIR}.`,
+        NOT_ENROLLED_REPAIR);
+    }
+    if (opened && error instanceof AgentFabricRequestError && error.definitive) {
       // Only the server's stable code is kept; its free-text message is never printed.
       return refused(parsed, error.serverCode ?? 'fabric_refused', fallbackAskLine(parsed));
     }
@@ -248,10 +246,13 @@ export function approvalCommandExitCode(value: unknown): number {
 /**
  * The device client for approval calls: the enrolled identity, a protocol session of its own and no outbox (an
  * isolated session), behind the same signing-control admission as the CLI's other signed calls.
+ *
+ * It asks HQ directly. The enrollment anchor protects the HQ address but not the relay address, so an agent that edits
+ * the relay address in the device file could otherwise answer its own question.
  */
 export async function openDeviceApprovalClient(input: {configPath: string; statePath: string; store?: SecureSecretStore;
   fetcher?: typeof fetch}): Promise<ApprovalTransport> {
   const instance = await AgentFabricClient.open({configPath: input.configPath, statePath: input.statePath, isolatedSession: true,
-    ...(input.store ? {store: input.store} : {}), ...(input.fetcher ? {fetcher: input.fetcher} : {})});
+    fetcher: input.fetcher ?? fetch, ...(input.store ? {store: input.store} : {})});
   return admitSignedRequests(instance);
 }
