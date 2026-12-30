@@ -473,6 +473,15 @@ defaults to `~/.dharma`). `dharma repositories status --repo "$PWD" --json`
 prints the `workspaceId`. The relay's next policy refresh then registers only
 those providers.
 
+The same command shows `repositoryPackageState` and `repositoryPackageCandidateId`.
+When the state is `blocked`, `repositoryPackageError` holds the server's reason,
+or `null` when the server gave none.
+
+A skill can link to a document elsewhere in the repository. When your source
+policy covers that document as repository content or as an approved output, it
+stays in the repository and is not copied into the installed package. The
+package manifest then lists the skill as `partial`.
+
 One selected source repository becomes one logical organization agent and one
 permanent branch in the organization's private Dharma control repository.
 Connecting that repository from another machine or provider adds an endpoint to

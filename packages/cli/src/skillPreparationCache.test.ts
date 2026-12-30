@@ -16,6 +16,7 @@ import { prepareProvidersIndependently } from './skillPreparationPump.js';
 import { isolateRelayEvidenceStage, retrySigningControlBusy, withRepositoryRelayStage } from './repositoryRelaySupervisor.js';
 import { relaySessionCaptureSettings } from './sessionSegmentCapture.js';
 import { currentBootstrapHostScope } from './bootstrapHostScope.js';
+import { advanceRepositorySourceBaseline, repositorySourcePollInvalidatesWatcher } from './repositorySourceSync.js';
 import { withoutActiveSkillUpdate } from './setupSkillActivation.js';
 import { nextSkillActivationResult, relaySkillActivationPath, requireActiveSkillInstall, skillActivationErrorCode }
   from './skillActivationResult.js';
@@ -499,6 +500,60 @@ test('actual relay of a knowledge-only workspace sends its queued sessions and a
     }));
     assert.deepEqual({ sent, evidence, tasks }, { sent: 2, evidence: 0, tasks: 2 });
   } finally { await rm(f.home, { recursive: true, force: true }); }
+});
+
+test('actual relay that started before setup saved the first package follows that package to its refusal', async t => {
+  const binding = '77777777-7777-4777-8777-777777777777';
+  const candidate = { candidateId: '88888888-8888-4888-8888-888888888888', operationId: sha256('operation'),
+    snapshotHash: sha256('snapshot'), releaseId: null };
+  const empty = { state: 'absent', candidateId: null, operationId: null, snapshotHash: null, releaseId: null, generation: 0 };
+  for (const [started, before] of [['before the repository was bound', { repositoryBindingId: null }],
+    ['before the package was sent', { repositoryBindingId: binding, repositoryPackage: empty }]] as const) {
+    const f = await fixture(false);
+    const base = { path: f.home, workspaceId: WORKSPACE, organizationId: 'org_test', repositoryAgentId: f.record.repositoryAgentId };
+    let record: Record<string, any> = { ...base, ...before };
+    let passes = 0; let asked = 0;
+    const relay = (stored = true) => runActualRelay(f, 0, message => t.diagnostic(message), false, tools => ({
+      registry: async () => [structuredClone(record)],
+      saveWorkspaceRecord: async (entry: Record<string, unknown>, guard?: {
+        expected: unknown; afterSave?: (saved: Record<string, unknown>) => Promise<void> }) => {
+        if (guard) assert.equal(canonicalize(guard.expected), canonicalize(record), 'compare and swap');
+        record = structuredClone(entry); await guard?.afterSave?.(structuredClone(entry));
+      },
+      advanceRepositorySourceBaseline, repositorySourcePollInvalidatesWatcher,
+      checkpointRepositoryRestorationRegistry: async () => {},
+      recoverPublishedLocalSourceBaseline: async () => null, repositorySourceComparisonBaseline: () => null,
+      // A stored answer is final and carries no reason, unless the relay says that it has none.
+      pollRepositoryCandidate: async (input: { refusalReasonMissing?: boolean }) => {
+        if (!record.repositoryPackage?.candidateId) return null;
+        if (stored && input.refusalReasonMissing) asked++;
+        return { ...candidate, state: 'blocked', ...(!stored || input.refusalReasonMissing
+          ? { errorCode: 'repository_package_candidate_source_denied' } : {}) };
+      },
+      waitForRelayRefresh: async (ms: number) => {
+        tools.advance(ms); passes++;
+        // Setup binds the repository and sends its first package while the relay is already running.
+        if (passes === 1) record = { ...base, repositoryBindingId: binding, repositoryPackage: { ...empty, ...candidate, state: 'accepted' } };
+        if (passes % 6 === 0) tools.stop();
+      },
+    }));
+    try {
+      await relay(false);
+      assert.equal(record.repositoryPackage.state, 'blocked', `relay started ${started}`);
+      assert.equal(record.repositoryPackage.candidateId, candidate.candidateId);
+      assert.deepEqual({ ...record.repositoryPackage.candidateRefusal },
+        { candidateId: candidate.candidateId, errorCode: 'repository_package_candidate_source_denied' });
+      await relay();
+      assert.equal(record.repositoryPackage.state, 'blocked', 'after a restart');
+      assert.equal(record.repositoryPackage.candidateRefusal.errorCode, 'repository_package_candidate_source_denied');
+      assert.equal(asked, 0, 'a known reason is not asked for again');
+      // Setup rebuilds the record from the server's answer, which has no reason in it.
+      delete record.repositoryPackage.candidateRefusal;
+      await relay();
+      assert.equal(record.repositoryPackage.candidateRefusal?.errorCode, 'repository_package_candidate_source_denied');
+      assert.equal(asked, 1);
+    } finally { await rm(f.home, { recursive: true, force: true }); }
+  }
 });
 
 test('actual relay workspace skips a task poll that another workspace of this device just made', async t => {

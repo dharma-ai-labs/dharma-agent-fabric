@@ -29,6 +29,8 @@ export type RepositoryCandidateReceipt = {
   snapshotHash: string;
   state: RepositoryCandidateState;
   releaseId: string | null;
+  /** The server's reason for `blocked`. An answer from the local outbox does not have it. */
+  errorCode?: string;
 };
 
 type CandidateOutbox = {
@@ -566,12 +568,14 @@ export async function pollRepositoryCandidate(input: {
   transport: Pick<RepositoryCandidateTransport, 'signedGet'>;
   outboxRoot: string;
   scope: RepositoryCandidateScope;
+  /** Ask the server again about a refusal that is already stored, because the caller has no reason for it. */
+  refusalReasonMissing?: boolean;
 }): Promise<RepositoryCandidateReceipt | null> {
   const scope = checkedScope(input.scope);
   const path = outboxPath(input.outboxRoot, scope);
   const pending = await readOutbox(path, scope);
   if (!pending || pending.state === 'pending_upload' || pending.state === 'fenced') return null;
-  if (pending.state === 'published' || pending.state === 'blocked') {
+  if (pending.state === 'published' || pending.state === 'blocked' && !input.refusalReasonMissing) {
     requireFact(pending.state !== 'published' || pending.releaseId !== pending.restoration?.priorReleaseId,
       'Repository restoration cannot reuse the archived release identity.');
     return { candidateId: pending.candidateId!, operationId: pending.operationId, snapshotHash: pending.snapshotHash,
@@ -579,11 +583,12 @@ export async function pollRepositoryCandidate(input: {
   }
   const route = `/agent-fabric/repository-agents/${encodeURIComponent(scope.repositoryAgentId)}/package-candidates`;
   const query = new URLSearchParams({ workspaceId: scope.workspaceId, operationId: pending.operationId });
-  const current = receipt(await input.transport.signedGet(
-    `${route}/${encodeURIComponent(pending.candidateId!)}?${query}`,
-  ), scope, pending.operationId, pending.snapshotHash, pending.restoration?.priorReleaseId);
+  const response = await input.transport.signedGet(`${route}/${encodeURIComponent(pending.candidateId!)}?${query}`);
+  const current = receipt(response, scope, pending.operationId, pending.snapshotHash, pending.restoration?.priorReleaseId);
   await writeOutbox(path, { ...pending, candidateId: current.candidateId, state: current.state, releaseId: current.releaseId });
-  return current;
+  const { errorCode } = response;
+  return current.state === 'blocked' && typeof errorCode === 'string' && /^[a-z][a-z0-9_]{0,119}$/.test(errorCode)
+    ? { ...current, errorCode } : current;
 }
 
 export async function adoptRepositoryCandidate(input: {

@@ -99,3 +99,30 @@ test('diagnostic status reports registry health instead of masking corruption', 
     else process.env.DHARMA_HOME = previous;
   }
 });
+
+test('repositories status names the refused package and the reason, and drops the reason of an earlier package', async () => {
+  const previous = process.env.DHARMA_HOME;
+  const home = await mkdtemp(join(tmpdir(), 'dharma-refused-package-'));
+  process.env.DHARMA_HOME = home;
+  try {
+    await mkdir(join(home, 'registry'));
+    const refused = '88888888-8888-4888-8888-888888888888', next = '99999999-9999-4999-8999-999999999999';
+    const show = async (state: string, candidateId: string | null) => {
+      await writeFile(join(home, 'registry', 'workspaces.json'), JSON.stringify([{ workspaceId: 'workspace', name: 'Synthetic',
+        organizationId: 'org_demo', path: home, repositoryPackage: { state, candidateId, generation: 0,
+          candidateRefusal: { candidateId: refused, errorCode: 'repository_package_candidate_source_denied' } } }]));
+      const listed = await run(['repositories', 'status']) as { repositories: Array<Record<string, unknown>> };
+      const { repositoryPackageState, repositoryPackageCandidateId, repositoryPackageError } = listed.repositories[0]!;
+      return { repositoryPackageState, repositoryPackageCandidateId, repositoryPackageError };
+    };
+    assert.deepEqual(await show('blocked', refused), { repositoryPackageState: 'blocked',
+      repositoryPackageCandidateId: refused, repositoryPackageError: 'repository_package_candidate_source_denied' });
+    assert.deepEqual(await show('accepted', next), { repositoryPackageState: 'accepted',
+      repositoryPackageCandidateId: next, repositoryPackageError: null });
+    assert.deepEqual(await show('blocked', next), { repositoryPackageState: 'blocked',
+      repositoryPackageCandidateId: next, repositoryPackageError: null });
+  } finally {
+    if (previous === undefined) delete process.env.DHARMA_HOME;
+    else process.env.DHARMA_HOME = previous;
+  }
+});

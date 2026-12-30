@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import test from 'node:test';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { canonicalize, validateContract } from '@dharma-ai-labs/agent-fabric-contracts';
+import { initializeRepositoryKnowledge } from './repositoryKnowledge.js';
+import { inventoryRepositoryPackage } from './repositoryPackage.js';
 import { validateRepositoryReleaseMetadata, type RepositoryReleaseMetadataFile } from './repositoryReleaseMetadata.js';
+import { validateRepositorySourceAuthorization } from './repositorySourceAuthorization.js';
 
 const ROOT = '.agents/skills/dharma-agent-fabric/';
 const CATALOG = `${ROOT}knowledge/CATALOG.json`;
@@ -395,5 +401,81 @@ test('canonical release public schemas accept emitted shapes and reject addition
     assert.equal((await validateContract(directory, id!, value)).ok, true);
     value.signatureVerified = true;
     assert.equal((await validateContract(directory, id!, value)).ok, false);
+  }
+});
+
+async function inventoryLinkedFiles(t: TestContext, approvedRepositoryPaths: string[], sources: Record<string, string>) {
+  const workspace = await mkdtemp(join(tmpdir(), 'repository-linked-file-'));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const scope = { organizationId: org, workspaceId: '056b63dc-ebed-48ed-85d8-02c72f623ea8',
+    repositoryBindingId: '73a95988-fd64-41ba-a0b9-6c8867d03788', repositoryAgentId: agent };
+  for (const [path, text] of Object.entries({ ...sources,
+    [`${ROOT}.dharma-agent-fabric.json`]: JSON.stringify({ managedBy: 'dharma-agent-fabric', workspaceId: scope.workspaceId }) })) {
+    await mkdir(dirname(join(workspace, path)), { recursive: true });
+    await writeFile(join(workspace, path), text);
+  }
+  await initializeRepositoryKnowledge({ ...scope, workspace });
+  const generationId = '1a731db0-d1bb-469c-8ffd-e1f10bece914';
+  const policy = { action: 'authorize', confirmed: true, requestId: '5ff2ee1b-6cb3-459e-a977-ea99c757bf30',
+    repositoryBindingId: scope.repositoryBindingId, expectedRevision: 0,
+    allowedContentClasses: ['approved_outputs', 'repository_content', 'repository_skills'],
+    approvedRepositoryPaths, approvedOutputFolders: ['output'], automaticValidatedPublication: true,
+    retentionDays: 30, maximumFileBytes: 262144, maximumSnapshotBytes: 4194304, maximumDailyUploadBytes: 8388608, expiresAt: null };
+  const sourceAuthorization = validateRepositorySourceAuthorization({ schema: 'dharma.repository-source-authorization/v1',
+    ...scope, revision: 1, generationId, receiptId: `repo_consent_${generationId}`,
+    policyRevision: `repository-source-${generationId}`, policyHash: hash(canonicalize(policy)),
+    confirmedAt: '2020-01-01T00:00:00+00:00', policy }, scope, new Date());
+  const { manifest, blobs } = await inventoryRepositoryPackage({ ...scope, workspace, sourceAuthorization });
+
+  // The publisher copies skill and dependency files only, and signs the skills as the snapshot names them.
+  const release = fixture();
+  const packaged = manifest.files.filter(entry => entry.role === 'skill' || entry.role === 'dependency');
+  release.files = [...release.files.filter(entry => !entry.path.startsWith(`${ROOT}skills/source/`)),
+    ...packaged.map(entry => file(`${ROOT}skills/source/${entry.path}`,
+      Buffer.from(blobs.find(blob => blob.sha256 === entry.sha256)!.contentBase64, 'base64').toString('utf8')))];
+  editManifest(release, value => {
+    value.sourceSkills = manifest.skills;
+    value.files = release.files.filter(entry => entry.path !== MANIFEST).map(({ contentBase64: _content, ...entry }) => ({
+      ...entry, role: packaged.find(source => entry.path === `${ROOT}skills/source/${source.path}`)?.role
+        ?? (entry.path === CATALOG ? 'knowledge' : entry.path === PROMPT ? 'onboarding_prompt' : 'skill'),
+    })).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  });
+  return { manifest, release, skills: manifest.skills.map(skill => [skill.path, skill.availability, skill.filePaths]) };
+}
+
+test('a repository document that two skills link to stays out of the package, and the release still installs', async t => {
+  for (const approvedRepositoryPaths of [['docs'], ['.']]) {
+    const { manifest, release, skills } = await inventoryLinkedFiles(t, approvedRepositoryPaths, {
+      'docs/shared.md': '# Shared report\n',
+      '.agents/skills/compile/SKILL.md': '# Compile\n[Report](../../../docs/shared.md)\n[Steps](references/steps.md)\n',
+      '.agents/skills/compile/references/steps.md': '# Steps\n',
+      '.agents/skills/plain/SKILL.md': '# Plain\n',
+      '.agents/skills/review/SKILL.md': '# Review\n[Report](../../../docs/shared.md)\n',
+    });
+    const document = manifest.files.find(entry => entry.path === 'docs/shared.md');
+    assert.equal(document?.role, 'repository_content');
+    assert.equal(document?.sha256, hash('# Shared report\n'));
+    assert.equal(document?.managedPath, undefined, 'the publisher refuses a repository document that has an install path');
+    assert.deepEqual(skills, [
+      ['.agents/skills/compile', 'partial', ['.agents/skills/compile/SKILL.md', '.agents/skills/compile/references/steps.md']],
+      ['.agents/skills/plain', 'available', ['.agents/skills/plain/SKILL.md']],
+      ['.agents/skills/review', 'partial', ['.agents/skills/review/SKILL.md']],
+    ]);
+    assert.equal((await validateRepositoryReleaseMetadata(release)).stage, 'repository_release_metadata_observed');
+  }
+});
+
+test('files that skills share inside a skills folder are packaged, also when the policy covers the whole repository', async t => {
+  for (const approvedRepositoryPaths of [['docs'], ['.']]) {
+    const { release, skills } = await inventoryLinkedFiles(t, approvedRepositoryPaths, {
+      '.agents/skills/_shared/more.md': '# More\n',
+      '.agents/skills/_shared/rules.md': '# Rules\n[More](more.md)\n',
+      '.agents/skills/_shared/unused.md': '# Unused\n',
+      '.agents/skills/review/SKILL.md': '# Review\n[Rules](../_shared/rules.md)\n',
+    });
+    assert.deepEqual(skills, [['.agents/skills/review', 'available',
+      ['.agents/skills/_shared/more.md', '.agents/skills/_shared/rules.md', '.agents/skills/review/SKILL.md']]],
+    `policy ${approvedRepositoryPaths}`);
+    assert.equal((await validateRepositoryReleaseMetadata(release)).stage, 'repository_release_metadata_observed');
   }
 });
