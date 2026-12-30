@@ -53,7 +53,7 @@ export function cliUpdateAttemptDue(record: CliUpdateRecord | null, version: str
 export async function checkForCliUpdate(input: CliReleaseScope & {
   now: () => Date; readRecord(): Promise<CliUpdateRecord | null>; writeRecord(record: CliUpdateRecord): Promise<void>;
   poll(body: Record<string, unknown>): Promise<Record<string, unknown>>;
-  prepare(release: CliRelease): Promise<void>; sessionWorking(): Promise<boolean>;
+  prepare(release: CliRelease): Promise<void>; sessionWorking(): Promise<boolean>; signal?: AbortSignal;
 }): Promise<'current' | 'waiting' | 'failed' | 'ready'> {
   const last = await input.readRecord();
   let release: CliRelease | null;
@@ -76,3 +76,11 @@ export async function checkForCliUpdate(input: CliReleaseScope & {
   await record('ready', null);
   return 'ready';
 }
+
+export async function installCliUpdate(_input: { now: () => Date; readRecord(): Promise<CliUpdateRecord | null>;
+  writeRecord(record: CliUpdateRecord): Promise<void>; upgrade(version: string): Promise<string | null> }): Promise<void> {
+  throw new Error('not_implemented');
+}
+export async function runCliUpdateChecks(_input: { signal: AbortSignal; wait?: (delayMs: number) => Promise<void>;
+  check(): Promise<'current' | 'waiting' | 'failed' | 'ready'>; exclusive<T>(operation: () => Promise<T>): Promise<T>;
+  sessionWorking(): Promise<boolean>; handOver(): void }): Promise<void> { throw new Error('not_implemented'); }

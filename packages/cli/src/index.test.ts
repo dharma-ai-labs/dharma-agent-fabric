@@ -1197,6 +1197,11 @@ test('status reports verified relay state and hides local identifiers by default
       autostart: { state: 'disabled', backend: null },
       reconnect: { state: 'awaiting_acknowledgement', lastSuccessfulPollAt: null },
     });
+    const update = { schema: 'dharma.local-cli-update/v1', state: 'failed', version: '0.2.999',
+      code: 'cli_update_upgrade_failed', at: '2026-12-30T06:00:00.000Z' };
+    await writeFile(join(home, 'relay', 'cli-update.json'), JSON.stringify(update));
+    assert.deepEqual((await run(['status']) as Record<string, unknown>).cliUpdate, update);
+    await rm(join(home, 'relay', 'cli-update.json'));
     const acknowledgedAt = new Date().toISOString();
     await writeFile(join(home, 'relay', 'supervisor.pid'), `${process.pid}\n`);
     await writeFile(join(home, 'relay', 'supervisor-workspace.json'), JSON.stringify({ pid: process.pid, workspaceId: 'workspace_private' }));
