@@ -326,7 +326,7 @@ The relay's own Git calls for a task run nothing that the provider or a command
 could have written.
 
 Before any task code runs, the relay reads the operator's checkout settings
-(`core.autocrlf`, `core.eol`, `core.longpaths`, `filter.lfs.*` and the global
+(`core.autocrlf`, `core.eol`, `filter.lfs.*` and the global
 exclude file, from `core.excludesFile` or the default
 `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`) and creates the
 worktree with `git worktree add`. These calls use the operator's normal Git
@@ -334,6 +334,11 @@ configuration, so the task worktree matches the operator's own checkout: Git
 LFS files are smudged, line endings follow the operator's settings, and the
 operator's `safe.directory` applies. They still use the relay-owned empty hooks
 folder and no file-system monitor.
+
+Every relay call sets `core.sparseCheckout=false` and `core.longpaths=true`. So
+the task worktree holds every file of the starting commit, also when the
+operator's checkout is sparse, and Git on Windows can write paths of more than
+260 characters. The operator's own checkout and settings do not change.
 
 Every later call (the task branch and the write-scope checks after the provider
 and after each command):
@@ -376,8 +381,8 @@ and after each command):
   Git does not compare skip-worktree or assume-unchanged entries with the
   worktree, so the relay refuses the task before the provider runs
   (`relay_git_isolation_failed`, reason `index_flags_set`) when the copy
-  already has such entries: a sparse checkout (Git 2.36 and later copy the
-  sparse-checkout settings into the new worktree) or assume-unchanged files.
+  already has such entries, for example because the repository sets
+  `core.ignoreStat`.
   The relay records the copy's SHA-256 and checks it before every write-scope
   listing, because the copy can sit where the provider can write (the relay
   state folder may be in a temporary folder Codex can write); a changed copy

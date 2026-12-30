@@ -629,7 +629,7 @@ const RELAY_GIT_ISOLATION_MESSAGES: Record<RelayGitIsolationReason, string> = {
   git_files_changed: 'The repository configuration, the Git-directory attributes or exclude file, or a relay Git file changed during the task.',
   attributes_changed: 'The task changed a .gitattributes file, and this Git cannot read attributes from the starting commit (Git 2.41 or later can).',
   ignore_rules_changed: 'The task changed or added a .gitignore file that could hide files outside its write paths from the write-scope check.',
-  index_flags_set: 'The checkout has index entries Git does not compare (sparse checkout or assume-unchanged).',
+  index_flags_set: 'The checkout has index entries Git does not compare (assume-unchanged or skip-worktree).',
   index_changed: "The relay's pinned copy of the worktree index changed during the task.",
 };
 
@@ -660,7 +660,7 @@ interface RelayGitIsolation {
   hooks: string;
   emptyFile: string;
   scratch: string;
-  /** `-c name=value` arguments for the operator's line-ending, long-path and Git LFS settings. */
+  /** `-c name=value` arguments for the operator's line-ending and Git LFS settings. */
   checkoutSettings: string[];
   /** The operator's global exclude file, or the empty file. */
   excludesFile: string;
@@ -668,7 +668,7 @@ interface RelayGitIsolation {
 
 // Operator settings that decide how the checkout writes files. Later relay Git calls compare the
 // worktree with the same settings.
-const OPERATOR_CHECKOUT_SETTINGS = '^(core\\.(autocrlf|eol|longpaths)|filter\\.lfs\\.)';
+const OPERATOR_CHECKOUT_SETTINGS = '^(core\\.(autocrlf|eol)|filter\\.lfs\\.)';
 
 async function prepareRelayGitIsolation(relayStateDirectory: string, workspace: string): Promise<RelayGitIsolation> {
   const root = resolve(relayStateDirectory, 'relay-git');
@@ -807,7 +807,9 @@ async function assertRepositoryPinned(pinned: PinnedRepository): Promise<void> {
 
 // Relay Git runs from a relay-owned folder (`-C` names the repository), so a program the task wrote
 // into the worktree is never found as `git` (Windows looks in the working folder first). It uses a
-// relay-owned empty hooks folder and turns off the file-system monitor and the untracked cache.
+// relay-owned empty hooks folder and turns off the file-system monitor and the untracked cache. A
+// sparse checkout of the operator does not carry over, so the task gets every file, and Git on
+// Windows may write paths of more than 260 characters.
 // Calls with `operator` run before any task code (the checkout and the reads of the operator's
 // settings) and use the operator's Git configuration, so the task worktree matches the operator's
 // checkout. Every other call never reads the system or global configuration, turns off the global
@@ -818,7 +820,7 @@ async function assertRepositoryPinned(pinned: PinnedRepository): Promise<void> {
 // turns off external diff and text-conversion drivers.
 async function relayGit(repository: string, argv: string[], isolation: RelayGitIsolation,
   options: { requireCompleteOutput?: boolean; pinned?: PinnedRepository; operator?: boolean; input?: string;
-    maximumOutputBytes?: number; writeScope?: boolean } = {}) {
+    maximumOutputBytes?: number; writeScope?: boolean; timeoutMs?: number } = {}) {
   const { pinned, requireCompleteOutput, operator, input, maximumOutputBytes, writeScope } = options;
   if (writeScope && !pinned?.index) throw new Error('Write-scope check has no pinned index.');
   if (writeScope && await pinnedIndexDigest(pinned!.index!) !== pinned!.indexSha256) {
@@ -843,10 +845,11 @@ async function relayGit(repository: string, argv: string[], isolation: RelayGitI
   const result = await runProcess('git', [
     '-C', repository,
     '-c', `core.hooksPath=${isolation.hooks}`, '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
+    '-c', 'core.sparseCheckout=false', '-c', 'core.longpaths=true',
     ...configuration, ...globalOptions, ...argv,
   ], {
     cwd: isolation.home,
-    timeoutMs: 30_000,
+    timeoutMs: options.timeoutMs ?? 30_000,
     childEnvironment: operator ? operatorGitEnvironment(process.env, process.platform)
       : { ...relayGitEnvironment(process.env, process.platform, isolation), ...(writeScope ? { GIT_INDEX_FILE: pinned!.index! } : {}) },
     ...(requireCompleteOutput ? { requireCompleteOutput } : {}),
@@ -869,7 +872,7 @@ async function pinnedIndexDigest(path: string): Promise<string | null> {
 }
 
 async function git(repository: string, argv: string[], isolation: RelayGitIsolation,
-  options: { pinned?: PinnedRepository; operator?: boolean } = {}): Promise<void> {
+  options: { pinned?: PinnedRepository; operator?: boolean; timeoutMs?: number } = {}): Promise<void> {
   const result = await relayGit(repository, argv, isolation, options);
   if (result.exitCode !== 0) throw new Error(`Git operation failed: ${result.stderr.slice(0, 500)}`);
 }
@@ -986,9 +989,9 @@ async function pinGitlinks(pinned: PinnedRepository, startingCommit: string): Pr
 
 /**
  * Copies the worktree index right after the checkout, before any task code runs (see `PinnedRepository.index`).
- * Git does not compare skip-worktree entries (tag `S`; a sparse checkout, whose settings Git 2.36 and
- * later copy into a new worktree) or assume-unchanged entries (a lowercase tag) with the worktree, so
- * a change to such a file outside the write paths would not be listed. The relay refuses the task.
+ * Git does not compare skip-worktree entries (tag `S`) or assume-unchanged entries (a lowercase tag)
+ * with the worktree, so a change to such a file outside the write paths would not be listed. A
+ * complete checkout has none of them. If there is one, the relay refuses the task.
  */
 async function pinIndex(pinned: PinnedRepository): Promise<void> {
   const index = resolve(pinned.isolation.scratch, `index-${randomUUID()}`);
@@ -1949,7 +1952,9 @@ export async function executeTask(input: {
       await mkdir(worktreeRoot, { recursive: true, mode: 0o700 });
       await rm(worktree, { recursive: true, force: true });
       const gitIsolation = await prepareRelayGitIsolation(input.relayStateDirectory, input.workspace);
-      await git(input.workspace, ['worktree', 'add', '--detach', worktree, 'HEAD'], gitIsolation, { operator: true });
+      // A large repository on a slow disk needs more time than the other calls.
+      await git(input.workspace, ['worktree', 'add', '--detach', worktree, 'HEAD'], gitIsolation,
+        { operator: true, timeoutMs: Math.max(1, Math.min(300_000, remainingTaskMs())) });
       const pinnedRepository = await pinRepository(worktree, gitIsolation);
       await git(worktree, ['switch', '-c', branch], gitIsolation, { pinned: pinnedRepository });
       const startingCommit = (await gitOutput(worktree, ['rev-parse', 'HEAD'], gitIsolation, pinnedRepository)).trim();
