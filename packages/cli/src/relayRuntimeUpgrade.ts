@@ -128,10 +128,18 @@ export async function upgradeRelayRuntime(input: Input, deps: RelayUpgradeDepend
     if (!input.rollback && ['completed', 'rolled_back'].includes(old.state)) {
       await validateRelayUpgradeJournal(old, { ...input, version: old.version }, deps);
       saved = undefined;
+    } else {
+      // Only the release that recorded an unfinished upgrade can undo it, so a refusal names that release.
+      const unfinished = !['completed', 'rolled_back'].includes(old.state);
+      const otherRelease = unfinished && old.version !== input.version
+        && !(input.rollback && deps.recoverableJournal?.(old.version, old.previousVersion));
+      await validateRelayUpgradeJournal(old, otherRelease ? { ...input, version: old.version } : input, deps);
+      if (otherRelease || !input.rollback) {
+        fail(`recovery_required: the upgrade to CLI ${old.version} did not finish. Undo it with that release, then upgrade again:`
+          + ` npm exec --yes -- @dharma-ai-labs/agent-fabric@${old.version} relay upgrade --workspace "${input.workspace}" --rollback --apply`);
+      }
     }
-    else await validateRelayUpgradeJournal(saved, input, deps);
   }
-  if (saved && !input.rollback) fail('recovery_required');
   if (input.rollback && !saved) fail('rollback_unavailable');
   const startup = await deps.inspectStartup();
   if (startup.workspace !== input.workspace) fail('workspace_conflict');

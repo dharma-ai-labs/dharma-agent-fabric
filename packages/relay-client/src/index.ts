@@ -641,11 +641,25 @@ export async function recoverExpiredDeviceSigningTrust(input:RecoverExpiredDevic
   });
 }
 
-/** Missing-anchor recovery must prove both current and historical slots absent. */
+const signingTrustExpired = (keyset: TrustedServerSigningKeyset | undefined, now: Date) =>
+  Boolean(keyset && Date.parse(keyset.expiresAt) <= now.getTime());
+
+/** The protected anchor of this same enrollment, when its signing trust expired; otherwise undefined. */
+function expiredEnrollmentAnchor(serialized: string | null, config: DeviceConfig, now: Date): DeviceEnrollmentAnchor | undefined {
+  try {
+    const anchor = JSON.parse(serialized ?? 'null') as DeviceEnrollmentAnchor | null;
+    return anchor && enrollmentAnchorHasBaseIdentity(anchor, config)
+      && signingTrustExpired(anchor.serverSigningKeyset, now) ? anchor : undefined;
+  } catch {return undefined;}
+}
+
+/** Missing-anchor recovery must prove both current and historical slots absent. With orExpiredTrust, for a fresh
+ * browser approval of this device, its own anchor may remain when it holds the same, expired signing trust. */
 export async function assertDeviceEnrollmentAnchorAbsent(input: {
   config: DeviceConfig;
   store?: SecureSecretStore;
   hostScope?: HostOperationScope;
+  orExpiredTrust?: boolean;
 }): Promise<void> {
   const config = input.config;
   let values: Array<string | null>;
@@ -657,7 +671,12 @@ export async function assertDeviceEnrollmentAnchorAbsent(input: {
       get(legacyEnrollmentAnchorAccountFor(config.hqUrl, config.organizationId)),
     ]);
   } catch {throw new Error('connection_anchor_store_unavailable');}
-  if (values.some(value => value !== null)) throw new Error('connection_existing_anchor_requires_recovery');
+  if (values.every(value => value === null)) return;
+  // The historical slot is shared by every device of the organization, so it counts only without a current one.
+  const expired = input.orExpiredTrust ? expiredEnrollmentAnchor(values[0] ?? values[1]!, config, new Date()) : undefined;
+  if (!expired || canonicalize(expired.serverSigningKeyset) !== canonicalize(config.serverSigningKeyset ?? null)) {
+    throw new Error('connection_existing_anchor_requires_recovery');
+  }
 }
 
 export async function saveDeviceEnrollmentAnchor(input: {
@@ -665,6 +684,9 @@ export async function saveDeviceEnrollmentAnchor(input: {
   store?: SecureSecretStore;
   hostScope?: HostOperationScope;
   requireAbsent?: boolean;
+  /** With requireAbsent, after a fresh browser approval of this device: its own anchor may be replaced when that
+   * anchor's signing trust expired and the new keyset is its verified successor. */
+  orExpiredTrust?: boolean;
   now?: Date;
 }): Promise<DeviceEnrollmentAnchor> {
   const config = structuredClone(input.config);
@@ -673,7 +695,8 @@ export async function saveDeviceEnrollmentAnchor(input: {
 }
 
 async function saveEnrollmentAnchorLocked(input: {
-  config: DeviceConfig; store?: SecureSecretStore; hostScope?: HostOperationScope; requireAbsent?: boolean; now?: Date;
+  config: DeviceConfig; store?: SecureSecretStore; hostScope?: HostOperationScope; requireAbsent?: boolean;
+  orExpiredTrust?: boolean; now?: Date;
 }): Promise<DeviceEnrollmentAnchor> {
   const anchor = enrollmentAnchorFromConfig(input.config);
   const serialized = JSON.stringify(anchor);
@@ -689,7 +712,14 @@ async function saveEnrollmentAnchorLocked(input: {
     throw error;
   }
   if (input.requireAbsent) {
-    if (previous !== null || legacy !== null) throw Error('connection_existing_anchor_requires_recovery');
+    if (previous !== null || legacy !== null) {
+      const now = input.now ?? new Date();
+      const expired = input.orExpiredTrust ? expiredEnrollmentAnchor(previous ?? legacy, input.config, now) : undefined;
+      if (!expired?.serverSigningKeyset || !anchor.serverSigningKeyset || !verifyServerSigningKeysetSuccessor(
+        input.config, expired.serverSigningKeyset, anchor.serverSigningKeyset, now).ok) {
+        throw Error('connection_existing_anchor_requires_recovery');
+      }
+    }
   } else {
     if (previous !== null) {
       const existing = parseProtectedAnchor<DeviceEnrollmentAnchor>(previous, input.hostScope, 'Protected enrollment anchor is corrupt.');

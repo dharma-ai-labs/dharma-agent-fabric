@@ -42,6 +42,16 @@ test('complete bootstrap exits unsuccessfully unless the shared package is ready
   assert.equal(commandExitCode(command, { ok: true, stage: 'complete', sharedRepositoryReady: true }), 0);
 });
 
+test('a relay upgrade that did not end as asked exits unsuccessfully', () => {
+  const upgrade = ['relay', 'upgrade', '--workspace', '.', '--apply'], rollback = [...upgrade, '--rollback'];
+  assert.equal(commandExitCode(upgrade, { ok: true, state: 'completed' }), 0);
+  assert.equal(commandExitCode(['relay', 'upgrade', '--dry-run'], { ok: true, state: 'planned' }), 0);
+  assert.equal(commandExitCode(upgrade, { ok: false, state: 'rolled_back' }), 1);
+  assert.equal(commandExitCode(upgrade, { ok: false, state: 'rollback_failed' }), 1);
+  assert.equal(commandExitCode(rollback, { ok: false, state: 'rolled_back' }), 0, 'a requested rollback that finished');
+  assert.equal(commandExitCode(rollback, { ok: false, state: 'rollback_failed' }), 1);
+});
+
 test('partial bootstrap and other commands retain their existing exit contract', () => {
   assert.equal(commandExitCode(['bootstrap'], { ok: false, stage: 'organization_api_credentials' }), 1);
   assert.equal(commandExitCode(['bootstrap'], { ok: true, stage: 'shared_repository_pending' }), 0);

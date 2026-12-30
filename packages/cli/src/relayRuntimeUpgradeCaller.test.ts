@@ -92,6 +92,26 @@ test('actual upgrade caller blocks running relay and named service before mutati
   }
 });
 
+test('an upgrade that cannot connect because the signing trust expired stops before it changes anything', async () => {
+  for (const flag of ['apply', 'dry-run']) {
+    const f = await fixture();
+    const device = await (f.deps.readDeviceConfig as () => Promise<object>)();
+    const holding = (days: number) => async () => ({ ...device,
+      serverSigningKeyset: { generation: 2, expiresAt: new Date(Date.now() + days * 86_400_000).toISOString() } });
+    f.deps.readDeviceConfig = holding(-1);
+    f.flags.set(flag, true);
+    await assert.rejects(f.run()(f.flags),
+      /^Error: relay_upgrade_signing_trust_expired: run dharma login --reauthenticate and approve this device in the browser/);
+    assert.deepEqual(f.calls, []);
+    f.deps.readDeviceConfig = holding(1);
+    await f.run()(f.flags);
+    // A failed earlier upgrade can still be undone while the trust is expired.
+    f.deps.readDeviceConfig = holding(-1);
+    f.flags.delete('dry-run'); f.flags.set('rollback', true); f.flags.set('apply', true);
+    await f.run()(f.flags);
+  }
+});
+
 // Splits a printed POSIX command: single-quoted text and backslash-escaped quotes only.
 const shellWords = (command: string) => (command.match(/(?:'[^']*'|\\'|[^\s'\\])+/g) ?? [])
   .map(word => word.replace(/'([^']*)'|\\(')/g, (_all, quoted, escaped) => quoted ?? escaped));
