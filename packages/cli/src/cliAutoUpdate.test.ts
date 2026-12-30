@@ -73,10 +73,10 @@ test('a release is prepared only when npm serves the signed package and it start
     ['exec', '--yes', '--umask=077', '--', target, '--version'],
   ]);
   calls.length = 0;
-  await assert.rejects(prepareCliRelease({ version: '0.2.265', integrity, npm: npm('sha512-other', stdout) }),
+  await assert.rejects(prepareCliRelease({ version: '0.0.0', integrity, npm: npm('sha512-other', stdout) }),
     /^Error: cli_update_integrity_mismatch$/);
   assert.equal(calls.length, 1, 'a package with another hash is never started');
-  await assert.rejects(prepareCliRelease({ version: '0.2.265', integrity, npm: npm(integrity, stdout) }),
+  await assert.rejects(prepareCliRelease({ version: '0.0.0', integrity, npm: npm(integrity, stdout) }),
     /^Error: cli_update_version_mismatch$/);
 });
 
