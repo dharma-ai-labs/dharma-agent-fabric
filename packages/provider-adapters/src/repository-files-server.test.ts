@@ -126,24 +126,28 @@ async function codexArguments(workspace: string, allowWrites: boolean) {
   return argv;
 }
 
-test('on Windows a read-only Codex task gets the file tools and no shell', async t => {
-  const { root } = await repository(t);
-  onPlatform(t, 'win32');
-  const argv = await codexArguments(root, false);
-  assert.equal(argv[argv.indexOf('--sandbox') + 1], 'read-only');
-  assert.ok(argv.includes('features.shell_tool=false'));
-  assert.ok(argv.includes(`mcp_servers.dharma_repository_files.command=${JSON.stringify(process.execPath)}`));
-  assert.ok(argv.includes(`mcp_servers.dharma_repository_files.args=${JSON.stringify([SERVER, root])}`));
-  assert.ok(argv.includes('mcp_servers.dharma_repository_files.required=true'));
-  assert.ok(argv.includes('mcp_servers.dharma_repository_files.enabled_tools=["read_file","list_files","search_text"]'));
-  // The mode without an administrator leaves the internet open to a command.
-  assert.ok(!argv.some(argument => argument.includes('windows.sandbox')));
-  assert.ok(!(await codexArguments(root, true)).some(argument => argument.includes('dharma_repository_files')));
-});
+for (const [kind, allowWrites] of [['read-only', false], ['write', true]] as const) {
+  test(`on Windows a ${kind} Codex task gets the file tools and no shell`, async t => {
+    const { root } = await repository(t);
+    onPlatform(t, 'win32');
+    const argv = await codexArguments(root, allowWrites);
+    assert.equal(argv[argv.indexOf('--sandbox') + 1], allowWrites ? 'workspace-write' : 'read-only');
+    assert.ok(argv.includes('features.shell_tool=false'));
+    assert.ok(argv.includes(`mcp_servers.dharma_repository_files.command=${JSON.stringify(process.execPath)}`));
+    assert.ok(argv.includes(`mcp_servers.dharma_repository_files.args=${JSON.stringify([SERVER, root])}`));
+    assert.ok(argv.includes('mcp_servers.dharma_repository_files.required=true'));
+    assert.ok(argv.includes('mcp_servers.dharma_repository_files.enabled_tools=["read_file","list_files","search_text"]'));
+    // Codex refuses its own edits too while its Windows sandbox is off. This mode leaves the internet open to a command,
+    // so it is only safe because the task has no shell.
+    assert.equal(argv.includes('windows.sandbox="unelevated"'), allowWrites);
+  });
+}
 
-test('elsewhere a read-only Codex task keeps its sandboxed shell', async t => {
+test('elsewhere a Codex task keeps its sandboxed shell', async t => {
   const { root } = await repository(t);
   onPlatform(t, 'linux');
-  const argv = await codexArguments(root, false);
-  assert.ok(!argv.some(argument => argument.includes('dharma_repository_files') || argument.includes('shell_tool')));
+  for (const allowWrites of [false, true]) {
+    assert.ok(!(await codexArguments(root, allowWrites)).some(argument => argument.includes('dharma_repository_files')
+      || argument.includes('shell_tool') || argument.includes('windows.sandbox')));
+  }
 });
