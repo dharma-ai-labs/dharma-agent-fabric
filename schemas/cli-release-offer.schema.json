@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.dharma-ai.io/cli-release-offer/v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "organizationId", "deviceId", "packageName", "version", "integrity", "issuedAt", "expiresAt", "keyVersion", "signature"],
+  "properties": {
+    "schema": { "const": "dharma.cli-release-offer/v1" },
+    "organizationId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$" },
+    "deviceId": { "type": "string", "format": "uuid" },
+    "packageName": { "const": "@dharma-ai-labs/agent-fabric" },
+    "version": { "type": "string", "pattern": "^(?:0|[1-9][0-9]{0,5})\\.(?:0|[1-9][0-9]{0,5})\\.(?:0|[1-9][0-9]{0,5})$" },
+    "integrity": { "type": "string", "pattern": "^sha512-[A-Za-z0-9+/]{86}==$" },
+    "issuedAt": { "type": "string", "format": "date-time" },
+    "expiresAt": { "type": "string", "format": "date-time" },
+    "keyVersion": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "signature": { "type": "string", "pattern": "^[A-Za-z0-9_-]{86}$" }
+  }
+}

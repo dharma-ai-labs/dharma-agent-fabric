@@ -1423,3 +1423,50 @@ test('the setup preflight probes the secure store on the user manager bus only w
   for (const platform of ['darwin', 'win32'] as const) assert.equal(await preflight(options({manager: [], platform})), false);
   assert.equal(probed.length, 3);
 });
+
+test('a supervised update changes only the version in the startup receipt, without the service manager', async () => {
+  for (const platform of ['win32', 'linux'] as const) {
+    const root = await mkdtemp(join(tmpdir(), 'dharma-startup-version-'));
+    try {
+      const calls: string[] = [];
+      const windows = windowsTaskRunner(calls);
+      const run = async (file: string, args: string[]) => {
+        if (platform === 'win32') return windows(file, args);
+        calls.push(args.join(' '));
+        return { stdout: args.includes('is-enabled') ? 'enabled\n' : args.includes('is-system-running') ? 'running\n' : '' };
+      };
+      const options = platform === 'win32' ? windowsTaskOptions(root, run) : {
+        platform, home: join(root, 'dharma'), userHome: root, workspace: '/work/repo',
+        launcher: '/work/repo/.dharma/bin/dharma', policy: '/work/repo/.dharma/approved-policy.json', version: '0.2.264', run,
+      };
+      await enableRelayAutostart(options);
+      const receiptPath = join(options.home, 'relay', 'autostart.json');
+      const before = JSON.parse(await readFile(receiptPath, 'utf8'));
+      calls.length = 0;
+      await startup.recordRelayAutostartVersion(options, '0.2.265');
+      assert.deepEqual(JSON.parse(await readFile(receiptPath, 'utf8')), { ...before, version: '0.2.265' });
+      assert.deepEqual(calls, [], 'the service manager would end the updater itself');
+
+      const file = platform === 'win32' ? join(options.home, 'relay', 'autostart.ps1')
+        : join(root, '.config', 'systemd', 'user', 'dharma-agent-fabric-relay.service');
+      await writeFile(file, 'changed by someone else');
+      await assert.rejects(startup.recordRelayAutostartVersion(options, '0.2.266'), /autostart_conflict/);
+      assert.equal(JSON.parse(await readFile(receiptPath, 'utf8')).version, '0.2.265');
+    } finally { await rm(root, { recursive: true, force: true }); }
+  }
+});
+
+test('the host runs the same command as the registered startup entry', () => {
+  const registration = { launcher: '/work/repo/.dharma/bin/dharma', policy: '/work/repo/.dharma/approved-policy.json', workspace: '/work/repo' };
+  for (const backend of ['systemd-user', 'launchd-user'] as const) {
+    assert.deepEqual(startup.relayStartupCommand({ ...registration, backend }, '/home/a/.dharma', {}), {
+      file: registration.launcher, args: ['relay', 'supervise', '--policy', registration.policy], cwd: '/work/repo' });
+  }
+  assert.deepEqual(startup.relayStartupCommand({ ...registration, backend: 'windows-task', workspace: 'C:\\Work Space\\repo' },
+    'C:\\Users\\a b\\.dharma', { SystemRoot: 'C:\\Windows' }), {
+    file: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+    args: ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-File', 'C:\\Users\\a b\\.dharma\\relay\\autostart.ps1'],
+    cwd: 'C:\\Work Space\\repo' });
+  assert.throws(() => startup.relayStartupCommand({ ...registration, backend: 'container-entrypoint' }, '/home/a/.dharma', {}),
+    /^Error: relay_update_container_managed$/);
+});

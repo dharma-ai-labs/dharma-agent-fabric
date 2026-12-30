@@ -914,3 +914,12 @@ export async function stopRelayAutostart(options: RelayAutostartOptions) {
   }
   return { state: 'stop_requested' as const, backend: registration.backend, version: registration.version };
 }
+
+export async function recordRelayAutostartVersion(_options: RelayAutostartOptions, _version: string): Promise<void> {
+  throw new Error('not_implemented');
+}
+
+export function relayStartupCommand(_registration: Pick<Registration, 'backend' | 'launcher' | 'policy' | 'workspace'>,
+  _home: string, _env: NodeJS.ProcessEnv = process.env): { file: string; args: string[]; cwd: string } {
+  throw new Error('not_implemented');
+}

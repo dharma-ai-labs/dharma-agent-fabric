@@ -25,7 +25,7 @@ export async function superviseRelay(input: {
   now?: () => number;
   wait?: (delayMs: number, signal: AbortSignal) => Promise<void>;
   onExit?: (exit: RelayChildExit) => void | Promise<void>;
-}): Promise<{ restarts: number }> {
+}): Promise<{ restarts: number; updateReady?: true }> {
   const now = input.now || Date.now;
   const wait = input.wait || waitForRestart;
   let consecutiveShortRuns = 0;
