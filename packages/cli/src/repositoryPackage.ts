@@ -412,14 +412,20 @@ export async function inventoryRepositoryPackage(input: RepositoryPackageInvento
     if ([...skillRoots.keys()].some(root => path.startsWith(`${root}/`))) queue.set(path, 'skill');
   }
   for (const path of [...approved].sort(compare)) queue.set(path, queue.get(path) || 'approved_output');
-  for (const [path, role] of [...(governed?.scoped || [])].sort(([a], [b]) => compare(a, b))) {
-    if (!queue.has(path)) queue.set(path, role);
-  }
+  // A file that skills share inside a skills folder belongs to the package, also when the repository scan found it.
+  const linkedRole = (path: string): RepositoryPackageFile['role'] => {
+    const scoped = governed?.scoped.get(path);
+    if (approved.has(path)) return 'approved_output';
+    return scoped && !(scoped === 'repository_content' && repositorySourcePathAllowed(authorization!, path, 'repository_skills'))
+      ? scoped : 'dependency';
+  };
+  // Skills and the files they link to come first, so that a link decides the role of a shared file.
+  const remaining = [...(governed?.scoped || [])].sort(([a], [b]) => compare(a, b));
   const visited = new Set<string>();
   let totalBytes = 0;
   let dependencyCount = 0;
-  while (queue.size) {
-    const [path, role] = queue.entries().next().value!;
+  while (queue.size || remaining.length) {
+    const [path, role] = queue.entries().next().value ?? remaining.shift()!;
     queue.delete(path);
     if (visited.has(path)) continue;
     visited.add(path);
@@ -464,7 +470,7 @@ export async function inventoryRepositoryPackage(input: RepositoryPackageInvento
       targets.add(target);
       edges.set(path, targets);
       if (generated(target)) { exclude(path, 'generated_dependency'); continue; }
-      if (!visited.has(target) && !queue.has(target)) queue.set(target, approved.has(target) ? 'approved_output' : 'dependency');
+      if (!visited.has(target) && !queue.has(target)) queue.set(target, linkedRole(target));
     }
   }
   const skills: RepositoryPackageManifest['skills'] = [];

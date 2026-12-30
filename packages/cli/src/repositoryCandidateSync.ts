@@ -29,7 +29,7 @@ export type RepositoryCandidateReceipt = {
   snapshotHash: string;
   state: RepositoryCandidateState;
   releaseId: string | null;
-  /** The server's reason for `blocked`, on the poll that first reports it. */
+  /** The server's reason for `blocked`. An answer from the local outbox does not have it. */
   errorCode?: string;
 };
 
@@ -568,12 +568,14 @@ export async function pollRepositoryCandidate(input: {
   transport: Pick<RepositoryCandidateTransport, 'signedGet'>;
   outboxRoot: string;
   scope: RepositoryCandidateScope;
+  /** Ask the server again about a refusal that is already stored, because the caller has no reason for it. */
+  refusalReasonMissing?: boolean;
 }): Promise<RepositoryCandidateReceipt | null> {
   const scope = checkedScope(input.scope);
   const path = outboxPath(input.outboxRoot, scope);
   const pending = await readOutbox(path, scope);
   if (!pending || pending.state === 'pending_upload' || pending.state === 'fenced') return null;
-  if (pending.state === 'published' || pending.state === 'blocked') {
+  if (pending.state === 'published' || pending.state === 'blocked' && !input.refusalReasonMissing) {
     requireFact(pending.state !== 'published' || pending.releaseId !== pending.restoration?.priorReleaseId,
       'Repository restoration cannot reuse the archived release identity.');
     return { candidateId: pending.candidateId!, operationId: pending.operationId, snapshotHash: pending.snapshotHash,

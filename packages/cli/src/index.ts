@@ -10835,6 +10835,7 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
       }
     }
   } catch { repositorySourceBaselineAvailable = false; }
+  let nextRefusalReasonAt = 0;
   let nextRepositorySourceScanAt = 0;
   let repositorySourceCandidates = 0;
   let repositorySourceFailures = 0;
@@ -11011,7 +11012,12 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
       if (canonicalWorkspace.accessMode !== 'knowledge_only' && !sourceScanFlight
         && canonicalWorkspace.repositoryBindingId && canonicalWorkspace.repositoryAgentId) {
         try {
-          const current = await pollRepositoryCandidate({ transport: fabric,
+          // Setup and older versions can leave a refusal without its reason. It is asked for at most once a minute.
+          const held = canonicalWorkspace.repositoryPackage;
+          const refusalReasonMissing = held?.state === 'blocked' && held.candidateRefusal?.candidateId !== held.candidateId
+            && performance.now() >= nextRefusalReasonAt;
+          if (refusalReasonMissing) nextRefusalReasonAt = performance.now() + 60_000;
+          const current = await pollRepositoryCandidate({ transport: fabric, refusalReasonMissing,
             outboxRoot: resolve(dharmaHome(), 'relay', 'repository-candidates'),
             scope: { organizationId: canonicalWorkspace.organizationId, workspaceId: canonicalWorkspace.workspaceId,
               repositoryBindingId: canonicalWorkspace.repositoryBindingId,
