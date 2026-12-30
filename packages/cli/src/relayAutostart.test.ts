@@ -1448,7 +1448,7 @@ test('a supervised update changes only the version in the startup receipt, witho
       assert.deepEqual(calls, [], 'the service manager would end the updater itself');
 
       const file = platform === 'win32' ? join(options.home, 'relay', 'autostart.ps1')
-        : join(root, '.config', 'systemd', 'user', 'dharma-agent-fabric-relay.service');
+        : join(root, '.config', 'systemd', 'user', 'dharma-agent-fabric.service');
       await writeFile(file, 'changed by someone else');
       await assert.rejects(startup.recordRelayAutostartVersion(options, '0.2.266'), /autostart_conflict/);
       assert.equal(JSON.parse(await readFile(receiptPath, 'utf8')).version, '0.2.265');
