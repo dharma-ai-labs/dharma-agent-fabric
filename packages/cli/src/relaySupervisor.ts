@@ -1,6 +1,7 @@
 import type { ChildProcess } from 'node:child_process';
 import { watchOwnedChild } from './ownedChildLifecycle.js';
 import type { RelayChildExit } from './relayChildFailure.js';
+import { RELAY_UPDATE_READY_EXIT } from './relayHost.js';
 
 export function relayRestartDelayMs(consecutiveShortRuns: number): number {
   return Math.min(30_000, 1_000 * 2 ** Math.min(Math.max(0, consecutiveShortRuns - 1), 5));
@@ -59,6 +60,7 @@ export async function superviseRelay(input: {
       child.removeListener('error', stop);
     }
     if (input.signal.aborted) break;
+    if (child.exitCode === RELAY_UPDATE_READY_EXIT) return { restarts, updateReady: true };
 
     // A diagnostic write must never stop the restart loop.
     try {
