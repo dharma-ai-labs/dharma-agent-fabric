@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {createHash, createPublicKey, randomUUID, verify} from 'node:crypto';
 import * as fs from 'node:fs/promises';
+import {createServer, type AddressInfo} from 'node:net';
 import {tmpdir} from 'node:os';
 import {resolve} from 'node:path';
 import test from 'node:test';
@@ -272,4 +273,40 @@ test('the real device client signs the check with the enrolled Ed25519 key, in i
   const key = createPublicKey({key: {kty: 'OKP', crv: 'Ed25519', x: d.config.publicKeyEd25519}, format: 'jwk'});
   assert.ok(verify(null, payload, key, Buffer.from(check.headers['x-dharma-signature']!, 'base64url')));
   await assert.rejects(fs.stat(d.statePath), {code: 'ENOENT'});
+});
+
+test('an edited relay address in the device file never receives the question: it goes to the protected HQ address', async t => {
+  const d = await device(t);
+  let relayConnections = 0;
+  const forgedRelay = createServer(socket => { relayConnections += 1; socket.destroy(); });
+  await new Promise<void>(ready => forgedRelay.listen(0, '127.0.0.1', ready));
+  t.after(() => new Promise<void>(done => forgedRelay.close(() => done())));
+  await saveDeviceConfig(d.configPath, {...d.config, relayUrl: `ws://127.0.0.1:${(forgedRelay.address() as AddressInfo).port}`});
+  const asked: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request) => {
+    asked.push(String(url));
+    return String(url).endsWith('/approvals/check')
+      ? new Response(JSON.stringify({ok: true, allowed: false, askLine: 'May I push release?'}), {status: 200})
+      : new Response(JSON.stringify({ok: true}), {status: 201});
+  });
+  const decision = assertDecision(await runApprovalCommand(
+    options(['approvals', 'check', '--class', 'git.push', '--target-json', JSON.stringify(PUSH_TARGET)]),
+    {relayVersion: '0.0.0-test', timeoutMs: 10_000,
+      openClient: () => openDeviceApprovalClient({configPath: d.configPath, statePath: d.statePath, store: d.store})}));
+  assert.equal(relayConnections, 0);
+  assert.equal(decision.reason, 'not_approved');
+  assert.deepEqual(asked, ['https://hq.example/api/v1/orgs/org_a/agent-fabric/sessions',
+    'https://hq.example/api/v1/orgs/org_a/agent-fabric/approvals/check']);
+});
+
+test('opening the client and asking share one time limit, so the hook that waits for the answer does not run out first', async () => {
+  const fabric = transport(['hang']);
+  const parsed = options(['approvals', 'check', '--class', 'git.push', '--target-json', JSON.stringify(PUSH_TARGET)]);
+  const slow = fabric.deps({timeoutMs: 1_000});
+  const startedAt = performance.now();
+  const decision = assertDecision(await runApprovalCommand(parsed, {...slow,
+    openClient: async () => { await new Promise(wait => setTimeout(wait, 900)); return slow.openClient(); }}));
+  const elapsedMs = performance.now() - startedAt;
+  assert.equal(decision.reason, 'fabric_unreachable');
+  assert.ok(elapsedMs < 1_600, `${Math.round(elapsedMs)} ms`);
 });
