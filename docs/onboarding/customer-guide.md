@@ -151,6 +151,14 @@ dharma --version
 
 The dashboard shows this install command only after the exact version is available from npm and its signed GitHub Release. A **CLI release gate pending** notice means the operator proof may use a reviewed source checkout, but the customer installation path is not yet released and onboarding must not be described as GA.
 
+### What a connected computer keeps and sends
+
+The CLI starts a relay that keeps running in the background, and after portal setup the relay starts again each time you sign in to the computer. The relay updates itself: about once an hour it asks Dharma for a newer release, installs it only when Dharma's signature and the npm package hash match, and goes back to the previous version if the new one does not start. To stop and remove it, run `dharma relay autostart disable`, `dharma relay stop` and `npm uninstall --global @dharma-ai-labs/agent-fabric`. This leaves the `.dharma` folder in each connected repository, Dharma's local data in `~/.dharma` and npm's cached copies on the computer, and the device stays enrolled until it is revoked.
+
+At enrollment the CLI sends a device name (by default your operating-system user name followed by "device", unless you pass `--device-name`), the operating-system platform and the device's public key. Registering a workspace sends its folder name, default branch, a hashed remote and route, and the provider capabilities it detects. An enrolled device's relay opens outbound connections only. By default it uploads metadata-only trajectory capsules: IDs, provider name, a pseudonymous session ID, event kinds, times, sizes, local analysis counts, hashes and a redaction receipt. It also sends task events and results, evidence responses and skill metadata to Dharma's platform or the configured relay. When a task runs locally, its instructions and supplied context go to the provider client you installed (for example Codex or Claude Code), which uses its own sign-in and network.
+
+If an organization admin enables content disclosure, the relay uploads content-bearing capsules, which can include the provider's own transcript records, automatically, with no confirmation per capsule. The admin sets a retention of 1 to 365 days, and uploads are capped at 1 MiB per capsule and 1 GiB per day. Excluded paths (`.env*`, `.git`, keys, `node_modules`, build output) are removed and secret-like values are rejected. If an owner approves the organization source policy, each repository a member later connects is published as validated snapshots automatically, with no default expiry and a cap of 50,000,000 bytes a day. From repository snapshots, secret-bearing paths, files over 256 KiB and snapshots over 4 MiB are always excluded.
+
 Copy the organization-specific login command from the dashboard:
 
 ```bash

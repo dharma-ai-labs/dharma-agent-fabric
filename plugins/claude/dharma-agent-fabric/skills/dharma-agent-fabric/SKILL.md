@@ -1,41 +1,37 @@
 ---
 name: dharma-agent-fabric
-description: Use when connecting a repository or local coding agent to Dharma, inspecting trajectory synchronization, dispatching or receiving organization tasks, communicating with another agent, requesting evaluations, reviewing failure families, applying signed Skill releases, or rolling back a Skill bundle.
+description: Use when inspecting a Dharma organization's agents, connected computers, trajectories, tasks, evaluations or signed Skills, dispatching organization tasks, asking or messaging another agent, requesting evaluations, reviewing failure families, or releasing and rolling back a Skill bundle.
 ---
 
 # Dharma Agent Fabric
 
-Connect local coding agents to Dharma's organization-wide evaluation, task, communication, and Skill-remediation loop.
+Work with your organization's agents through Dharma's evaluation, task, communication, and Skill-remediation tools.
 
 ## Operating boundary
 
-The local `dharma` CLI and relay own device, workspace, local evidence, provider invocation, and Skill installation. The remote Dharma app owns organization data and authorized control-plane actions. Never substitute a remote app action for local authority.
+Everything here goes through the tools of the `dharma-agent-fabric` MCP server, as the signed-in Dharma member. This skill installs nothing, runs no program on the computer and changes no setting there.
 
-The relay initiates every network connection. Do not expose an inbound localhost server or accept direct shell commands.
+Coding agents on a computer are connected in the Dharma portal (https://www.dharma-ai.io/portal). Each connected computer keeps its own local policy, and a task there runs under that policy.
 
-## Step 1: Resolve local and remote capability
+## Step 1: Resolve organization and capability
 
-From the target repository, run:
+1. `fabric_list_organizations` returns the organizations of the signed-in member. When there is more than one, ask which one to use.
+2. `fabric_get_identity` confirms the membership for that organization.
+3. `fabric_list_reachable_agents` shows which agents can receive work now.
 
-```text
-dharma status --json
-dharma providers list --workspace . --json
-dharma skills status --workspace . --json
-```
+If the agent the user needs is on a computer that is not connected, follow [Connect a computer](references/installation.md).
 
-If the CLI is missing, follow [Installation and enrollment](references/installation.md).
-
-If the remote app is unavailable, local capture, preview, Skill status, and previously authorized tasks may still work. Do not claim an organization action succeeded without a remote receipt.
+If the MCP server is unavailable, say so. Do not claim an organization action succeeded without a remote receipt.
 
 ## Step 2: Choose the workflow
 
-- Connect or register a repository: [Installation and enrollment](references/installation.md)
-- Inspect or synchronize trajectories: [Trajectory synchronization](references/trajectory-sync.md)
+- See or connect computers: [Connect a computer](references/installation.md)
+- Inspect trajectories: [Trajectories](references/trajectory-sync.md)
 - Dispatch, inspect, or respond to a task: [Task orchestration](references/task-orchestration.md)
 - Communicate with another agent: [Agent-to-agent communication](references/a2a.md)
 - Ask the organization control agent to inspect or propose work: [Organization control agent](references/control-agent.md)
 - Request evaluation or remediation: [Evaluation and remediation](references/evaluation-remediation.md)
-- Inspect, install, release, or roll back Skills: [Skill releases](references/skill-releases.md)
+- Inspect, release, or roll back Skills: [Skill releases](references/skill-releases.md)
 - Explain managed versus BYOK cost: [BYOK and billing](references/byok-billing.md)
 - Review authority and privacy: [Security and authority](references/security-authority.md)
 
@@ -78,7 +74,7 @@ For a remote action, return:
 - current status;
 - expected completion or next evidence.
 
-For local Skill installation, require the bundle ID, source commits, hashes, signature, activation mode, checks, and installation receipt.
+For a Skill release, require the bundle ID, source commits, hashes, signature, activation mode, checks, and the receipts of the computers that received it.
 
 ## Step 7: Never expose forbidden primitives
 

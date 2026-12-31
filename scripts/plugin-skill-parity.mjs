@@ -8,6 +8,11 @@ import { parse } from 'yaml';
 export const commonFiles = Object.freeze(['SKILL.md', ...['a2a', 'byok-billing', 'control-agent',
   'evaluation-remediation', 'installation', 'security-authority', 'skill-releases',
   'task-orchestration', 'trajectory-sync'].map(name => `references/${name}.md`)]);
+// Anthropic's directory allows no installs, and the Codex versions of these files run the Dharma CLI.
+const claudeOwnFiles = Object.freeze(['SKILL.md', ...['control-agent', 'installation', 'skill-releases',
+  'trajectory-sync'].map(name => `references/${name}.md`)]);
+const sharedFiles = Object.freeze(commonFiles.filter(path => !claudeOwnFiles.includes(path)));
+const onlyShared = files => Object.fromEntries(sharedFiles.map(path => [path, files[path]]));
 const routes = [
   { name: 'codex', common: 'plugins/dharma-agent-fabric/skills/dharma-agent-fabric', manifest: 'plugins/dharma-agent-fabric/.codex-plugin/plugin.json' },
   { name: 'claude', common: 'plugins/claude/dharma-agent-fabric/skills/dharma-agent-fabric', manifest: 'plugins/claude/dharma-agent-fabric/.claude-plugin/plugin.json' },
@@ -122,11 +127,11 @@ export function verifyPluginSkills(root, baseline) {
   const raw = routes.map(route => tree(root, route.common));
   const contents = raw.map(normalized);
   for (const files of contents) checkReferences(files);
-  if (contentHash(contents[0]) !== contentHash(contents[1])) fail('parity_mismatch');
-  const operational = metadata(contents[0]['SKILL.md']);
+  if (contentHash(onlyShared(contents[0])) !== contentHash(onlyShared(contents[1]))) fail('parity_mismatch');
+  const operational = contents.map(files => metadata(files['SKILL.md']));
   const setup = metadata(text(read(root, setupPath)));
-  if (operational.name !== 'dharma-agent-fabric' || setup.name !== 'dharma-agent-fabric-setup'
-    || operational.description.trim() === setup.description.trim()) fail('metadata_invalid');
+  if (setup.name !== 'dharma-agent-fabric-setup' || operational.some(skill => skill.name !== 'dharma-agent-fabric'
+    || skill.description.trim() === setup.description.trim())) fail('metadata_invalid');
   const reports = routes.map((route, index) => {
     const currentVersion = json(read(root, route.manifest)).version;
     version(currentVersion);
@@ -141,7 +146,7 @@ export function verifyPluginSkills(root, baseline) {
   const entries = json(read(root, marketplacePath)).plugins;
   if (!Array.isArray(entries) || entries.filter(item => item.name === 'dharma-agent-fabric').length !== 1
     || entries.find(item => item.name === 'dharma-agent-fabric').version !== reports[1].version) fail('marketplace_version_mismatch');
-  return { ok: true, fileCount: commonFiles.length, rawByteParity: commonFiles.every(path => raw[0][path].equals(raw[1][path])), routes: reports };
+  return { ok: true, fileCount: commonFiles.length, rawByteParity: sharedFiles.every(path => raw[0][path].equals(raw[1][path])), routes: reports };
 }
 
 export function generatePluginSkills(root, { dryRun = false } = {}) {
@@ -149,7 +154,7 @@ export function generatePluginSkills(root, { dryRun = false } = {}) {
   const source = normalized(tree(root, routes[0].common));
   checkReferences(source);
   const target = tree(root, routes[1].common, true);
-  const plan = commonFiles.filter(path => !target[path]?.equals(Buffer.from(source[path], 'utf8')));
+  const plan = sharedFiles.filter(path => !target[path]?.equals(Buffer.from(source[path], 'utf8')));
   const writes = plan.map(path => ({ path: `${routes[1].common}/${path}`,
     beforeSha256: target[path] ? digest(target[path]) : null, afterSha256: digest(source[path]) }));
   for (const path of dryRun ? [] : plan) {

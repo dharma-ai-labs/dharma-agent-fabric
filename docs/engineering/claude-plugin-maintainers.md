@@ -26,22 +26,34 @@ Anthropic's directory reads the listing from the plugin's `.claude-plugin/plugin
 `npm run plugin:claude:listing:check` enforces these rules. Each release that
 changes the listing raises `version` in `plugin.json` and in the marketplace entry.
 
+## No installs
+
+Anthropic's directory refused 1.0.10, 1.0.11 and 1.0.12 with "Needs a person's approval". A listed
+plugin may not install software, have Claude or the user install another plugin, or make a lasting
+change to the computer. The Claude plugin therefore works only through its MCP server. No file in
+it names a package manager, the install of another plugin or a `dharma` command. The README keeps
+the one line that installs this plugin itself, because `claude plugin validate` asks for it. Computers are connected
+in the Dharma portal, and the customer guide describes what a connected computer keeps and sends.
+
 ## Source parity
 
 The authored operational skill is `plugins/dharma-agent-fabric/skills/dharma-agent-fabric`.
-`npm run plugin:skills:generate` renders its ten enumerated files into the Claude plugin;
-it does not install anything. The setup skill remains a separate, unchanged tree.
+`npm run plugin:skills:generate` renders five shared reference files into the Claude plugin
+(`a2a`, `byok-billing`, `evaluation-remediation`, `security-authority`, `task-orchestration`);
+it does not install anything. `SKILL.md` and the references `control-agent`, `installation`,
+`skill-releases` and `trajectory-sync` are the Claude plugin's own text, because the Codex
+versions run the Dharma CLI (see [No installs](#no-installs)). The setup skill remains a separate, unchanged tree.
 `npm run plugin:skills:generate -- --dry-run` reports the exact proposed paths and
 before/after hashes without creating directories or overwriting files.
 `npm run plugin:skills:check` checks the complete file set, inline local reference
-paths, LF-normalized SHA256 parity and independent route-version increments
+paths, LF-normalized SHA256 parity of the shared files and independent route-version increments
 against the Git baseline. Raw-byte equality is reported separately. Only these
 twenty common-file paths receive the LF Git policy.
 Manual publication checks require a nonzero immutable `GITHUB_SHA` matching the
 checkout; this validates that selected payload, not its change since a prior release.
 PR and push checks retain their separate base/before content-version comparison.
 
-This source candidate is Claude/Grok `1.0.12`; Codex is `0.1.3`. A later change
+This source candidate is Claude/Grok `1.0.13`; Codex is `0.1.3`. A later change
 to shared content requires each affected route's own version increment, not
 synchronized version numbers. A source change does not alter a previously
 reviewed or submitted bundle. Publisher review, strict client validation,

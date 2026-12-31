@@ -1,25 +1,18 @@
-# Trajectory Synchronization
+# Trajectories
 
-## Inspect local coverage
+A trajectory is the recorded work of an agent on a connected computer. This plugin records nothing and uploads no sessions. It reads what the connected computers have already sent under the organization's policy.
 
-```text
-dharma evidence sources --workspace . --provider <provider> --json
-dharma evidence preview --workspace . --latest --json
-```
+## Inspect
 
-## Synchronize
+- `fabric_list_trajectories` lists the recorded sessions of the organization.
+- `fabric_get_trajectory_evidence` reads the evidence that is stored for one of them.
 
-```text
-dharma evidence sync --workspace . --provider <provider> --json
-```
+Report:
 
-The relay keeps raw evidence locally and uploads a filtered, reduced full-session capsule according to policy. Report:
-
-- admitted and excluded sessions;
-- coverage state;
+- coverage state and missing provider fields;
 - redaction classes and counts;
-- uploaded and locally retained bytes;
-- missing provider fields;
 - trajectory and capsule IDs.
 
-An additional server evidence request must name a purpose, byte cap, retention class, exact references, expiry, and authority. The relay re-filters the content and records a disclosure receipt.
+## Request more evidence
+
+`fabric_request_trajectory_evidence` asks the source computer for selected parts of a recorded session. Get the user's confirmation first. The request must name a purpose, byte cap, retention class, exact references, expiry, and authority. The computer filters the content again under its own policy and records a disclosure receipt.
