@@ -8,7 +8,8 @@ The app authenticates the user to Dharma and exposes organization-level intent t
 
 - Clerk OAuth with dynamic client registration.
 - Active Dharma organization membership enforcement on every invocation.
-- Tool-level Zod input contracts. Every tool requires an explicit
+- Tool-level Zod input contracts. Every tool except
+  `fabric_list_organizations` and `fabric_get_cli_guide` requires an explicit
   `organizationId`.
 - Idempotency for every mutation.
 - Explicit confirmation (`confirmed: true`) for sensitive evidence and every
@@ -20,8 +21,8 @@ The app authenticates the user to Dharma and exposes organization-level intent t
 
 ## Tool surface
 
-The hosted server registers 65 tools. Every authenticated client other than
-ChatGPT sees all 65; a ChatGPT connection sees only the 17-tool ChatGPT profile
+The hosted server registers 70 tools. Every authenticated client other than
+ChatGPT sees all 70; a ChatGPT connection sees only the 22-tool ChatGPT profile
 described below. `live-mcp-tools.snapshot.json` records them exactly as the server
 registers them: names, titles, descriptions, annotations, confirmation and
 required inputs. `mcp-tool-catalog.json` adds the backend scope, admin-only flag,
@@ -30,6 +31,8 @@ declares only the ChatGPT profile described below.
 
 | Group | Tools | Who |
 | --- | --- | --- |
+| Find an agent and ask it | `fabric_list_organizations`, `fabric_list_reachable_agents`, `fabric_ask_agent`, `fabric_get_task` | members (asking: run scope) |
+| Steps for what only the CLI can do | `fabric_get_cli_guide` | members |
 | Identity, devices, agents, workspaces, instructions | 6 reads | members (`fabric_list_workspaces`: admins) |
 | Agent and endpoint setup | `fabric_create_agent`, `fabric_bind_local_endpoint`, `fabric_bind_runtime_endpoint` | members with run scope |
 | Trajectories and evidence | 2 reads, `fabric_request_trajectory_evidence` | members |
@@ -46,7 +49,9 @@ What the server does not expose:
   (`fabric_dispatch_task` hands a bounded task to the device's coding agent,
   which may run shell commands inside its own sandbox under the device's local
   policy);
-- free-form agent chat outside a task or control-agent session;
+- free-form agent chat outside a task or control-agent session
+  (`fabric_ask_agent` sends one question as one signed task with no write
+  paths, no registered commands and no network);
 - a generic merge: `fabric_remediation_merge_pr` merges only the exact approved
   remediation pull request, for an organization admin, without bypassing a
   failed check;
@@ -64,8 +69,8 @@ hash, or rejects it with `fabric_control_reject_proposal`.
 ## ChatGPT tool profile
 
 `AGENTS.md` sets the security default "No direct merge or deployment
-authority". The ChatGPT app therefore declares a 17-tool profile, marked with
-`chatgptProfile: true` in the catalog: 16 reads and `fabric_dispatch_task`.
+authority". The ChatGPT app therefore declares a 22-tool profile, marked with
+`chatgptProfile: true` in the catalog: 20 reads, `fabric_ask_agent` and `fabric_dispatch_task`.
 It leaves out the remediation lifecycle (including `fabric_remediation_merge_pr`),
 skill release and every rollout tool (including `fabric_rollout_rollback`),
 learning-policy administration, endpoint binding, evidence-request writes and
@@ -94,6 +99,13 @@ justifications for `fabric_dispatch_task` and
 `fabric_control_agent_list_sessions` are the server's descriptions of those
 tools, word for word.
 
+Since platform #2435 the server also serves ChatGPT
+`fabric_list_organizations`, `fabric_get_cli_guide`,
+`fabric_list_reachable_agents`, `fabric_ask_agent` and `fabric_get_task`.
+OpenAI takes tool changes from its scan of the live server, without a new
+plugin package; a new tool stays unavailable in ChatGPT until the scan's
+checks pass.
+
 Release 1.0.5 of the plugin package: send_message, create_session and
 list_events are no longer in the ChatGPT app; every model-callable operation in
 this app is a declared tool with its own description, schema and annotations.
@@ -106,10 +118,10 @@ The filter is live in production since platform #1909 (merge commit
 `724df4d7`, 2026-11-08). For a ChatGPT OAuth client, `tools/list` returns only
 the profile tools and a call to any other tool is refused; if the server
 cannot tell which client it is serving, it returns an error rather than the
-full list. Other clients still see all 65 tools. The filter is a platform
-change and is not part of this package. The 17-tool profile comes from
+full list. Other clients still see all 70 tools. The filter is a platform
+change and is not part of this package. The earlier 17-tool profile came from
 platform #2211 (merge commit `1d8295b9`), deployed to production on
-2026-12-08, which removes the three control-agent conversation tools from the
+2026-12-08, which removed the three control-agent conversation tools from the
 server's ChatGPT profile. On Dec 8 the server refused
 `fabric_control_agent_list_events` on the ChatGPT-profile path, and after the
 app's "Refresh tools", ChatGPT web listed exactly the 17 tools (16 read, 1
@@ -206,14 +218,14 @@ former TC-6 is now TC-5.
   confirmation flag, and the other four boundaries are not supplied. So the
   verifier exits 1, the verdict must be `unknown`, and the capture passes only
   when `manifestErrors` is empty, the `server` boundary's `missingTools` and
-  `extraTools` are both empty (all 65 tools), its reasons are only
+  `extraTools` are both empty (all 70 tools), its reasons are only
   `confirmation_evidence_missing` and `schema_reference_missing` or
   `schema_unsupported` (the hosted server labels its schemas JSON Schema
   draft-07), so there is no `annotation_mismatch`, and each other boundary is
   `unknown` with the single reason `not_supplied`. Do not add confirmation
   values, or source, host, submitted or released snapshots, that nobody
   observed. ChatGPT developer mode never shows the raw `tools/list`, so the
-  ChatGPT side is checked there: the connector lists exactly the 17 tools
+  ChatGPT side is checked there: the connector lists exactly the 22 tools
   marked `chatgptProfile: true` in `mcp-tool-catalog.json`, and when asked to
   call a tool outside the profile, ChatGPT does not offer the tool and the
   conversation shows no `tools/call` to it (`REVIEWER_SEED_PLAN.md`,
@@ -225,12 +237,12 @@ former TC-6 is now TC-5.
   `--profile chatgpt` is only for a capture that really came through a
   ChatGPT-registered OAuth client (one registered dynamically with every
   redirect URI on `https://chatgpt.com`); the usual operator cannot make one.
-  Such a capture is checked against the 17-tool profile by replacing the last
+  Such a capture is checked against the 22-tool profile by replacing the last
   command with
   `node scripts/verify-mcp-catalog.mjs --snapshot-manifest manifest.json --profile chatgpt`,
   against the same criterion. Refresh `live-mcp-tools.snapshot.json` only when
   a non-ChatGPT capture fails this criterion with `missing_tools`,
-  `extra_tools` or `annotation_mismatch`. Never refresh the 65-tool snapshot
+  `extra_tools` or `annotation_mismatch`. Never refresh the 70-tool snapshot
   from a ChatGPT-client capture.
 - Test cases and their seed are described in `REVIEWER_GUIDE.md` and
   `REVIEWER_SEED_PLAN.md`.

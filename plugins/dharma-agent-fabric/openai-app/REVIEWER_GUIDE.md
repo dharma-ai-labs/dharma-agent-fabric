@@ -14,7 +14,7 @@ private review channel. They are never committed to this repository.
 
 ## Before you start
 
-- Every tool needs the organization ID, so every test prompt names it. The
+- Every submitted tool needs the organization ID, so every test prompt names it. The
   server never guesses an organization.
 - Each of the five positive cases (TC-1 to TC-5) is one user turn that calls
   one read-only tool. The three negative cases expect no Dharma tool call. No
@@ -41,21 +41,23 @@ private review channel. They are never committed to this repository.
 - The seed already contains everything a first call would otherwise create,
   including the organization control agent. No submitted case writes, so the
   submitted cases give the same results in any order among themselves. The
-  app's one write tool, `fabric_dispatch_task`, called before them does not
-  change their results either: the seed device's relay is stopped, so a
+  app's two write tools, `fabric_ask_agent` and `fabric_dispatch_task`, called
+  before them do not change their results either: the server refuses a question
+  to a computer that has been silent for over an hour, and the seed device's relay is stopped, so a
   dispatched task stays `offered` and adds no trajectory or conversation, and
   TC-3 allows rows newer than T5 in any case. Fields not
   named in an expected output (timestamps, correlation IDs) can differ between
   runs.
-- Every operation the model can call in this app is one of the 17 declared
+- Every operation the model can call in this app is one of the 22 declared
   tools, each with its own description, input schema and annotations. The
   control-agent conversation tools (create a conversation, send a message,
   read its events) are not in the ChatGPT app: control-agent conversations are
   created and messaged in the Dharma portal or the Agent Fabric CLI, and
   ChatGPT only lists them with `fabric_control_agent_list_sessions`. On
   Dec 8, after the app's "Refresh tools", the app's tool list in ChatGPT web
-  showed exactly these 17 tools (16 read, 1 write) and no longer listed the
-  three conversation tools.
+  showed exactly the 17 tools of that time (16 read, 1 write) and no longer
+  listed the three conversation tools. The five tools for asking another agent
+  were added later (platform #2435).
 - Each expected output first says what the answer shows. Fields that only
   the tool result carries come after "The tool result also carries"; the
   answer may or may not print them. This split comes from earlier runs, not
@@ -80,8 +82,9 @@ private review channel. They are never committed to this repository.
 
 1. Run the five submitted cases and the three negative cases on ChatGPT web,
    then on ChatGPT mobile. Their order among themselves does not matter.
-2. Call the declared write tool (`fabric_dispatch_task`) only after both the
-   web and the mobile runs are complete. This keeps the seed clean, not the
+2. Call the declared write tools (`fabric_ask_agent` and
+   `fabric_dispatch_task`) only after both the web and the mobile runs are
+   complete. This keeps the seed clean, not the
    results: a dispatched task stays `offered` because the seed device's relay
    is stopped, and no submitted case lists tasks.
 3. Before the next review round, Dharma rebuilds the seed if any write ran
@@ -185,8 +188,8 @@ you do not need to call them in the reviewer organization.
 
 ## Guided checks (not submitted)
 
-This check writes, so ChatGPT asks for its own approval before the call and
-the outcome depends on that second turn. A Dharma operator shows it on request
+These checks write, so ChatGPT asks for its own approval before the call and
+the outcome depends on that second turn. A Dharma operator shows them on request
 in a separate guided-check organization, built as its own seed build with its
 own IDs, never in the reviewer organization.
 
@@ -204,6 +207,12 @@ own IDs, never in the reviewer organization.
   in the workspace's local command policy, whose revision
   `fabric_list_workspaces` shows; the device refuses any other ID before the
   agent starts.
+
+- **A question to another agent.** `fabric_ask_agent` with `confirmed` true to
+  an endpoint that `fabric_list_reachable_agents` lists, then
+  `fabric_get_task` with the returned task ID. It needs a connected computer
+  with a running relay, so it works only in the guided-check organization while
+  its device is on. The answer is the agent's own text; no file changes.
 
 The organization control agent (creating a conversation, sending it a message
 and reading its events) is used in the Dharma portal or the Agent Fabric CLI.
