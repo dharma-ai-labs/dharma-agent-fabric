@@ -4,14 +4,13 @@
 
 The task runner checks the signed task after signature verification and receipt lookup.
 A completed delivery still returns its receipt. A rejected new task starts no provider or worktree.
-The check is mandatory for handoffs with `stateEnvelope.known_state.direction` or `origin`.
-To cover every task in a workspace, provision the private directory below before accepting tasks.
-Without that directory, legacy tasks without those fields use their previous checks.
+The check covers every task in a workspace where the private directory below is set up.
+Without that directory, tasks use their previous checks, also handoffs with `stateEnvelope.known_state.direction` or `origin`.
 
 Only a trusted local operator can provision the directory. Keep it outside provider access.
 Use `intentDirectory(relayStateDirectory, task)`. This separates organizations and workspaces.
 Each directory has one active original request. Serialize changes when the active request changes.
-An existing directory with missing or invalid evidence blocks execution. Removing the directory disables coverage for unmarked tasks.
+An existing directory with missing or invalid evidence blocks execution. Removing the directory disables the check.
 Keep it in place during updates. Protect the directory and its parent against writes by providers.
 
 1. Save the original expression and original goal ID in [policy.json](../../schemas/intent-policy.schema.json).
@@ -21,13 +20,20 @@ Keep it in place during updates. Protect the directory and its parent against wr
 3. Compare meaning, mechanism, variable and outcome. Do not sign an unknown assessment.
    If all four are preserved, use refinement. Use extension for additions without a change.
    Both keep the original goal ID. If any field changed, use a new ID for divergence or substitution.
-   A directed handoff must carry the reviewed ID in `direction.goal`.
+   A handoff that states `direction.goal` must state the reviewed ID. The review also decides about a handoff with `origin` and no goal.
 4. Have the reviewer sign the decision with the contracts package's `signCanonicalObject`.
    Only substitution requires the owner to sign `{ approveSubstitution: decision }`.
    A budget approval alone cannot supply that signature. Otherwise use null for approval.
 5. Store the [review record](../../schemas/intent-review.schema.json) as `subject.slice(7) + '.json'` in that directory.
    Keep both files under 64 KiB. Retain the policy and review for audit. Never put private keys in the task.
+   Write each file under another name first, then rename it, so the relay never reads half a file.
    A new task or policy needs its own review. The original task expiry still applies.
+
+The relay tells the sender why it refuses a task: code `intent_review_required` with one of these reasons.
+
+- `review_missing`: there is no review of this task yet. The task stays open and the relay checks again until the task expires.
+- `review_invalid`: the review does not match the task, its goal or its signatures. The task fails. Send a new task.
+- `policy_invalid`: the directory or `policy.json` is not valid. The task fails. Correct the setup, then send a new task.
 
 The relay verifies signatures and consistency. It cannot verify a reviewer's judgment or identify a person from a key alone.
 For a separate branch it tells the provider to leave the original question open. The private review stays local.

@@ -38,6 +38,7 @@ import {
   FileActionExecutionJournal,
   FileTaskReceiptStore,
   providerInstructionsForTask,
+  IntentReviewRefusedError,
   REGISTERED_COMMANDS_REFUSED,
   detectRegisteredCommandSandbox,
   registeredCommandAdmission,
@@ -8520,6 +8521,15 @@ async function executeOneTask(
         },
       } : {}),
     });
+  } catch (error) {
+    if (!(error instanceof IntentReviewRefusedError)) throw error;
+    // A review binds the exact signed task, so it can only follow the task. Without one the task stays
+    // open: the server offers it again after this lease, until the task expires.
+    const waiting = error.reason === 'review_missing';
+    await fabric.postTaskEvent(task.taskId, waiting ? 'progress' : 'failed', {
+      phase: waiting ? 'waiting_for_intent_review' : 'preflight', code: error.code, reason: error.reason,
+    });
+    return { ok: false, taskId: task.taskId, code: error.code, reason: error.reason };
   } finally {
     clearInterval(heartbeat);
     await Promise.allSettled(heartbeats);

@@ -134,6 +134,7 @@ function fixture() {
     activeSkillAuthorization: async () => { calls.push('active-skill'); return activeSkill; },
     dharmaHome: () => '/fixture/home',
     FileTaskReceiptStore: class { constructor() { calls.push('receipt-store'); } },
+    IntentReviewRefusedError: Reflect.get(taskRunner, 'IntentReviewRefusedError'),
     executeTask: async () => {
       calls.push('execute-task');
       return { status: 'completed', branch: null, commandResults: [],
@@ -259,6 +260,25 @@ test('executor rejection after started releases both timers and the activation l
     'activation-lock-release', 'interval-clear:1']);
   assert.deepEqual(f.events.map(event => event.event), ['started']);
 });
+
+// The runner refuses a task whose workspace asks for a signed review. The sender must see why. A task
+// without its review stays open, so a review that arrives before the expiry still lets it run.
+for (const [reason, event, phase] of [['review_missing', 'progress', 'waiting_for_intent_review'],
+  ['review_invalid', 'failed', 'preflight'], ['policy_invalid', 'failed', 'preflight']] as const) {
+  test(`an intent refusal for ${reason} posts one ${event} event with its reason and keeps the relay running`, async () => {
+    const f = fixture();
+    const Refused = Reflect.get(taskRunner, 'IntentReviewRefusedError') as new (reason: string) => Error;
+    assert.equal(typeof Refused, 'function', 'task-runner exports IntentReviewRefusedError');
+    f.dependencies.executeTask = async () => { f.calls.push('execute-task'); throw new Refused(reason); };
+    const result = await (await taskCaller(f.dependencies))(f.fabric, 30);
+    assert.deepEqual({ ...result }, { ok: false, taskId: f.task.taskId, code: 'intent_review_required', reason });
+    assert.deepEqual(JSON.parse(JSON.stringify(f.events.slice(1))), [{ taskId: f.task.taskId, event,
+      payload: { phase, code: 'intent_review_required', reason } }]);
+    assert.deepEqual(f.calls.slice(-5), ['execute-task', `event:${event}`, 'interval-clear:2',
+      'activation-lock-release', 'interval-clear:1']);
+    assert.equal(f.intervalIds.size, 0);
+  });
+}
 
 async function assertCoordinationTimeout(f: ReturnType<typeof fixture>, isolateErrorRealm = false) {
   const failure = new Error('Timed out waiting for the workspace skill activation lock.');

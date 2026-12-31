@@ -67,26 +67,119 @@ function standInSpawn(command: string, argv: readonly string[], options: object)
 mock.method(childProcess, 'spawn', standInSpawn);
 syncBuiltinESMExports();
 
-test('wave interference cannot silently become a cue removal task', async (t) => {
-  const fixture = await requiredArtifactFixture(t, []);
-  const task = fixture.signed({
-    taskType: 'a2a_handoff',
+function handoff(fixture: Awaited<ReturnType<typeof requiredArtifactFixture>>, known_state: Record<string, unknown>) {
+  return fixture.signed({
+    taskId: randomUUID(), taskType: 'a2a_handoff',
     instructions: 'Remove the misleading mark and count correct answers.',
     source: { taskId: randomUUID(), endpointId: randomUUID() },
     stateEnvelope: {
       intent: 'Vary wave spacing and track losses and returns.',
-      evidence_used: ['root'], known_state: { direction: { goal: 'wave' } },
+      evidence_used: ['root'], known_state,
       unknown_or_missing_state: [], allowed_next_actions: ['inspect'], blocked_actions: ['publish'],
       decision_authority: 'root', tool_results: [],
     },
     evidenceReferences: [{ trajectoryId: randomUUID(), revision: 1, capsuleHash: 'sha256:' + 'a'.repeat(64) }],
   });
+}
+
+async function protectedWorkspace(fixture: Awaited<ReturnType<typeof requiredArtifactFixture>>) {
+  const reviewer = generateKeyPairSync('ed25519');
+  const owner = generateKeyPairSync('ed25519');
+  const directory = intentDirectory(fixture.input.relayStateDirectory, fixture.signed());
+  const policy: IntentPolicy = {
+    schema: 'dharma.intent-policy/v1', organizationId: 'org_test', workspaceId: 'workspace',
+    originalGoal: 'wave', expression: 'PRIVATE-ORIGINAL: track wave spacing.',
+    reviewerKey: reviewer.publicKey.export({ format: 'pem', type: 'spki' }).toString(),
+    ownerKey: owner.publicKey.export({ format: 'pem', type: 'spki' }).toString(),
+  };
+  await mkdir(directory, { recursive: true });
+  await writeFile(resolve(directory, 'policy.json'), JSON.stringify(policy));
+  const review = async (task: TaskEnvelope, changes: Partial<IntentDecision> = {}) => {
+    const subject = intentSubject(task, policy);
+    const decision: IntentDecision = {
+      schema: 'dharma.intent-review/v1', subject, interpretation: 'Track spacing.', goal: 'wave',
+      classification: 'refinement', reason: 'PRIVATE-REVIEW: nothing changed.',
+      comparison: { meaning: 'preserved', mechanism: 'preserved', variable: 'preserved', outcome: 'preserved' }, ...changes,
+    };
+    await writeFile(resolve(directory, subject.slice(7) + '.json'),
+      JSON.stringify({ decision, signature: signCanonicalObject(decision, reviewer.privateKey), approval: null }));
+  };
   let calls = 0;
-  await assert.rejects(executeTask({ ...fixture.input, task, providerExecutor: async () => {
+  const run = (task: TaskEnvelope) => executeTask({ ...fixture.input, task, providerExecutor: async () => {
     calls++;
     return fixture.providerResult;
-  } }), /Intent review required/);
-  assert.equal(calls, 0);
+  } });
+  return { directory, review, run, calls: () => calls };
+}
+
+const refusedFor = (reason: string) => (error: unknown) => {
+  assert.ok(error instanceof Error);
+  assert.match(error.message, /^Intent review required/);
+  assert.equal(Reflect.get(error, 'code'), 'intent_review_required');
+  assert.equal(Reflect.get(error, 'reason'), reason);
+  assert.doesNotMatch(error.message, /PRIVATE-|PUBLIC KEY|intent-[a-f0-9]/);
+  return true;
+};
+
+test('wave interference cannot silently become a cue removal task in a protected workspace', async (t) => {
+  const fixture = await requiredArtifactFixture(t, []);
+  const workspace = await protectedWorkspace(fixture);
+  await assert.rejects(workspace.run(handoff(fixture, { direction: { goal: 'wave' } })), /Intent review required/);
+  assert.equal(workspace.calls(), 0);
+});
+
+for (const [name, known] of Object.entries({
+  'a direction': { direction: { goal: 'wave' } }, 'an origin': { origin: 'root' },
+  'both fields': { direction: { goal: 'wave' }, origin: 'root' },
+})) {
+  test(`a handoff with ${name} runs as before in a workspace where no review is set up`, async (t) => {
+    const fixture = await requiredArtifactFixture(t, []);
+    let calls = 0;
+    const receipt = await executeTask({ ...fixture.input, task: handoff(fixture, known), providerExecutor: async () => {
+      calls++;
+      return fixture.providerResult;
+    } });
+    assert.equal(receipt.status, 'completed');
+    assert.equal(calls, 1);
+  });
+}
+
+test('the signed review decides about a handoff that has an origin but no goal', async (t) => {
+  const fixture = await requiredArtifactFixture(t, []);
+  const workspace = await protectedWorkspace(fixture);
+  for (const known of [{ origin: 'root' }, { origin: 'root', direction: {} }]) {
+    const task = handoff(fixture, known);
+    await assert.rejects(workspace.run(task), refusedFor('review_missing'));
+    await workspace.review(task);
+    assert.equal((await workspace.run(task)).status, 'completed');
+  }
+  assert.equal(workspace.calls(), 2);
+});
+
+test('a stated goal must still be the reviewed goal, also beside an origin', async (t) => {
+  const fixture = await requiredArtifactFixture(t, []);
+  const workspace = await protectedWorkspace(fixture);
+  for (const known of [{ direction: { goal: 'reader' }, origin: 'root' }, { direction: { goal: 'reader' } },
+    { direction: { goal: null }, origin: 'root' }, { direction: {} }]) {
+    const task = handoff(fixture, known);
+    await workspace.review(task);
+    await assert.rejects(workspace.run(task), refusedFor('review_invalid'));
+  }
+  assert.equal(workspace.calls(), 0);
+});
+
+test('a refusal says whether the review is missing, the review is invalid or the setup is invalid', async (t) => {
+  const fixture = await requiredArtifactFixture(t, []);
+  const workspace = await protectedWorkspace(fixture);
+  const task = fixture.signed();
+  await assert.rejects(workspace.run(task), refusedFor('review_missing'));
+  await workspace.review(task, { classification: 'extension' });
+  await assert.rejects(workspace.run(task), refusedFor('review_invalid'));
+  await writeFile(resolve(workspace.directory, 'policy.json'), '{');
+  await assert.rejects(workspace.run(task), refusedFor('policy_invalid'));
+  await rm(resolve(workspace.directory, 'policy.json'));
+  await assert.rejects(workspace.run(task), refusedFor('policy_invalid'));
+  assert.equal(workspace.calls(), 0);
 });
 
 test('an independent decision binds the original request, task and goal', async (t) => {

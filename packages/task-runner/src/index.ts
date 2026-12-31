@@ -1,5 +1,8 @@
 import { checkIntent } from './intentReview.js';
-export { intentDirectory, intentSubject, type IntentDecision, type IntentPolicy } from './intentReview.js';
+export {
+  intentDirectory, intentSubject, IntentReviewRefusedError,
+  type IntentDecision, type IntentPolicy, type IntentRefusalReason,
+} from './intentReview.js';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, type Dirent, type Stats } from 'node:fs';
