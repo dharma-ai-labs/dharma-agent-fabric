@@ -23,9 +23,9 @@ Grok is not a CLI provider ID. On Grok, use only the Connected OAuth MCP route:
 - Grok Bot or grok.com: a custom connector for `https://mcp.dharma-ai.io/mcp`, authenticated
   with the intended Dharma account.
 
-Fabric tools require an explicit `organizationId`; no tool enumerates memberships. Ask the
-user for the ID from their organization workspace at `https://www.dharma-ai.io/portal`, then
-confirm membership with `fabric_get_identity` for that ID. A Grok connection does not
+Most Fabric tools require an explicit `organizationId`. `fabric_list_organizations` returns the
+organizations of the signed-in member. When it returns more than one, ask the user which one to
+use, then confirm membership with `fabric_get_identity` for that ID. A Grok connection does not
 establish device enrollment, a relay or any CLI route row above.
 
 For the selected Linux named-Codex route, the official setup entry opens its

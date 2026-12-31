@@ -145,7 +145,7 @@ Prerequisites:
 Install the public CLI:
 
 ```bash
-npm install --global @dharma-ai-labs/agent-fabric
+npm install --global --save-exact @dharma-ai-labs/agent-fabric@0.2.267
 dharma --version
 ```
 

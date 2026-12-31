@@ -72,7 +72,7 @@ one permanent `agents/<slug>-<hash8>` branch in that control repository.
 Install and enroll the CLI, then select repositories explicitly:
 
 ```bash
-npm install --global @dharma-ai-labs/agent-fabric
+npm install --global --save-exact @dharma-ai-labs/agent-fabric@0.2.267
 dharma login \
   --portal-url https://www.dharma-ai.io \
   --organization-id <organization-id>
@@ -182,7 +182,7 @@ server uses standard MCP OAuth with dynamic client registration and PKCE, so no
 API key is needed. Validate changes with
 `claude plugin validate --profile directory --strict plugins/claude/dharma-agent-fabric`.
 
-Grok support is a preview, not GA. The same plugin (version 1.0.11) installs in the Grok CLI:
+Grok support is a preview, not GA. The same plugin (version 1.0.12) installs in the Grok CLI:
 
 ```bash
 grok plugin marketplace add dharma-ai-labs/dharma-agent-fabric
