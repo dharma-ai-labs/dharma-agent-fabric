@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import test from 'node:test';
 
@@ -10,7 +10,7 @@ const repository = resolve(import.meta.dirname, '..');
 const read = path => readFileSync(resolve(repository, path), 'utf8').replace(/\r\n/g, '\n');
 const json = path => JSON.parse(read(path));
 const PLUGIN = 'plugins/claude/dharma-agent-fabric';
-const VERSION = '1.0.11';
+const VERSION = '1.0.12';
 const MAINTAINER_GUIDE = 'docs/engineering/claude-plugin-maintainers.md';
 const manifest = () => json(`${PLUGIN}/.claude-plugin/plugin.json`);
 const entry = () => json('.claude-plugin/marketplace.json').plugins.find(item => item.name === 'dharma-agent-fabric');
@@ -19,10 +19,10 @@ const codex = () => json('plugins/dharma-agent-fabric/.codex-plugin/plugin.json'
 const readme = () => read(`${PLUGIN}/README.md`);
 const sections = text => Object.fromEntries(text.split(/^## /m).slice(1).map(part => [part.split('\n')[0], part]));
 
-test('the Claude listing is release 1.0.11 in plugin.json, the marketplace entry and the root README', () => {
+test('the Claude listing is release 1.0.12 in plugin.json, the marketplace entry and the root README', () => {
   assert.equal(manifest().version, VERSION);
   assert.equal(entry().version, VERSION);
-  assert.match(read('README.md'), /The same plugin \(version 1\.0\.11\) installs in the Grok CLI/);
+  assert.match(read('README.md'), /The same plugin \(version 1\.0\.12\) installs in the Grok CLI/);
 });
 
 test('display name and short description match the approved Codex and OpenAI listing', () => {
@@ -90,5 +90,56 @@ test('maintainer text lives in the maintainer guide, not in the listing', () => 
   const guide = read(MAINTAINER_GUIDE);
   assert.match(guide, /^## Source parity$/m);
   assert.match(guide, /npm run plugin:skills:check/);
-  assert.match(guide, /Claude\/Grok `1\.0\.11`; Codex is `0\.1\.2`/);
+  assert.match(guide, /Claude\/Grok `1\.0\.12`; Codex is `0\.1\.3`/);
+});
+
+// Anthropic's directory review of 1.0.10 and of the connector (December 2026) asked for these.
+const pluginFiles = (directory = PLUGIN) => readdirSync(resolve(repository, directory), { withFileTypes: true })
+  .flatMap(item => item.isDirectory() ? pluginFiles(`${directory}/${item.name}`) : [`${directory}/${item.name}`]);
+const served = () => json('plugins/dharma-agent-fabric/openai-app/live-mcp-tools.snapshot.json').tools;
+
+test('every mention of installing the CLI names one exact version', () => {
+  const versions = new Set();
+  for (const path of pluginFiles().filter(name => /\.(md|json)$/.test(name))) {
+    for (const [, version] of read(path).matchAll(/npm (?:install|exec|i)\b[^\n`]*@dharma-ai-labs\/agent-fabric(\S*)/g)) {
+      assert.match(version, /^@\d+\.\d+\.\d+(?:`|$)/, `${path} installs an unpinned CLI`);
+      versions.add(version.replace('`', ''));
+    }
+    assert.doesNotMatch(read(path), /agent-fabric@latest|\bnpx\b/, path);
+  }
+  assert.equal(versions.size, 1, [...versions].join(', '));
+});
+
+test('the README and the install guide say that the relay keeps running, updates itself, and how to remove it', () => {
+  for (const text of [sections(readme())['Data this plugin sends'],
+    read(`${PLUGIN}/skills/dharma-agent-fabric/references/installation.md`)]) {
+    assert.match(text, /keeps running in the background/);
+    assert.match(text, /starts again (each time|when) you sign in/);
+    assert.match(text, /updates itself/);
+    for (const command of ['dharma relay stop', 'dharma relay autostart disable', 'npm uninstall --global @dharma-ai-labs/agent-fabric']) {
+      assert.ok(text.includes(command), `missing: ${command}`);
+    }
+  }
+});
+
+test('the README describes every served tool that sends, publishes, pays, removes or changes access', () => {
+  const text = readme();
+  const tools = served();
+  const reads = tools.filter(tool => tool.annotations.readOnlyHint);
+  assert.ok(text.includes(`${tools.length} tools: ${reads.length} read-only tools`), 'the README tool counts match the served tools');
+  const part = text.split('### What the tools can change\n')[1]?.split(/^##/m)[0] ?? '';
+  for (const word of ['Send', 'Publish', 'Pay', 'Delete', 'Change access']) assert.ok(part.includes(`**${word}`), `not described: ${word}`);
+  const named = new Set(part.match(/fabric_[a-z0-9_]+/g));
+  const missing = tools.filter(tool => !tool.annotations.readOnlyHint && !named.has(tool.name)).map(tool => tool.name);
+  assert.deepEqual(missing, []);
+  const known = new Set(tools.map(tool => tool.name));
+  assert.deepEqual([...named].filter(name => !known.has(name)), [], 'no tool that is not served');
+});
+
+test('finding the organization uses the tool that lists it', () => {
+  for (const path of ['README.md', 'skills/dharma-agent-fabric-setup/references/client-routes.md']) {
+    const text = read(`${PLUGIN}/${path}`);
+    assert.match(text, /fabric_list_organizations/);
+    assert.doesNotMatch(text, /no tool (lists|enumerates)/);
+  }
 });
