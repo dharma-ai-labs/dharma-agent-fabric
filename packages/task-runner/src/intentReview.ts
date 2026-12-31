@@ -25,8 +25,20 @@ export interface IntentDecision {
   reason: string;
 }
 
+export type IntentRefusalReason = 'review_missing' | 'review_invalid' | 'policy_invalid';
+
+/** `reason` is safe to send: it names no source text, key, reviewer text or local path. */
+export class IntentReviewRefusedError extends Error {
+  readonly code = 'intent_review_required';
+
+  constructor(readonly reason: IntentRefusalReason) {
+    super('Intent review required. Check the original request, independent assessment and authority.');
+    this.name = 'IntentReviewRefusedError';
+  }
+}
+
 function check(ok: unknown): asserts ok {
-  if (!ok) throw new Error('Intent review required. Check the original request, independent assessment and authority.');
+  if (!ok) throw new Error('Intent review check failed.');
 }
 
 function fields(value: unknown, names: string): asserts value is Record<string, unknown> {
@@ -78,23 +90,29 @@ async function readRecord(directory: string, name: string): Promise<unknown> {
 }
 
 // Only the local relay operator provisions this directory. Task content cannot supply trust roots.
+// Without it the workspace asks for no review, whatever the task's own fields say.
 export async function checkIntent(root: string, task: TaskEnvelope, signer: KeyObject): Promise<Classification | undefined> {
   const directory = intentDirectory(root, task);
-  const known = task.stateEnvelope?.known_state;
-  const directed = known && (Object.hasOwn(known, 'direction') || Object.hasOwn(known, 'origin'));
+  let policy: IntentPolicy;
+  let reviewer: KeyObject;
+  let owner: KeyObject;
   try {
-    const stat = await lstat(directory);
+    const stat = await lstat(directory).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!stat) return undefined;
     check(stat.isDirectory() && !stat.isSymbolicLink());
-  } catch (e) {
-    if (!directed && (e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    check(false);
+    const value = await readRecord(directory, 'policy.json');
+    validatePolicy(value, task);
+    policy = value;
+    reviewer = key(policy.reviewerKey);
+    owner = key(policy.ownerKey);
+    check(!reviewer.equals(owner) && !reviewer.equals(signer) && !owner.equals(signer));
+  } catch {
+    throw new IntentReviewRefusedError('policy_invalid');
   }
   try {
-    const policy = await readRecord(directory, 'policy.json');
-    validatePolicy(policy, task);
-    const reviewer = key(policy.reviewerKey);
-    const owner = key(policy.ownerKey);
-    check(!reviewer.equals(owner) && !reviewer.equals(signer) && !owner.equals(signer));
     const subject = intentSubject(task, policy);
     const record = await readRecord(directory, subject.slice(7) + '.json');
     fields(record, 'decision signature approval');
@@ -106,9 +124,11 @@ export async function checkIntent(root: string, task: TaskEnvelope, signer: KeyO
     text(decision.interpretation);
     text(decision.reason);
     id(decision.goal);
-    if (directed) {
-      const direction = known.direction as Record<string, unknown> | undefined;
-      check(direction?.goal === decision.goal);
+    const known = task.stateEnvelope?.known_state;
+    if (known && (Object.hasOwn(known, 'direction') || Object.hasOwn(known, 'origin'))) {
+      const goal = (known.direction as Record<string, unknown> | null | undefined)?.goal;
+      // The review binds the complete task, so it also decides when an origin comes without a goal.
+      check(goal === decision.goal || (goal === undefined && Object.hasOwn(known, 'origin')));
     }
     const axes = decision.comparison;
     fields(axes, 'meaning mechanism variable outcome');
@@ -129,8 +149,8 @@ export async function checkIntent(root: string, task: TaskEnvelope, signer: KeyO
     const expected = values.includes('extended') ? 'extension' : 'refinement';
     check(label === expected);
     return expected;
-  } catch {
-    // Never send the source, keys, reviewer text or local paths to the task provider.
-    check(false);
+  } catch (error) {
+    // Never send the source, keys, reviewer text or local paths to the task provider or the sender.
+    throw new IntentReviewRefusedError((error as NodeJS.ErrnoException).code === 'ENOENT' ? 'review_missing' : 'review_invalid');
   }
 }
