@@ -10,7 +10,7 @@ const repository = resolve(import.meta.dirname, '..');
 const read = path => readFileSync(resolve(repository, path), 'utf8').replace(/\r\n/g, '\n');
 const json = path => JSON.parse(read(path));
 const PLUGIN = 'plugins/claude/dharma-agent-fabric';
-const VERSION = '1.0.12';
+const VERSION = '1.0.13';
 const MAINTAINER_GUIDE = 'docs/engineering/claude-plugin-maintainers.md';
 const manifest = () => json(`${PLUGIN}/.claude-plugin/plugin.json`);
 const entry = () => json('.claude-plugin/marketplace.json').plugins.find(item => item.name === 'dharma-agent-fabric');
@@ -19,10 +19,10 @@ const codex = () => json('plugins/dharma-agent-fabric/.codex-plugin/plugin.json'
 const readme = () => read(`${PLUGIN}/README.md`);
 const sections = text => Object.fromEntries(text.split(/^## /m).slice(1).map(part => [part.split('\n')[0], part]));
 
-test('the Claude listing is release 1.0.12 in plugin.json, the marketplace entry and the root README', () => {
+test('the Claude listing is release 1.0.13 in plugin.json, the marketplace entry and the root README', () => {
   assert.equal(manifest().version, VERSION);
   assert.equal(entry().version, VERSION);
-  assert.match(read('README.md'), /The same plugin \(version 1\.0\.12\) installs in the Grok CLI/);
+  assert.match(read('README.md'), /The same plugin \(version 1\.0\.13\) installs in the Grok CLI/);
 });
 
 test('display name and short description match the approved Codex and OpenAI listing', () => {
@@ -90,18 +90,20 @@ test('maintainer text lives in the maintainer guide, not in the listing', () => 
   const guide = read(MAINTAINER_GUIDE);
   assert.match(guide, /^## Source parity$/m);
   assert.match(guide, /npm run plugin:skills:check/);
-  assert.match(guide, /Claude\/Grok `1\.0\.12`; Codex is `0\.1\.3`/);
+  assert.match(guide, /Claude\/Grok `1\.0\.13`; Codex is `0\.1\.3`/);
 });
 
 // Anthropic's directory review of 1.0.10 and of the connector (December 2026) asked for these.
 const pluginFiles = (directory = PLUGIN) => readdirSync(resolve(repository, directory), { withFileTypes: true })
   .flatMap(item => item.isDirectory() ? pluginFiles(`${directory}/${item.name}`) : [`${directory}/${item.name}`]);
+const CUSTOMER_GUIDE = 'docs/onboarding/customer-guide.md';
+const CODEX_INSTALL_GUIDE = 'plugins/dharma-agent-fabric/skills/dharma-agent-fabric/references/installation.md';
 const served = () => json('plugins/dharma-agent-fabric/openai-app/live-mcp-tools.snapshot.json').tools;
 
 test('every mention of installing the CLI names one exact version', () => {
   const versions = new Set();
   // The plugin README links to the customer guide, and the repository README is the first page a reader sees.
-  for (const path of [...pluginFiles().filter(name => /\.(md|json)$/.test(name)), 'README.md', 'docs/onboarding/customer-guide.md']) {
+  for (const path of [...pluginFiles().filter(name => /\.(md|json)$/.test(name)), 'README.md', CUSTOMER_GUIDE, CODEX_INSTALL_GUIDE]) {
     for (const [, version] of read(path).matchAll(/npm (?:install|exec|i)\b[^\n`]*@dharma-ai-labs\/agent-fabric(?!-)(\S*)/g)) {
       assert.match(version, /^@\d+\.\d+\.\d+(?:`|$)/, `${path} installs an unpinned CLI`);
       versions.add(version.match(/^@\d+\.\d+\.\d+/)[0]);
@@ -111,15 +113,42 @@ test('every mention of installing the CLI names one exact version', () => {
   assert.equal(versions.size, 1, [...versions].join(', '));
 });
 
-test('the README and the install guide say that the relay keeps running, updates itself, and how to remove it', () => {
-  for (const text of [sections(readme())['Data this plugin sends'],
-    read(`${PLUGIN}/skills/dharma-agent-fabric/references/installation.md`)]) {
-    assert.match(text, /keeps running in the background/);
-    assert.match(text, /starts again (each time|when) you sign in/);
-    assert.match(text, /updates itself/);
+test('the customer guide and the Codex install guide say that the relay keeps running, updates itself, and how to remove it', () => {
+  for (const path of [CUSTOMER_GUIDE, CODEX_INSTALL_GUIDE]) {
+    const text = read(path);
+    assert.match(text, /keeps running in the background/, path);
+    assert.match(text, /starts again (each time|when) you sign in/, path);
+    assert.match(text, /updates itself/, path);
     for (const command of ['dharma relay stop', 'dharma relay autostart disable', 'npm uninstall --global @dharma-ai-labs/agent-fabric']) {
-      assert.ok(text.includes(command), `missing: ${command}`);
+      assert.ok(text.includes(command), `${path} lacks: ${command}`);
     }
+  }
+  const guide = read(CUSTOMER_GUIDE);
+  for (const fact of [/metadata-only trajectory capsules/, /a pseudonymous session ID/, /If an organization admin enables content disclosure/]) assert.match(guide, fact);
+});
+
+// The directory refused 1.0.10, 1.0.11 and 1.0.12: a listed plugin may not install software, have
+// Claude or the user install another plugin, or make a lasting change to the computer.
+test('the Claude plugin installs nothing and runs no program on the computer', () => {
+  const found = [];
+  for (const path of pluginFiles().filter(name => /\.(md|json)$/.test(name))) {
+    read(path).split('\n').forEach((line, index) => {
+      if (/\b(npm|npx|pnpm|yarn|pip|pipx|brew|curl|wget)\b|\bplugin (marketplace|install)\b|agent-fabric@\d/i.test(line) || /(^\s*|`)dharma [a-z]/.test(line)) {
+        found.push(`${path}:${index + 1}: ${line.slice(0, 120)}`);
+      }
+    });
+  }
+  assert.deepEqual(found, []);
+  assert.deepEqual(pluginFiles().filter(name => !/\.(md|json|png)$|\/LICENSE$/.test(name)), [], 'no executable files');
+});
+
+test('the README and both skills say that computers are connected in the Dharma portal, not by this plugin', () => {
+  for (const path of ['README.md', 'skills/dharma-agent-fabric-setup/SKILL.md', 'skills/dharma-agent-fabric/SKILL.md',
+    'skills/dharma-agent-fabric/references/installation.md']) {
+    const text = read(`${PLUGIN}/${path}`).replace(/\s+/g, ' ');
+    assert.match(text, /This (plugin|skill) installs nothing/, path);
+    assert.match(text, /connected in the Dharma portal/, path);
+    assert.ok(text.includes('https://www.dharma-ai.io/portal'), path);
   }
 });
 

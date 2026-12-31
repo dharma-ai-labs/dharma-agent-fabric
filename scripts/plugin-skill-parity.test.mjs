@@ -12,10 +12,14 @@ const generated = 'plugins/claude/dharma-agent-fabric/skills/dharma-agent-fabric
 const files = ['SKILL.md', ...['a2a', 'byok-billing', 'control-agent',
   'evaluation-remediation', 'installation', 'security-authority', 'skill-releases',
   'task-orchestration', 'trajectory-sync'].map(name => `references/${name}.md`)];
+// The Claude directory allows no installs, so these five files are the Claude plugin's own text.
+const claudeOwn = ['SKILL.md', 'references/control-agent.md', 'references/installation.md',
+  'references/skill-releases.md', 'references/trajectory-sync.md'];
+const shared = files.filter(file => !claudeOwn.includes(file));
 const normalized = bytes => bytes.toString('utf8').replace(/\r\n/g, '\n');
 
-test('repository baseline: every generated operational skill file matches the authored source', () => {
-  for (const file of files) {
+test('repository baseline: every shared operational skill file matches the authored source', () => {
+  for (const file of shared) {
     const target = resolve(repository, generated, file);
     assert.ok(existsSync(target), `missing generated ${file}`);
     assert.equal(normalized(readFileSync(target)), normalized(readFileSync(resolve(repository, canonical, file))));
@@ -76,7 +80,7 @@ test('unchanged enumerated trees pass with independent unchanged versions', () =
 test('generation fills missing files, is deterministic and leaves setup and canonical bytes unchanged', () => fixture(({ root, baseline }) => {
   const source = readFileSync(resolve(root, canonical, 'SKILL.md'));
   const setup = readFileSync(resolve(root, 'plugins/claude/dharma-agent-fabric/skills/dharma-agent-fabric-setup/SKILL.md'));
-  rmSync(resolve(root, generated, 'SKILL.md'));
+  rmSync(resolve(root, generated, 'references/a2a.md'));
   assert.equal(generatePluginSkills(root).writtenFiles, 1);
   assert.equal(generatePluginSkills(root).writtenFiles, 0);
   assert.deepEqual(readFileSync(resolve(root, canonical, 'SKILL.md')), source);
@@ -84,10 +88,12 @@ test('generation fills missing files, is deterministic and leaves setup and cano
   assert.equal(verifyPluginSkills(root, baseline).rawByteParity, true);
 }));
 
-test('first generation creates only the ten accepted common files and preserves route version independence', () => fixture(({ root, baseline, bump }) => {
+test('first generation creates only the five shared files and preserves route version independence', () => fixture(({ root, put, baseline, bump, skill }) => {
   rmSync(resolve(root, generated), { recursive: true });
   baseline.claude.files = {};
-  assert.equal(generatePluginSkills(root).writtenFiles, 10);
+  assert.equal(generatePluginSkills(root).writtenFiles, 5);
+  assert.throws(() => verifyPluginSkills(root, baseline), /plugin_skill_file_set_invalid/);
+  for (const file of claudeOwn) put(`${generated}/${file}`, file === 'SKILL.md' ? skill : '# Reference\n');
   bump('claude', '1.0.5');
   assert.deepEqual(verifyPluginSkills(root, baseline).routes.map(route => route.version), ['0.1.0', '1.0.5']);
 }));
@@ -111,6 +117,25 @@ for (const side of [canonical, generated]) {
     assert.equal(readFileSync(resolve(root, side, 'unexpected.md'), 'utf8'), 'PRIVATE_CANARY');
   }));
 }
+
+test('the five files of the Claude plugin may differ, and a change to them needs a new Claude version only', () => fixture(({ root, put, baseline, bump, skill }) => {
+  for (const file of claudeOwn) {
+    put(`${generated}/${file}`, file === 'SKILL.md' ? skill.replace('Operate authorized', 'Use authorized') : '# Claude only\n');
+  }
+  assert.throws(() => verifyPluginSkills(root, baseline), /plugin_skill_version_increment_required/);
+  bump('claude', '1.0.5');
+  assert.deepEqual(verifyPluginSkills(root, baseline).routes.map(route => [route.name, route.contentChanged]), [['codex', false], ['claude', true]]);
+  assert.equal(generatePluginSkills(root).writtenFiles, 0);
+  assert.equal(readFileSync(resolve(root, generated, 'references/installation.md'), 'utf8'), '# Claude only\n');
+}));
+
+test('the Claude skill keeps its name and a description that differs from the setup skill', () => fixture(({ root, put, baseline, bump, skill }) => {
+  bump('claude', '1.0.5');
+  put(`${generated}/SKILL.md`, skill.replace('name: dharma-agent-fabric', 'name: other'));
+  assert.throws(() => verifyPluginSkills(root, baseline), /^Error: plugin_skill_metadata_invalid$/);
+  put(`${generated}/SKILL.md`, skill.replace('Operate authorized Fabric workflows.', 'Enroll or recover an authorized client.'));
+  assert.throws(() => verifyPluginSkills(root, baseline), /^Error: plugin_skill_metadata_invalid$/);
+}));
 
 test('changed generated content rejects until regenerated, independently of a version bump', () => fixture(({ root, put, baseline, bump }) => {
   put(`${generated}/references/a2a.md`, '# Drift\n');
@@ -241,7 +266,7 @@ test('review regression: a dry-run with an absent destination creates no directo
   rmSync(resolve(root, generated), { recursive: true });
   const report = generatePluginSkills(root, { dryRun: true });
   assert.equal(existsSync(resolve(root, generated)), false);
-  assert.equal(report.plannedFiles, 10);
+  assert.equal(report.plannedFiles, 5);
   assert.equal(report.writtenFiles, 0);
   assert.ok(report.writes.every(item => item.beforeSha256 === null && item.path.startsWith(generated + '/')));
 }));
