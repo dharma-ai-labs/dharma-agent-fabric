@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "dharma.local-return-claim/v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "request",
+    "threadId",
+    "messageId",
+    "queueId",
+    "at"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dharma.local-return-claim/v1"
+    },
+    "request": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "threadId": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "messageId": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "queueId": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "at": {
+      "type": "string",
+      "format": "date-time"
+    }
+  }
+}

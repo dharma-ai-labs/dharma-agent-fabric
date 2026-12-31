@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import {
   reconcileSessionLocalDelivery,
   SESSION_NAME_PATTERN,
+  type SessionMessage,
   type SessionMessageDeliveryOutcome,
 } from '@dharma-ai-labs/agent-fabric-contracts';
 import {
@@ -18,6 +19,7 @@ import {
 } from './sessionDeliveryReceipt.js';
 import { flushSessionOutbox, receiveSessionMessages, reportReceivedDelivery } from './sessionMessageCommands.js';
 import { sessionMessageFrameKey } from './sessionMessageFrame.js';
+import { onlyQueuedFrame, openWindowsThread, recoverReply } from './sessionRecovery.js';
 import {
   assertSessionFlags,
   listSessionAttachments,
@@ -55,9 +57,10 @@ export interface CodexRolloutView {
    * until the next user turn instead of starting one. */
   lastTurnInterrupted?: boolean;
 }
-/** The only Codex operations the watcher uses: `codex queue --thread`, a read-only queue-row lookup
- * and the attached thread's rollout. There is deliberately no `exec resume` (S1 3.2). */
+/** Recovery may open the attached thread without a prompt. It cannot enqueue or run exec resume. */
 export interface CodexDeliveryPort {
+  onlyFrame?(threadId: string, queueId: string, message: SessionMessage): Promise<boolean>;
+  openThread?(threadId: string): boolean;
   queue(threadId: string, message: string): Promise<CodexQueueResult>;
   pendingRow(threadId: string, key: string): Promise<boolean | 'unknown'>;
   rollout(threadId: string): Promise<CodexRolloutView>;
@@ -123,6 +126,8 @@ export class CodexRolloutTracker {
       turn.ended = kind === 'task_complete' ? 'complete' : 'aborted';
       this.#turns.set(id, turn);
       if (this.#openTurn === id) { this.#openTurn = null; this.#idleSince = at; this.#lastEnded = turn.ended; }
+      // An incomplete history can contain an interrupt without its start. Never infer a safe idle chat.
+      else if (!this.#openTurn && kind === 'turn_aborted') this.#lastEnded = 'aborted';
     } else if (record.type === 'response_item' && kind === 'message' && payload.role === 'user') {
       const metadata = payload.internal_chat_message_metadata_passthrough as Record<string, unknown> | undefined;
       const id = typeof metadata?.turn_id === 'string' ? metadata.turn_id : this.#openTurn;
@@ -235,6 +240,8 @@ export function createCodexDeliveryPort(input: { codexHome: string; codexCommand
   timeoutMs?: number }): CodexDeliveryPort {
   const trackers = new Map<string, { path: string; offset: number; tracker: CodexRolloutTracker }>();
   return {
+    onlyFrame: (thread, queue, frame) => onlyQueuedFrame(input.codexHome, thread, queue, frame),
+    openThread: process.platform === 'win32' ? openWindowsThread : undefined,
     queue: (threadId, message) => new Promise<CodexQueueResult>((done, fail) => {
       const child = spawn(input.codexCommand.file, codexQueueArguments(input.codexCommand, threadId, message),
         { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
@@ -362,6 +369,7 @@ type WatchPassInput = Parameters<typeof watchCodexSessionOnce>[0] & {
   mode?: CodexQueueWatchMode;
   /** Asked right before each `codex queue` call; false (the attachment or its consent changed) holds the message. */
   mayQueue?: () => Promise<boolean>;
+  recoveryCurrent?: () => Promise<boolean>;
 };
 
 async function watchPass(input: WatchPassInput) {
@@ -406,7 +414,13 @@ async function watchPass(input: WatchPassInput) {
             entries.push({ messageId, action: 'queued_after_interrupt', hint: QUEUED_AFTER_INTERRUPT_HINT });
           } else {
             if (!receipt.queuedNotLoadedAt) await save({ ...receipt, queuedNotLoadedAt: now.toISOString() });
-            entries.push({ messageId, action: 'queued_not_loaded', hint: QUEUED_NOT_LOADED_HINT });
+            const recovery = mode === 'wake' && input.recoveryCurrent && accepted.length === 1 && !refused.length
+              ? await recoverReply({ host, attachment, message, receipt, port, current: input.recoveryCurrent,
+                idleMs: NOT_LOADED_IDLE_MS }) : 'held';
+            const hint = recovery === 'held' ? QUEUED_NOT_LOADED_HINT : recovery === 'requested'
+              ? 'Open requested. Wait for the matching completed turn.'
+              : 'Check the original delivery and turn before any further action.';
+            entries.push({ messageId, action: 'queued_not_loaded', hint });
           }
         } else entries.push({ messageId, action: 'waiting' });
         continue;
@@ -526,7 +540,9 @@ export async function sessionWatchCommand(flags: Map<string, string | boolean>, 
   const unchanged = async () => {
     try { return attachmentFingerprint(await readSessionAttachment(host.home, attachment.name)) === fingerprint; } catch { return false; }
   };
-  const pass = () => watchPass({ host, attachment, port, transport, device, mode, mayQueue: unchanged });
+  const recoveryCurrent = supervisorPid === undefined ? undefined :
+    async () => !signal?.aborted && supervisorPresent(supervisorPid) && await unchanged();
+  const pass = () => watchPass({ host, attachment, port, transport, device, mode, mayQueue: unchanged, recoveryCurrent });
   if (flags.get('once') === true) {
     return { ...await withSessionWatchLock(host.home, attachment.name, pass), consent };
   }
