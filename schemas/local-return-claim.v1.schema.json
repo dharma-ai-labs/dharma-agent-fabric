@@ -1,5 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.dharma-ai.io/local-return-claim/v1",
   "title": "dharma.local-return-claim/v1",
   "type": "object",
   "additionalProperties": false,
