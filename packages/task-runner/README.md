@@ -1,5 +1,39 @@
 # `@dharma-ai-labs/agent-fabric-task-runner`
 
+## Check intent before a task runs
+
+The task runner checks the signed task after signature verification and receipt lookup.
+A completed delivery still returns its receipt. A rejected new task starts no provider or worktree.
+The check is mandatory for handoffs with `stateEnvelope.known_state.direction` or `origin`.
+To cover every task in a workspace, provision the private directory below before accepting tasks.
+Without that directory, legacy tasks without those fields use their previous checks.
+
+Only a trusted local operator can provision the directory. Keep it outside provider access.
+Use `intentDirectory(relayStateDirectory, task)`. This separates organizations and workspaces.
+Each directory has one active original request. Serialize changes when the active request changes.
+An existing directory with missing or invalid evidence blocks execution. Removing the directory disables coverage for unmarked tasks.
+Keep it in place during updates. Protect the directory and its parent against writes by providers.
+
+1. Save the original expression and original goal ID in [policy.json](../../schemas/intent-policy.schema.json).
+   Pin independent Ed25519 public keys for the reviewer and owner as PEM public keys. Use different principals from the task signer.
+2. Have the reviewer read that source and the signed task. Preserve uncertainty. Record the interpretation separately from task.instructions.
+   Set subject to `intentSubject(task, policy)`. This binds the complete signed task and the policy.
+3. Compare meaning, mechanism, variable and outcome. Do not sign an unknown assessment.
+   If all four are preserved, use refinement. Use extension for additions without a change.
+   Both keep the original goal ID. If any field changed, use a new ID for divergence or substitution.
+   A directed handoff must carry the reviewed ID in `direction.goal`.
+4. Have the reviewer sign the decision with the contracts package's `signCanonicalObject`.
+   Only substitution requires the owner to sign `{ approveSubstitution: decision }`.
+   A budget approval alone cannot supply that signature. Otherwise use null for approval.
+5. Store the [review record](../../schemas/intent-review.schema.json) as `subject.slice(7) + '.json'` in that directory.
+   Keep both files under 64 KiB. Retain the policy and review for audit. Never put private keys in the task.
+   A new task or policy needs its own review. The original task expiry still applies.
+
+The relay verifies signatures and consistency. It cannot verify a reviewer's judgment or identify a person from a key alone.
+For a separate branch it tells the provider to leave the original question open. The private review stays local.
+The runner does not issue review signatures, grant new task authority or verify a final scientific conclusion.
+See the wave and booking examples in [the task tests](src/index.test.ts).
+
 Local callers may opt into adapter-boundary digest receipts with
 `executeTask({ providerQualification, ... })`. Its declared organization/task
 must match the already signed task; the option adds no execution authority or

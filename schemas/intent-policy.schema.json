@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.dharma-ai.io/intent-policy/v1",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "dharma.intent-policy/v1"
+    },
+    "organizationId": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "workspaceId": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "originalGoal": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:@-]{0,139}$"
+    },
+    "expression": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "reviewerKey": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "ownerKey": {
+      "type": "string",
+      "pattern": "\\S"
+    }
+  },
+  "required": [
+    "schema",
+    "organizationId",
+    "workspaceId",
+    "originalGoal",
+    "expression",
+    "reviewerKey",
+    "ownerKey"
+  ],
+  "additionalProperties": false
+}
