@@ -7,7 +7,7 @@
     "user:org:read"
   ],
   "snapshot": "live-mcp-tools.snapshot.json",
-  "toolCount": 65,
+  "toolCount": 70,
   "forbiddenTools": [
     "run_arbitrary_shell",
     "read_any_local_file",
@@ -46,6 +46,11 @@
     {"name":"fabric_create_learning_policy","title":"Configure automatic learning for an endpoint","mode":"write","backendScope":"evals:run","adminOnly":true,"confirmation":true,"outputSchema":true,"chatgptProfile":false,"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true}},
     {"name":"fabric_update_learning_policy","title":"Pause, resume or revise an automatic learning policy","mode":"destructive_write","backendScope":"evals:run","adminOnly":true,"confirmation":true,"outputSchema":true,"chatgptProfile":false,"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}},
     {"name":"fabric_submit_calibration_references","title":"Submit independent grader calibration references","mode":"write","backendScope":"evals:run","adminOnly":true,"confirmation":true,"outputSchema":true,"chatgptProfile":false,"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
+    {"name":"fabric_list_organizations","title":"List my organizations","mode":"read","backendScope":"membership","adminOnly":false,"confirmation":false,"outputSchema":true,"chatgptProfile":true,"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
+    {"name":"fabric_get_cli_guide","title":"Get the CLI steps for something only a computer can do","mode":"read","backendScope":"membership","adminOnly":false,"confirmation":false,"outputSchema":true,"chatgptProfile":true,"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
+    {"name":"fabric_list_reachable_agents","title":"List the agents I can ask now","mode":"read","backendScope":"agents:read","adminOnly":false,"confirmation":false,"outputSchema":true,"chatgptProfile":true,"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
+    {"name":"fabric_ask_agent","title":"Ask another agent a question","mode":"write","backendScope":"agents:run","adminOnly":false,"confirmation":true,"outputSchema":true,"chatgptProfile":true,"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true}},
+    {"name":"fabric_get_task","title":"Read a task and its answer","mode":"read","backendScope":"agents:read","adminOnly":false,"confirmation":false,"outputSchema":true,"chatgptProfile":true,"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
     {"name":"fabric_get_identity","title":"Inspect the authenticated Agent Fabric identity","mode":"read","backendScope":"membership","adminOnly":false,"confirmation":false,"outputSchema":true,"chatgptProfile":true,"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
     {"name":"fabric_list_devices","title":"List enrolled Agent Fabric devices","mode":"read","backendScope":"fabric:devices","adminOnly":false,"confirmation":false,"outputSchema":true,"chatgptProfile":true,"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
     {"name":"fabric_list_agents","title":"List logical agents and endpoint bindings","mode":"read","backendScope":"agents:read","adminOnly":false,"confirmation":false,"outputSchema":true,"chatgptProfile":true,"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},

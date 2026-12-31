@@ -1,5 +1,5 @@
 // Pins the ChatGPT app package to the tool profile the hosted server serves to
-// ChatGPT clients. A ChatGPT connection sees only these 17 tools and is refused
+// ChatGPT clients. A ChatGPT connection sees only these 22 tools and is refused
 // every other one, so the catalog profile, the submission declarations and each
 // reviewer test case must stay inside it. No network, server or credentials.
 import assert from 'node:assert/strict';
@@ -13,9 +13,14 @@ const catalog = readJson('mcp-tool-catalog.json');
 const submission = readJson('chatgpt-app-submission.json');
 
 // Copy of CHATGPT_MCP_TOOL_PROFILE in dharma-ai-platform
-// src/lib/agent-fabric/chatgptToolNames.ts (platform #2211), in its order.
+// src/lib/agent-fabric/chatgptToolNames.ts (platform #2435), in its order.
 // Change both together.
 const SERVED_CHATGPT_PROFILE = [
+  'fabric_list_organizations',
+  'fabric_get_cli_guide',
+  'fabric_list_reachable_agents',
+  'fabric_ask_agent',
+  'fabric_get_task',
   'fabric_get_identity',
   'fabric_list_devices',
   'fabric_list_agents',
@@ -85,6 +90,13 @@ test('the dispatch_task and list_sessions justifications are the served descript
   assert.doesNotMatch(dispatch, /free-form|runs no MCP tool/, 'dispatch_task claims no shell or MCP limit the device lacks');
   assert.match(listSessions, /A member sees only the conversations they created; organization owners and admins see every conversation in the organization\./);
   assert.match(listSessions, /Conversations are created in the Dharma portal, the Agent Fabric CLI or another MCP client, not with this tool\./);
+});
+
+test('the one way to reach another agent from ChatGPT is a confirmed question that changes nothing there', () => {
+  const ask = catalog.tools.find(tool => tool.name === 'fabric_ask_agent');
+  assert.equal(ask?.confirmation, true);
+  assert.deepEqual(ask.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true });
+  assert.match(submission.tools.fabric_ask_agent.justifications.destructive_justification, /no write paths, no registered commands and no network/);
 });
 
 test('every reviewer test case calls only tools inside the served ChatGPT profile', () => {

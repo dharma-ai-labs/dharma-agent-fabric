@@ -34,9 +34,10 @@ organization, built with the steps below as its own seed build, with its own
 placeholder values and its own trajectory IDs, never in the reviewer
 organization.
 
-The one write tool the app declares, `fabric_dispatch_task`, is still
-callable by the reviewer account, and nothing on the server stops a
-`developer` member from calling it. With the seed device's relay stopped, a
+The two write tools the app declares, `fabric_ask_agent` and
+`fabric_dispatch_task`, are still callable by the reviewer account, and nothing
+on the server stops a `developer` member from calling them. The server refuses
+a question to a computer that has been silent for over an hour. With the seed device's relay stopped, a
 dispatched task stays `offered` and changes no submitted case. TC-3 lists up
 to 50 rows, checks T5 to T1 in order and allows rows newer than T5. The
 ChatGPT app has no tool that creates a control-agent conversation or sends a
@@ -296,7 +297,7 @@ the receipt. If the seed is 60 days old or older, rebuild it (see Reset).
    boundaries are not supplied. So the verifier exits 1, the verdict must be
    `unknown`, and the capture passes only when the receipt shows all of this:
    `manifestErrors` is empty; for the `server` boundary, `missingTools` and
-   `extraTools` are both empty, so the hosted server serves exactly the 65
+   `extraTools` are both empty, so the hosted server serves exactly the 70
    catalog tools; the `server` reasons are only
    `confirmation_evidence_missing` and `schema_reference_missing` or
    `schema_unsupported` (the hosted server labels its schemas JSON Schema
@@ -309,8 +310,10 @@ the receipt. If the seed is 60 days old or older, rebuild it (see Reset).
 
    ChatGPT developer mode never shows the raw `tools/list`, so check the
    ChatGPT side there, on the connector from step 1: the tool list ChatGPT
-   shows for the connector must be exactly the 17 tools marked
+   shows for the connector must be exactly the 22 tools marked
    `chatgptProfile: true` in `mcp-tool-catalog.json`:
+   `fabric_list_organizations`, `fabric_get_cli_guide`,
+   `fabric_list_reachable_agents`, `fabric_ask_agent`, `fabric_get_task`,
    `fabric_get_identity`, `fabric_list_devices`, `fabric_list_agents`,
    `fabric_list_repository_agents`, `fabric_get_instructions`,
    `fabric_list_workspaces`, `fabric_list_trajectories`,
@@ -352,6 +355,7 @@ operation:
 
 | Cause | Effect on submitted cases | Reset |
 | --- | --- | --- |
+| `fabric_ask_agent` called in the reviewer organization | Refused while the seed device has been silent for over an hour. A question sent sooner adds one task that expires unanswered. No submitted case lists tasks. | None needed |
 | `fabric_dispatch_task` called in the reviewer organization | Adds one task with status `offered` (the relay is stopped, so it never runs). No submitted case lists tasks. | None needed |
 | A control-agent conversation created or messaged in the reviewer organization (possible only from the Dharma portal, the Agent Fabric CLI or a non-ChatGPT MCP client, not from the ChatGPT app) | A new conversation appears in its creator's list; a message also records a managed trajectory, the newest row above T5, which TC-3 allows. The step 6 and step 7 readbacks then differ. | Rebuild before the next review round |
 | Seed age reaches 60 days (capsule retention, see Seed age) | Approaches the 90-day tombstone that changes TC-4 | Rebuild before the next review round |

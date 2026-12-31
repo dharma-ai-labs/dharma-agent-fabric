@@ -409,7 +409,7 @@ test('reference derives from the actual catalog without hardcoded host inventory
 test('no-argument verifier keeps its exact existing output', () => {
   const child = spawnSync(process.execPath, [verifier], { cwd: root, encoding: 'utf8', timeout: 30_000, windowsHide: true });
   assert.equal(child.status, 0, child.stderr);
-  assert.equal(child.stdout, '{"ok":true,"toolCount":65,"confirmationCount":38}\n');
+  assert.equal(child.stdout, '{"ok":true,"toolCount":70,"confirmationCount":39}\n');
 });
 
 test('verifier opt-in snapshot mode runs the comparator against the real catalog', () => {
@@ -462,28 +462,28 @@ const chatgptCaptureManifest = () => {
 test('393-F3: the chatgpt profile reference holds exactly the catalog chatgptProfile tools, in catalog order', () => {
   const catalog = realCatalog();
   const profile = catalog.tools.filter(tool => tool.chatgptProfile === true).map(tool => tool.name);
-  assert.equal(profile.length, 17);
+  assert.equal(profile.length, 22);
   assert.deepEqual(referenceFromCatalog(catalog, { profile: 'chatgpt' }).tools.map(tool => tool.name), profile);
   assert.equal(referenceFromCatalog(catalog).tools.length, catalog.tools.length, 'no profile keeps the full reference');
   assert.throws(() => referenceFromCatalog(catalog, { profile: 'gemini' }), /unknown_profile/);
 });
 
-test('393-F3: a 17-tool ChatGPT-client capture is compatible with --profile chatgpt and incompatible without it', () => {
+test('393-F3: a 22-tool ChatGPT-client capture is compatible with --profile chatgpt and incompatible without it', () => {
   const manifest = chatgptCaptureManifest();
   const profiled = runVerifierArgs(manifest, ['--profile', 'chatgpt']);
   assert.equal(profiled.status, 0, profiled.stderr);
   const receipt = JSON.parse(profiled.stdout);
   assert.equal(receipt.verdict, 'compatible');
-  assert.equal(receipt.referenceToolCount, 17);
+  assert.equal(receipt.referenceToolCount, 22);
   const full = runVerifierArgs(manifest, []);
   assert.equal(full.status, 1);
   const fullReceipt = JSON.parse(full.stdout);
   assert.equal(fullReceipt.verdict, 'incompatible');
-  assert.equal(fullReceipt.referenceToolCount, 65);
+  assert.equal(fullReceipt.referenceToolCount, 70);
   assert.ok(fullReceipt.boundaries.every(item => item.reasons.includes('missing_tools')));
 });
 
-test('393-F3: a 65-tool capture is incompatible with --profile chatgpt, so a leaking ChatGPT filter fails', () => {
+test('393-F3: a 70-tool capture is incompatible with --profile chatgpt, so a leaking ChatGPT filter fails', () => {
   const leaked = runVerifierArgs(catalogManifest(), ['--profile', 'chatgpt']);
   assert.equal(leaked.status, 1);
   const receipt = JSON.parse(leaked.stdout);

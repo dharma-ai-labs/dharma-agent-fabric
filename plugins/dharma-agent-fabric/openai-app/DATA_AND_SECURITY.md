@@ -58,7 +58,7 @@ these cases:
 
 | Tool | Who can call it | Where it reaches |
 | --- | --- | --- |
-| `fabric_dispatch_task`, `fabric_dispatch_a2a` | members with run scope (`developer` and admins) | the organization's own registered endpoint or device, which runs the bounded task |
+| `fabric_ask_agent`, `fabric_dispatch_task`, `fabric_dispatch_a2a` | members with run scope (`developer` and admins) | the organization's own registered endpoint or device, which runs the bounded task; a question has no write paths, no registered commands and no network |
 | `fabric_request_trajectory_evidence` | members with trace scope | the source device, which answers under its own policy |
 | `fabric_run_analysis` | members with evaluation run scope | Google Cloud (Vertex AI or Agent Platform); it may open a private remediation pull request in the organization's GitHub repository |
 | `fabric_control_agent_send_message` (not in the ChatGPT app) | members with run scope, from other MCP clients; the same operation is in the Dharma portal and the Agent Fabric CLI | a metered Gemini turn on Vertex AI through Dharma's managed runtime on Google Cloud, over bounded organization reads |
@@ -68,9 +68,10 @@ these cases:
 | `fabric_remediation_merge_pr` | organization admins | the organization's GitHub repository: merges one exact approved remediation pull request, keeping the head, provenance, check and approval gates |
 | `fabric_release_skill`, `fabric_rollout_*`, `fabric_remediation_release`, `fabric_remediation_expand`, `fabric_remediation_rollback` and the matching control-agent execution tools | organization admins | signed skill installations on the organization's own endpoints and runtimes |
 
-The ChatGPT app declares only the 17 tools in the ChatGPT profile (see
-`README.md`). Of the tools in this table, only `fabric_dispatch_task` is in
-it. ChatGPT cannot create a control-agent conversation or send it a message.
+The ChatGPT app declares only the 22 tools in the ChatGPT profile (see
+`README.md`). Of the tools in this table, only `fabric_ask_agent` and
+`fabric_dispatch_task` are in it. The answer of a task goes back to ChatGPT
+when a member reads the task with `fabric_get_task`. ChatGPT cannot create a control-agent conversation or send it a message.
 It can list conversations with `fabric_control_agent_list_sessions`: a member
 sees only the conversations they created, and organization owners and admins
 see every conversation in the organization.
