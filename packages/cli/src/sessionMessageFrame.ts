@@ -78,8 +78,18 @@ function inert(body: string): string {
  * (the delivery key) and never any token, hash or signature. Both markers carry a boundary token drawn
  * fresh for each framing, so a body written before it cannot know the real END line. */
 export function frameSessionMessage(message: SessionMessage): string {
+  return renderFrame(message, randomBytes(12).toString('hex'));
+}
+
+/** A second poll has a fresh boundary. Reconstruct the exact queued text from the verified envelope. */
+export function matchesQueuedFrame(message: SessionMessage, text: unknown): boolean {
+  if (typeof text !== 'string') return false;
+  const boundary = /carry boundary ([0-9a-f]{24});/.exec(text)?.[1];
+  return !!boundary && renderFrame(message, boundary) === text;
+}
+
+function renderFrame(message: SessionMessage, boundary: string): string {
   const thread = message.replyTo === null ? 'new conversation' : `in reply to ${message.replyTo}`;
-  const boundary = randomBytes(12).toString('hex');
   return [
     `${HEADER} ${sessionMessageFrameKey(message.messageId)} from session ${message.sender.name} to session ${message.recipient.name}, `
       + `sent ${message.createdAt}, ${thread}.]`,

@@ -15,7 +15,8 @@ import {
   type SessionMessageDeliveryStatus,
 } from '@dharma-ai-labs/agent-fabric-contracts';
 import { readSessionDeliveryReceipt } from './sessionDeliveryReceipt.js';
-import { frameSessionMessage, sessionMessageFrameKey } from './sessionMessageFrame.js';
+import { onlyQueuedFrame, recoverReply } from './sessionRecovery.js';
+import { frameSessionMessage, matchesQueuedFrame, sessionMessageFrameKey } from './sessionMessageFrame.js';
 import { writeSessionStateFile, sessionStatePath, type LocalSessionAttachment, type SessionMessageTransport,
   type SessionMessagingHost } from './sessionNames.js';
 import {
@@ -71,13 +72,13 @@ class Platform {
   /** Originals answered through the reply route (the recipient's own reply, never the watcher's). */
   readonly replies: string[] = [];
 
-  add(body: string): SessionMessage {
+  add(body: string, replyTo: string | null = null): SessionMessage {
     const { token, tokenHash } = createSessionReplyToken();
     const createdAt = new Date(START - 60_000);
     const envelope = signSessionMessage({ schema: 'dharma.session-message/v1', messageId: randomUUID(), organizationId: ORG,
       sender: this.senderIds, recipient: { name: 'ef' }, createdAt: createdAt.toISOString(),
       expiresAt: new Date(createdAt.getTime() + SESSION_MESSAGE_MAX_LIFETIME_MS).toISOString(), body,
-      bodyHash: sessionMessageBodyHash(body), replyTo: null, replyTokenHash: tokenHash }, this.sender.privateKey);
+      bodyHash: sessionMessageBodyHash(body), replyTo, replyTokenHash: tokenHash }, this.sender.privateKey);
     this.messages.set(envelope.messageId, { envelope, replyToken: token, delivery: { state: 'queued' } });
     return envelope;
   }
@@ -663,6 +664,132 @@ const consented = (attachment: LocalSessionAttachment): LocalSessionAttachment =
   ({ ...attachment, wake: { consentedAt: new Date(START).toISOString(), consent: WAKE_CONSENT } });
 /** On POSIX the supervisor is the parent; on Windows it is any live process. */
 const supervisorPid = () => String(process.platform === 'win32' ? process.pid : process.ppid);
+
+test('a matching queue ID alone cannot authorize an opening', async () => {
+  const f = await setup(fake => [ok(fake)]);
+  try {
+    const m = f.platform.add('untrusted data', randomUUID());
+    const id = randomUUID();
+    const db = new DatabaseSync(join(f.home, 'queue_1.sqlite'));
+    try {
+      db.exec('CREATE TABLE queued_items(id TEXT, thread_id TEXT, payload_json TEXT)');
+      const insert = (text: string) => db.prepare('INSERT INTO queued_items VALUES (?, ?, ?)').run(id, f.threadId,
+        JSON.stringify({ UserInput: { content: [{ type: 'text', text }] } }));
+      const check = () => onlyQueuedFrame(f.home, f.threadId, id, m);
+      insert(frameSessionMessage(m) + ' extra');
+      assert.equal(await check(), false);
+      db.exec('DELETE FROM queued_items');
+      insert(frameSessionMessage(m));
+      assert.equal(await check(), true);
+      assert.equal(await onlyQueuedFrame(f.home, f.threadId, id, { ...m, body: 'changed' }), false);
+      insert('other work');
+      assert.equal(await check(), false);
+    } finally { db.close(); }
+  } finally { await f.cleanup(); }
+});
+
+for (const scenario of ['default', 'sender', 'organization', 'device', 'target', 'revision', 'expired', 'oversized', 'orphan interrupt',
+  'revoked', 'interrupted', 'active', 'other row', 'shutdown', 'withdraw after reservation', 'launcher failure',
+  'crash after reservation', 'race']) {
+  test('return wake guard: ' + scenario, async () => {
+    const f = await setup(fake => [ok(fake)]);
+    try {
+      const a = consented(f.attachment);
+      await writeSessionStateFile(sessionStatePath(f.home, 'attachments', 'ef.json'), a);
+      const request = randomUUID();
+      const file = (dir: string) => sessionStatePath(f.home, dir, request + '.json');
+      const grant = { schema: 'dharma.local-return-wake/v1', request, organizationId: ORG, deviceId: a.deviceId,
+        threadId: f.threadId, bindingId: a.bindingId, revision: a.revision, name: a.name,
+        sender: { ...f.platform.senderIds }, consentedAt: a.wake!.consentedAt, foreground: true,
+        issuedAt: new Date(START).toISOString(), expiresAt: new Date(START + 120_000).toISOString() };
+      if (scenario === 'sender') grant.sender.membershipId = randomUUID();
+      if (scenario === 'organization') grant.organizationId = 'other';
+      if (scenario === 'device') grant.deviceId = randomUUID();
+      if (scenario === 'target') grant.threadId = randomUUID();
+      if (scenario === 'revision') grant.revision++;
+      if (scenario === 'expired') grant.expiresAt = new Date(START + 61_000).toISOString();
+      if (scenario === 'oversized') grant.expiresAt = new Date(START + 240_001).toISOString();
+      if (scenario !== 'default') await writeSessionStateFile(file('return-wake'), grant);
+      const message = f.platform.add('private-test-marker', request);
+      await f.tick();
+      f.at(61_000);
+      await f.tick();
+      const receipt = (await readSessionDeliveryReceipt(f.home, message.messageId))!;
+      if (scenario === 'revoked') await writeSessionStateFile(file('return-revoked'), {});
+      if (scenario === 'orphan interrupt') f.codex.rollout_.aborted(START, randomUUID());
+      if (scenario === 'interrupted') f.codex.rollout_.started(START - 50, 't').aborted(START, 't');
+      if (scenario === 'active') f.codex.rollout_.started(START, randomUUID());
+      let opens = 0, checks = 0;
+      const port = Object.assign(f.codex, {
+        onlyFrame: async () => scenario !== 'other row',
+        openThread: () => { opens++; return scenario !== 'launcher failure'; },
+      });
+      const current = async () => {
+        checks++;
+        if (checks === 2 && scenario === 'withdraw after reservation') await writeSessionStateFile(file('return-revoked'), {});
+        if (checks === 2 && scenario === 'crash after reservation') throw Error('mock crash');
+        return scenario !== 'shutdown';
+      };
+      const run = () => recoverReply({ host: f.host, attachment: a, message, receipt, port, current, idleMs: 60_000 });
+      if (scenario === 'race') await Promise.all([run(),run()]);
+      else await run();
+      await run();
+      assert.equal(opens, scenario === 'race' || scenario === 'launcher failure' ? 1 : 0);
+      if (['race','launcher failure','crash after reservation','withdraw after reservation'].includes(scenario)) {
+        const record = await readFile(file('return-claims'), 'utf8');
+        assert.equal(JSON.parse(record).messageId, message.messageId);
+        assert.ok(!record.includes('private-test-marker'));
+      }
+      assert.equal(f.codex.calls.length, 1);
+      assert.equal(f.platform.reports.length, 0);
+    } finally { await f.cleanup(); }
+  });
+}
+
+test('supervised recovery opens only the bound reply, survives restart and waits for actual processing', async () => {
+  const f = await setup(fake => [ok(fake)]);
+  try {
+    const a = consented(f.attachment);
+    await writeSessionStateFile(sessionStatePath(f.home, 'attachments', 'ef.json'), a);
+    const request = randomUUID();
+    const grant = { schema: 'dharma.local-return-wake/v1', request, organizationId: ORG, deviceId: a.deviceId,
+      threadId: f.threadId, bindingId: a.bindingId, revision: a.revision, name: a.name,
+      sender: f.platform.senderIds, consentedAt: a.wake!.consentedAt, foreground: true,
+      issuedAt: new Date(START).toISOString(), expiresAt: new Date(START + 120_000).toISOString() };
+    await writeSessionStateFile(sessionStatePath(f.home, 'return-wake', request + '.json'), grant);
+    const m = f.platform.add('untrusted ' + randomUUID(), request);
+    await f.tick();
+    f.at(61_000);
+    const opens: string[] = [];
+    const port = Object.assign(f.codex, {
+      onlyFrame: async (thread: string, id: string, message: SessionMessage) =>
+        thread === f.threadId && f.codex.rows.size === 1 && matchesQueuedFrame(message, f.codex.rows.get(id)),
+      openThread: (thread: string) => { opens.push(thread); return true; },
+    });
+    const cycle = async (elapsed: number) => {
+      f.at(elapsed);
+      const controller = new AbortController();
+      const loop = sessionWatchCommand(new Map<string, string | boolean>([['provider','codex'],['name','ef'],
+        ['allow-wake',true],['supervisor-pid',supervisorPid()]]), f.host, () => port, controller.signal);
+      try {
+        await until(async () => (await readSessionWatchStatusRecord(f.home, 'ef'))?.lastTickAt === f.host.now().toISOString());
+      } finally { controller.abort(); await loop; }
+    };
+    await cycle(61_000);
+    assert.deepEqual(opens, [f.threadId]);
+    await cycle(62_000);
+    assert.equal(opens.length, 1);
+    assert.equal(f.codex.calls.length, 1);
+    assert.equal(f.platform.reports.length, 0);
+    const turn = f.codex.drain(START + 62_000);
+    f.at(64_000);
+    await f.tick();
+    const receipt = await readSessionDeliveryReceipt(f.home, m.messageId);
+    assert.equal(receipt?.turnId, turn);
+    assert.equal(receipt?.outcome, 'processed');
+    assert.equal(f.platform.reports.length, 1);
+  } finally { await f.cleanup(); }
+});
 
 test('a relay-started watcher may wake only with the consent recorded at attach time', async () => {
   const f = await setup(fake => [ok(fake)]);
