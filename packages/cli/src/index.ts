@@ -210,7 +210,7 @@ import {inspectNamedCodexRecoveryToolDeclaration} from './codexSigningRecoveryTo
 import {captureCredentialEnvironment, credentialVariable, relayChildEnvironment} from './credentialEnvironment.js';
 import {smokeCommandPolicy} from './smokeCommandEnvironment.js';
 
-const VERSION = '0.2.267';
+const VERSION = '0.2.268';
 const USAGE = CLI_USAGE;
 const execFileAsync = promisify(execFile);
 const LOCAL_PROVIDER_IDS = ['codex', 'claude', 'agy', 'hermes'] as const;
@@ -9929,6 +9929,8 @@ export async function attestAgySkillActivation(input: {
   });
   const prompt = `/${input.skillId}\nDharma activation attestation. Do not use tools or inspect files. Return only JSON with fields challenge and activationToken. Challenge: ${challenge}`;
   const execute = input.execute || ((executable, argv, options) => execFileAsync(executable, argv, { ...options, windowsHide: true }));
+  // A fixed name stops working when Agy drops that model; its own default does not.
+  const model = input.env?.DHARMA_AGY_ATTEST_MODEL;
   let stdout: string | Buffer;
   try {
     ({ stdout } = await execute('agy', [
@@ -9936,7 +9938,7 @@ export async function attestAgySkillActivation(input: {
       '--print', prompt,
       '--output-format', 'json',
       '--json-schema', schema,
-      '--model', input.env?.DHARMA_AGY_ATTEST_MODEL || 'gemini-3.7-flash-low',
+      ...(model ? ['--model', model] : []),
       '--mode', 'plan',
       '--sandbox',
       '--print-timeout', '90s',
