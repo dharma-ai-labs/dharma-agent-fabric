@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type SpawnSyncOptions } from 'node:child_process';
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { SessionMessage } from '@dharma-ai-labs/agent-fabric-contracts';
@@ -17,9 +17,12 @@ type Grant = {
   consentedAt: string; foreground: true; issuedAt: string; expiresAt: string;
 };
 
-export function openWindowsThread(id: string): boolean {
-  if (process.platform !== 'win32' || !uuid.test(id)) return false;
-  const launch = spawnSync('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+type Launch = (command: string, args: string[], options: SpawnSyncOptions) => { status: number | null; error?: Error };
+const hidden: Launch = (command, args, options) => spawnSync(command, args, { ...options, windowsHide: true });
+
+export function openWindowsThread(id: string, run: Launch = hidden, platform: NodeJS.Platform = process.platform): boolean {
+  if (platform !== 'win32' || !uuid.test(id)) return false;
+  const launch = run('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
     ['-NoProfile', '-NonInteractive', '-Command', "Start-Process -ErrorAction Stop -FilePath 'codex://threads/" + id + "'"],
     { windowsHide: true, shell: false, timeout: 10_000, stdio: 'ignore' });
   return launch.status === 0 && !launch.error;

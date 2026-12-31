@@ -298,4 +298,26 @@ for (const override of [{ schema: undefined }, { commandSandbox: undefined }, { 
   }
 }
 
+const returnIds = { request: '11111111-1111-4111-8111-111111111111', threadId: '22222222-2222-4222-8222-222222222222' };
+const returnWake = { schema: 'dharma.local-return-wake/v1', ...returnIds, organizationId: 'org_schema_test',
+  deviceId: '33333333-3333-4333-8333-333333333333', bindingId: '44444444-4444-4444-8444-444444444444',
+  revision: 1, name: 'helper', foreground: true, sender: { name: 'lead',
+    membershipId: '55555555-5555-4555-8555-555555555555', deviceId: '66666666-6666-4666-8666-666666666666' },
+  consentedAt: '2026-12-31T09:00:00.000Z', issuedAt: '2026-12-31T10:00:00.000Z', expiresAt: '2026-12-31T10:04:00.000Z' };
+const returnClaim = { schema: 'dharma.local-return-claim/v1', ...returnIds, at: '2026-12-31T10:01:00.000Z',
+  messageId: '77777777-7777-4777-8777-777777777777', queueId: '88888888-8888-4888-8888-888888888888' };
+for (const [name, record, overrides] of [
+  ['local-return-wake', returnWake, [{ foreground: false }, { revision: 0 }, { name: 'Helper' }, { threadId: 'latest' },
+    { expiresAt: 'tomorrow' }, { sender: { ...returnWake.sender, message: 'private text' } }]],
+  ['local-return-claim', returnClaim, [{ queueId: 'latest' }, { at: '2026-12-31' }]],
+]) {
+  const validate = ajv.getSchema(`https://schemas.dharma-ai.io/${name}/v1`);
+  if (!validate?.(record)) throw new Error(`${name} record is invalid: ${ajv.errorsText(validate?.errors)}`);
+  const incomplete = Object.keys(record).map(key => Object.fromEntries(Object.entries(record).filter(([other]) => other !== key)));
+  for (const wrong of [...incomplete, ...[{ schema: 'dharma.other/v1' }, { message: 'private text' }, ...overrides]
+    .map(override => ({ ...record, ...override }))]) {
+    if (validate(wrong)) throw new Error(`${name} schema accepted an incomplete, widened or malformed record.`);
+  }
+}
+
 process.stdout.write(`${JSON.stringify({ ok: true, schemas: names.length })}\n`);
