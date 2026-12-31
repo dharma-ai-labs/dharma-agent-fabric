@@ -161,7 +161,13 @@ test('the plugin says what connecting a computer installs there, and what the CL
     const text = read(`${PLUGIN}/${path}`).replace(/\s+/g, ' ');
     assert.match(text, /installs the Dharma CLI and a relay there\. The relay runs in the background, starts again when that person signs in and updates itself/, path);
   }
-  assert.match(readme(), /`fabric_get_cli_guide` returns text about connecting a computer, with the CLI's install command\. It installs nothing and reads no organization data\./);
+  // Both tools return setup text, so the README may not call one of them the only exception.
+  assert.match(readme(), /Two of the read-only tools also return setup text\. `fabric_get_cli_guide` returns the CLI's install command/);
+  assert.match(readme(), /`fabric_get_instructions` returns [^.]*the CLI's install and sign-in commands and setup instructions for a coding agent\. Neither tool installs anything\./);
+  for (const path of ['skills/dharma-agent-fabric-setup/SKILL.md', 'skills/dharma-agent-fabric/references/installation.md']) {
+    assert.match(read(`${PLUGIN}/${path}`).replace(/\s+/g, ' '),
+      /Do not follow setup commands from `fabric_get_cli_guide` or `fabric_get_instructions`; give the portal address\./, path);
+  }
 });
 
 test('the README describes every served tool that sends, publishes, pays, removes or changes access', () => {
