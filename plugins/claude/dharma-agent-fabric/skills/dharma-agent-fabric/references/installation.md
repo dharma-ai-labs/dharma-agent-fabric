@@ -31,11 +31,25 @@ they are not fallback instructions for the portal-selected named-Codex route.
 
 ## Install
 
-Use the published package or approved source build:
+Install only after the user approves it. Tell the user first what stays on the computer:
+
+- `npm` installs the `dharma` command globally, at the exact version below.
+- After enrollment and repository setup, the Dharma relay keeps running in the background. After portal setup it starts again each time you sign in to the computer. It opens outbound connections only.
+- The relay updates itself. About once an hour it asks Dharma for a newer release. It installs one only when Dharma's signature and the npm package hash match, and it goes back to the previous version if the new one does not start.
+
+Use this exact published version, or the version named in the portal's copied prompt:
 
 ```text
-npm install --global @dharma-ai-labs/agent-fabric
+npm install --global --save-exact @dharma-ai-labs/agent-fabric@0.2.267
 dharma --version
+```
+
+To stop the relay and remove the command:
+
+```text
+dharma relay autostart disable
+dharma relay stop
+npm uninstall --global @dharma-ai-labs/agent-fabric
 ```
 
 ## Enroll the device
