@@ -3477,10 +3477,25 @@ test('Agy activation attestation proves the invoked skill token without unsafe p
   assert.equal(observed.cwd, await realpath(workspace));
   assert.ok(observed.argv?.includes('--sandbox'));
   assert.ok(observed.argv?.includes('plan'));
-  assert.ok(observed.argv?.includes('gemini-3.7-flash-low'));
+  assert.equal(observed.argv?.includes('--model'), false, 'Agy keeps its own model, which its installed version knows');
   assert.equal(observed.argv?.includes('--dangerously-skip-permissions'), false);
   assert.match(String(observed.argv?.[2]), /^\/dharma-remediation/);
   assert.doesNotMatch(String(observed.argv?.[2]), /sha256:aaaaaaaa/);
+});
+
+test('Agy activation attestation uses a model that the environment names', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dharma-agy-attestation-model-'));
+  const skillPath = join(root, 'SKILL.md');
+  await writeFile(skillPath, 'Dharma activation token: `sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`\n');
+  let argv: string[] = [];
+  await attestAgySkillActivation({
+    skillId: 'dharma-remediation',
+    skillPath,
+    workspace: root,
+    env: { DHARMA_AGY_ATTEST_MODEL: 'example-model' },
+    execute: async (_executable, args) => { argv = args; return { stdout: '{}' }; },
+  });
+  assert.equal(argv[argv.indexOf('--model') + 1], 'example-model');
 });
 
 test('Agy activation attestation fails closed on a mismatched content token', async () => {
