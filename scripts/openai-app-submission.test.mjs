@@ -84,10 +84,10 @@ test('the submission declares exactly the ChatGPT profile, with no merge or depl
   // The filter is live in production since platform #1909: the docs must say so.
   assert.match(checklist, /^- \[x\] The ChatGPT app is not given merge or deployment tools in practice\..*server-side filter.*#1909/m,
     'the checklist marks the filter item done, citing platform #1909');
-  assert.match(paragraphStarting(readme, 'The hosted server registers 65 tools'), /a ChatGPT connection sees only the 17-tool/,
-    'README.md must say ChatGPT is served the 17-tool profile');
+  assert.match(paragraphStarting(readme, 'The hosted server registers 70 tools'), /a ChatGPT connection sees only the 22-tool/,
+    'README.md must say ChatGPT is served the 22-tool profile');
   for (const [name, text] of [['README.md', readme], ['PUBLICATION_CHECKLIST.md', checklist]]) {
-    assert.doesNotMatch(text, /must not be submitted|filter ships|not yet what ChatGPT sees|lists all 65 tools to every client/,
+    assert.doesNotMatch(text, /must not be submitted|filter ships|not yet what ChatGPT sees|lists all 70 tools to every client/,
       `${name} still says the ChatGPT filter has not shipped`);
   }
 });
@@ -447,6 +447,21 @@ test('no reviewer doc says the 17-tool ChatGPT profile is not yet deployed', () 
 // case text it ran on. So every such sentence in the reviewer-facing docs names
 // the run's date and its case text (a package version or the earlier six-case
 // text).
+test('the reviewer docs state the size of the ChatGPT profile the server serves today', () => {
+  const size = catalog.tools.filter(tool => tool.chatgptProfile).length;
+  const writes = Object.keys(submission.tools).filter(name => snapshotByName.get(name).annotations.readOnlyHint === false);
+  const flat = text => text.replace(/\s+/g, ' ');
+  assert.ok(flat(readme).includes(`declares a ${size}-tool profile`), 'README.md');
+  assert.ok(flat(readme).includes(`${size - writes.length} reads, \`${writes.join('` and `')}\``), 'README.md counts reads and names the writes');
+  assert.ok(flat(guide).includes(`one of the ${size} declared tools`), 'REVIEWER_GUIDE.md');
+  assert.ok(flat(dataAndSecurity).includes(`declares only the ${size} tools in the ChatGPT profile`), 'DATA_AND_SECURITY.md');
+  assert.ok(flat(checklist).includes(`declares only the ${size}-tool ChatGPT profile`), 'PUBLICATION_CHECKLIST.md');
+  for (const [name, text] of [['README.md', readme], ['REVIEWER_GUIDE.md', guide], ['REVIEWER_SEED_PLAN.md', seedPlan], ['DATA_AND_SECURITY.md', dataAndSecurity]]) {
+    assert.doesNotMatch(flat(text), /(?:one|declared) write tool\b/, `${name} must not say the app has one write tool`);
+    for (const tool of writes) assert.ok(text.includes(`\`${tool}\``), `${name} names ${tool}`);
+  }
+});
+
 test('every reviewer-doc sentence that cites our runs names their date and case text', () => {
   const problems = [];
   for (const [name, text] of [['README.md', readme], ['REVIEWER_GUIDE.md', guide], ['REVIEWER_SEED_PLAN.md', seedPlan],
@@ -490,7 +505,7 @@ test('the seed capsules are default capsules, so the 90-day retention is the sho
 });
 
 // 393-F3: since platform #1909 a ChatGPT OAuth client sees only the
-// profile (17 tools since platform #2211), so each capture instruction must name the client it uses.
+// profile (22 tools since platform #2435), so each capture instruction must name the client it uses.
 // 393-R5-1: the platform treats a client as ChatGPT only when it registered
 // dynamically with every redirect URI on https://chatgpt.com, and ChatGPT
 // developer mode never shows the raw tools/list. So an operator's capture
@@ -574,7 +589,7 @@ function singleCaptureProblems(receipt) {
   return problems;
 }
 
-// A 65-tool hosted tools/list RESULT in the shape the platform serves:
+// A 70-tool hosted tools/list RESULT in the shape the platform serves:
 // @modelcontextprotocol/sdk 1.30.0 with zod 4.6.6 labels every input and
 // output schema JSON Schema draft-07.
 function hostedToolsList(change = tools => tools) {
@@ -660,7 +675,7 @@ test('every capture doc states the real single-capture pass criterion (393-R6-1)
   }
 });
 
-test('the documented commands pass a correct 65-tool hosted capture and fail a drifted one (393-R6-1)', () => {
+test('the documented commands pass a correct 70-tool hosted capture and fail a drifted one (393-R6-1)', () => {
   const { verify, receipt } = runCaptureCommands(hostedToolsList());
   assert.equal(verify.status, 1, 'one server-boundary capture is unknown, so the verifier exits 1');
   assert.equal(receipt.referenceToolCount, catalog.tools.length);
