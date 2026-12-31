@@ -98,8 +98,8 @@ test('first generation creates only the five shared files and preserves route ve
   assert.deepEqual(verifyPluginSkills(root, baseline).routes.map(route => route.version), ['0.1.0', '1.0.5']);
 }));
 
-test('CRLF normalization is scoped text parity, not raw equality or a content-version change', () => fixture(({ root, put, baseline, skill }) => {
-  put(`${canonical}/SKILL.md`, skill.replace(/\n/g, '\r\n'));
+test('CRLF normalization is scoped text parity, not raw equality or a content-version change', () => fixture(({ root, put, baseline }) => {
+  put(`${canonical}/references/a2a.md`, '# Reference\r\n');
   const report = verifyPluginSkills(root, baseline);
   assert.equal(report.rawByteParity, false);
   assert.ok(report.routes.every(route => !route.contentChanged));
