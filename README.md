@@ -169,8 +169,8 @@ platform API capabilities remain authoritative.
 ## Claude Code and Grok (preview) plugin
 
 The Claude plugin in `plugins/claude/dharma-agent-fabric` packages the same
-remote MCP server with the `dharma-agent-fabric-setup` skill submitted in OpenAI
-plugin version 1.0.3. Install it from this repository's marketplace:
+remote MCP server with two skills. It installs nothing on the computer. Install
+the plugin from this repository's marketplace:
 
 ```bash
 claude plugin marketplace add dharma-ai-labs/dharma-agent-fabric
@@ -182,7 +182,7 @@ server uses standard MCP OAuth with dynamic client registration and PKCE, so no
 API key is needed. Validate changes with
 `claude plugin validate --profile directory --strict plugins/claude/dharma-agent-fabric`.
 
-Grok support is a preview, not GA. The same plugin (version 1.0.12) installs in the Grok CLI:
+Grok support is a preview, not GA. The same plugin (version 1.0.13) installs in the Grok CLI:
 
 ```bash
 grok plugin marketplace add dharma-ai-labs/dharma-agent-fabric

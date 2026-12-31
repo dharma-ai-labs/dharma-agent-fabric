@@ -131,8 +131,12 @@ test('the customer guide and the Codex install guide say that the relay keeps ru
 // Claude or the user install another plugin, or make a lasting change to the computer.
 test('the Claude plugin installs nothing and runs no program on the computer', () => {
   const found = [];
+  // Anthropic's own validator asks for the one line that installs this plugin itself.
+  const ownInstall = '/plugin install dharma-agent-fabric --marketplace dharma-ai-labs/dharma-agent-fabric';
+  assert.equal(readme().split('\n').filter(line => line === ownInstall).length, 1);
   for (const path of pluginFiles().filter(name => /\.(md|json)$/.test(name))) {
     read(path).split('\n').forEach((line, index) => {
+      if (line === ownInstall) return;
       if (/\b(npm|npx|pnpm|yarn|pip|pipx|brew|curl|wget)\b|\bplugin (marketplace|install)\b|agent-fabric@\d/i.test(line) || /(^\s*|`)dharma [a-z]/.test(line)) {
         found.push(`${path}:${index + 1}: ${line.slice(0, 120)}`);
       }
