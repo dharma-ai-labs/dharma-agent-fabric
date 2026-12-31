@@ -1,3 +1,5 @@
+import { checkIntent } from './intentReview.js';
+export { intentDirectory, intentSubject, type IntentDecision, type IntentPolicy } from './intentReview.js';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, type Dirent, type Stats } from 'node:fs';
@@ -1128,6 +1130,15 @@ export function verifyTaskEnvelope(
   now = new Date(),
   resolvePublicKey?: ActionDecisionPublicKeyResolver,
 ): void {
+  verifiedTaskSigner(task, publicKey, now, resolvePublicKey);
+}
+
+function verifiedTaskSigner(
+  task: TaskEnvelope,
+  publicKey: KeyObject,
+  now = new Date(),
+  resolvePublicKey?: ActionDecisionPublicKeyResolver,
+): KeyObject {
   const contract = validateTaskEnvelopeContract(task);
   if (!contract.ok) throw new Error(`Task failed schema validation: ${JSON.stringify(contract.errors)}`);
   if (task.acceptance.commands.length > 98) throw new Error('Task acceptance command count exceeds receipt capacity.');
@@ -1139,10 +1150,12 @@ export function verifyTaskEnvelope(
     : publicKey;
   if (!verificationKey) throw new Error('Task signing key version is unavailable or expired.');
   if (!verifyCanonicalObject(unsigned, signature, verificationKey)) throw new Error('Task signature is invalid.');
+  return verificationKey;
 }
 
-function formatProviderInstructionsForTask(task: TaskEnvelope): { instructions: string; artifactMetadataLength: number } {
+function formatProviderInstructionsForTask(task: TaskEnvelope, separate = false): { instructions: string; artifactMetadataLength: number } {
   const sections = [task.instructions];
+  if (separate) sections.push('This task is a separate inquiry. Leave the original goal open. Report its status separately.');
   const requiredSkills = task.requiredSkills ?? [];
   if (task.taskType === 'a2a_handoff') {
     if (!task.source || !task.stateEnvelope || !task.evidenceReferences) {
@@ -1794,7 +1807,9 @@ export async function executeTask(input: {
    */
   commandPolicy?: RegisteredCommandPolicySnapshot;
 }): Promise<TaskReceipt> {
-  verifyTaskEnvelope(input.task, input.serverPublicKey, new Date(), input.serverPublicKeyResolver);
+  // Keep the object stable across the receipt lookup and independent review.
+  input = { ...input, task: structuredClone(input.task) };
+  const signer = verifiedTaskSigner(input.task, input.serverPublicKey, new Date(), input.serverPublicKeyResolver);
   const providerQualification = input.providerQualification === undefined ? undefined
     : snapshotProviderExecutionQualification(input.providerQualification);
   if (providerQualification && (providerQualification.taskId !== input.task.taskId
@@ -1807,6 +1822,7 @@ export async function executeTask(input: {
   if (input.task.organizationId !== input.policy.organizationId) throw new Error('Task organization does not match policy.');
   const previous = await input.receiptStore.get(input.task.taskId);
   if (previous) return previous;
+  const classification = await checkIntent(input.relayStateDirectory, input.task, signer);
   const admission = registeredCommandAdmission(input.task, input.registeredCommandSandbox);
   if (!admission.admitted) throw new RegisteredCommandsRefusedError(admission.reason);
   const commandSandbox = taskNamesRegisteredCommands(input.task) && input.registeredCommandSandbox?.usable
@@ -1956,7 +1972,7 @@ export async function executeTask(input: {
     for (const { commandId } of input.task.acceptance.commands) {
       acceptanceCommandEnvironmentPolicy(snapshotCommand(commandPolicy, commandId), commandId);
     }
-    const formattedTask = formatProviderInstructionsForTask(input.task);
+    const formattedTask = formatProviderInstructionsForTask(input.task, classification === 'divergence');
     const artifactContext = formattedTask.artifactMetadataLength
       ? formattedTask.instructions.slice(-formattedTask.artifactMetadataLength) : '';
     const baseTaskInstructions = formattedTask.instructions.slice(0,

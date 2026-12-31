@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.dharma-ai.io/intent-review/v1",
+  "type": "object",
+  "properties": {
+    "decision": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "dharma.intent-review/v1"
+        },
+        "subject": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "interpretation": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "goal": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:@-]{0,139}$"
+        },
+        "classification": {
+          "enum": [
+            "refinement",
+            "extension",
+            "divergence",
+            "substitution"
+          ]
+        },
+        "comparison": {
+          "type": "object",
+          "properties": {
+            "meaning": {
+              "enum": [
+                "preserved",
+                "extended",
+                "changed"
+              ]
+            },
+            "mechanism": {
+              "enum": [
+                "preserved",
+                "extended",
+                "changed"
+              ]
+            },
+            "variable": {
+              "enum": [
+                "preserved",
+                "extended",
+                "changed"
+              ]
+            },
+            "outcome": {
+              "enum": [
+                "preserved",
+                "extended",
+                "changed"
+              ]
+            }
+          },
+          "required": [
+            "meaning",
+            "mechanism",
+            "variable",
+            "outcome"
+          ],
+          "additionalProperties": false
+        },
+        "reason": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      },
+      "required": [
+        "schema",
+        "subject",
+        "interpretation",
+        "goal",
+        "classification",
+        "comparison",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "signature": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "approval": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "decision",
+    "signature",
+    "approval"
+  ],
+  "additionalProperties": false
+}

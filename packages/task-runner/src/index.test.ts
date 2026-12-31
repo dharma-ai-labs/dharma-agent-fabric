@@ -26,6 +26,7 @@ import {
   FileTaskReceiptStore,
   providerInstructionsForTask,
   verifyTaskEnvelope,
+  intentDirectory, intentSubject, type IntentDecision, type IntentPolicy,
   type ProviderTaskExecutor,
   type TaskEnvelope,
 } from './index.js';
@@ -65,6 +66,150 @@ function standInSpawn(command: string, argv: readonly string[], options: object)
 }
 mock.method(childProcess, 'spawn', standInSpawn);
 syncBuiltinESMExports();
+
+test('wave interference cannot silently become a cue removal task', async (t) => {
+  const fixture = await requiredArtifactFixture(t, []);
+  const task = fixture.signed({
+    taskType: 'a2a_handoff',
+    instructions: 'Remove the misleading mark and count correct answers.',
+    source: { taskId: randomUUID(), endpointId: randomUUID() },
+    stateEnvelope: {
+      intent: 'Vary wave spacing and track losses and returns.',
+      evidence_used: ['root'], known_state: { direction: { goal: 'wave' } },
+      unknown_or_missing_state: [], allowed_next_actions: ['inspect'], blocked_actions: ['publish'],
+      decision_authority: 'root', tool_results: [],
+    },
+    evidenceReferences: [{ trajectoryId: randomUUID(), revision: 1, capsuleHash: 'sha256:' + 'a'.repeat(64) }],
+  });
+  let calls = 0;
+  await assert.rejects(executeTask({ ...fixture.input, task, providerExecutor: async () => {
+    calls++;
+    return fixture.providerResult;
+  } }), /Intent review required/);
+  assert.equal(calls, 0);
+});
+
+test('an independent decision binds the original request, task and goal', async (t) => {
+  const fixture = await requiredArtifactFixture(t, []);
+  const task = fixture.signed({ instructions: 'Check whether a cue changes route accuracy.' });
+  const reviewer = generateKeyPairSync('ed25519');
+  const owner = generateKeyPairSync('ed25519');
+  const directory = intentDirectory(fixture.input.relayStateDirectory, task);
+  await mkdir(directory, { recursive: true });
+  const policy: IntentPolicy = {
+    schema: 'dharma.intent-policy/v1', organizationId: task.organizationId, workspaceId: task.workspaceId,
+    originalGoal: 'wave', expression: 'PRIVATE-ORIGINAL: measure wave recurrence.',
+    reviewerKey: reviewer.publicKey.export({ format: 'pem', type: 'spki' }).toString(),
+    ownerKey: owner.publicKey.export({ format: 'pem', type: 'spki' }).toString(),
+  };
+  const store = async (name: string, obj: unknown) => writeFile(resolve(directory, name), JSON.stringify(obj));
+  await store('policy.json', policy);
+  const subject = intentSubject(task, policy);
+  const decision: IntentDecision = {
+    schema: 'dharma.intent-review/v1', subject, interpretation: 'Remove a mark.', goal: 'wave',
+    classification: 'refinement', reason: 'PRIVATE-REVIEW: the mechanism changed.',
+    comparison: { meaning: 'changed', mechanism: 'changed', variable: 'changed', outcome: 'changed' },
+  };
+  let calls = 0;
+  const run = (value = task) => executeTask({ ...fixture.input, task: value, providerExecutor: async (input) => {
+    calls++;
+    assert.match(input.instructions, /separate inquiry/);
+    assert.doesNotMatch(input.instructions, /PRIVATE-|PUBLIC KEY/);
+    return fixture.providerResult;
+  } });
+  const attempt = (approval: string | null = null, key = reviewer.privateKey) =>
+    store(subject.slice(7) + '.json', { decision, signature: signCanonicalObject(decision, key), approval });
+  await assert.rejects(run(), /Intent review required/);
+  await attempt();
+  await assert.rejects(run(), /Intent review required/);
+  decision.classification = 'divergence';
+  await attempt();
+  await assert.rejects(run(), /Intent review required/);
+  decision.goal = 'reader';
+  await attempt(null, owner.privateKey);
+  await assert.rejects(run(), /Intent review required/);
+  await attempt();
+  await assert.rejects(run(fixture.signed({ instructions: 'Unreviewed change' })), /Intent review required/);
+  await store('policy.json', { ...policy, expression: 'Unreviewed source' });
+  await assert.rejects(run(), /Intent review required/);
+  await store('policy.json', policy);
+  assert.equal(calls, 0);
+  assert.equal((await run()).status, 'completed');
+  await run();
+  assert.equal(calls, 1);
+});
+
+test('a substitution needs a separate owner signature for that exact decision', async (t) => {
+  const fixture = await requiredArtifactFixture(t, []);
+  const task = fixture.signed();
+  const reviewer = generateKeyPairSync('ed25519');
+  const owner = generateKeyPairSync('ed25519');
+  const directory = intentDirectory(fixture.input.relayStateDirectory, task);
+  await mkdir(directory, { recursive: true });
+  const policy: IntentPolicy = {
+    schema: 'dharma.intent-policy/v1', organizationId: task.organizationId, workspaceId: task.workspaceId,
+    originalGoal: 'arrival', expression: 'Measure arrival delays.',
+    reviewerKey: reviewer.publicKey.export({ format: 'pem', type: 'spki' }).toString(),
+    ownerKey: owner.publicKey.export({ format: 'pem', type: 'spki' }).toString(),
+  };
+  await writeFile(resolve(directory, 'policy.json'), JSON.stringify(policy));
+  const subject = intentSubject(task, policy);
+  const decision: IntentDecision = {
+    schema: 'dharma.intent-review/v1', subject, interpretation: 'Collect booking delays.', goal: 'booking',
+    classification: 'substitution', reason: 'The endpoint changed.',
+    comparison: { meaning: 'changed', mechanism: 'preserved', variable: 'changed', outcome: 'changed' },
+  };
+  const run = async (approval: string | null) => {
+    await writeFile(resolve(directory, subject.slice(7) + '.json'), JSON.stringify({
+      decision, signature: signCanonicalObject(decision, reviewer.privateKey), approval,
+    }));
+    return executeTask({ ...fixture.input, task, providerExecutor: async () => fixture.providerResult });
+  };
+  await assert.rejects(run(null), /Intent review required/);
+  await assert.rejects(run(signCanonicalObject({ approveSubstitution: decision }, reviewer.privateKey)), /Intent review required/);
+  const stale = signCanonicalObject({ approveSubstitution: decision }, owner.privateKey);
+  decision.reason = 'Owner changed the endpoint.';
+  await assert.rejects(run(stale), /Intent review required/);
+  assert.equal((await run(signCanonicalObject({ approveSubstitution: decision }, owner.privateKey))).status, 'completed');
+});
+
+test('a protected workspace accepts preserved and extended goals only with a complete review', async (t) => {
+  const fixture = await requiredArtifactFixture(t, []);
+  const reviewer = generateKeyPairSync('ed25519');
+  const owner = generateKeyPairSync('ed25519');
+  const task = fixture.signed({ instructions: 'Measure visibility at two more spacings.' });
+  const directory = intentDirectory(fixture.input.relayStateDirectory, task);
+  const policy: IntentPolicy = {
+    schema: 'dharma.intent-policy/v1', organizationId: task.organizationId, workspaceId: task.workspaceId,
+    originalGoal: 'wave', expression: 'Track visibility across spacings.',
+    reviewerKey: reviewer.publicKey.export({ format: 'pem', type: 'spki' }).toString(),
+    ownerKey: owner.publicKey.export({ format: 'pem', type: 'spki' }).toString(),
+  };
+  await mkdir(directory, { recursive: true });
+  const run = (signed: TaskEnvelope) => executeTask({ ...fixture.input, task: signed, providerExecutor: async () => fixture.providerResult });
+  await assert.rejects(run(task), /Intent review required/);
+  const policyPath = resolve(directory, 'policy.json');
+  await writeFile(policyPath, JSON.stringify(policy));
+  for (const label of ['refinement', 'extension'] as const) {
+    const signed = fixture.signed({ instructions: task.instructions, taskId: randomUUID(), nonce: randomUUID() });
+    const subject = intentSubject(signed, policy);
+    const decision: IntentDecision = {
+      schema: 'dharma.intent-review/v1', subject, interpretation: 'Check spacing.', goal: 'wave',
+      classification: label, reason: 'The observation stays the same.',
+      comparison: { meaning: 'preserved', mechanism: 'preserved', variable: label === 'extension' ? 'extended' : 'preserved',
+        outcome: 'preserved' },
+    };
+    const save = async (item: unknown) => writeFile(resolve(directory, subject.slice(7) + '.json'),
+      JSON.stringify({ decision: item, signature: signCanonicalObject(item, reviewer.privateKey), approval: null }));
+    await save({ ...decision, comparison: { ...decision.comparison, outcome: 'unknown' } });
+    await assert.rejects(run(signed), /Intent review required/);
+    await save(decision);
+    await writeFile(policyPath, JSON.stringify({ ...policy, workspaceId: 'another' }));
+    await assert.rejects(run(signed), /Intent review required/);
+    await writeFile(policyPath, JSON.stringify(policy));
+    assert.equal((await run(signed)).status, 'completed');
+  }
+});
 
 async function requiredArtifactFixture(t: TestContext, requiredArtifacts: string[]) {
   const root = await mkdtemp(resolve(tmpdir(), 'dharma-required-artifact-'));
