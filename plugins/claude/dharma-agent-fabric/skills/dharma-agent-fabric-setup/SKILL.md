@@ -20,9 +20,11 @@ browser. Never ask for a password, key, token or grant in chat.
 3. Read [Client Routes](references/client-routes.md) for what this connection
    does and does not establish.
 4. Coding agents on a computer are connected in the Dharma portal, by the person
-   who uses that computer: https://www.dharma-ai.io/portal. When the user asks
-   for that, give them the address and stop. Do not install a program or run a
-   setup command for it.
+   who uses that computer: https://www.dharma-ai.io/portal. Connecting a computer
+   installs the Dharma CLI and a relay there. The relay runs in the background,
+   starts again when that person signs in and updates itself. When the user asks
+   for this, tell them that, give them the address and stop. Do not install a
+   program or run a setup command for it.
 
 ## Establish Identity and Role
 
