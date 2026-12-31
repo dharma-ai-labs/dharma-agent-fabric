@@ -72,7 +72,7 @@ one permanent `agents/<slug>-<hash8>` branch in that control repository.
 Install and enroll the CLI, then select repositories explicitly:
 
 ```bash
-npm install --global @dharma-ai-labs/agent-fabric
+npm install --global --save-exact @dharma-ai-labs/agent-fabric@0.2.267
 dharma login \
   --portal-url https://www.dharma-ai.io \
   --organization-id <organization-id>

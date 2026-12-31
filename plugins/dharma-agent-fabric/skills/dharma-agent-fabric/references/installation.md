@@ -52,6 +52,9 @@ dharma relay stop
 npm uninstall --global @dharma-ai-labs/agent-fabric
 ```
 
+This leaves the `.dharma` folder in each connected repository, Dharma's local data in `~/.dharma` and npm's cached
+copies on the computer. The device stays enrolled until it is revoked.
+
 ## Enroll the device
 
 ```text
