@@ -68,9 +68,9 @@ these cases:
 | `fabric_remediation_merge_pr` | organization admins | the organization's GitHub repository: merges one exact approved remediation pull request, keeping the head, provenance, check and approval gates |
 | `fabric_release_skill`, `fabric_rollout_*`, `fabric_remediation_release`, `fabric_remediation_expand`, `fabric_remediation_rollback` and the matching control-agent execution tools | organization admins | signed skill installations on the organization's own endpoints and runtimes |
 
-The ChatGPT app declares only the 17 tools in the ChatGPT profile (see
-`README.md`). Of the tools in this table, only `fabric_dispatch_task` is in
-it. ChatGPT cannot create a control-agent conversation or send it a message.
+The ChatGPT app declares only the 16 tools in the ChatGPT profile (see
+`README.md`), all reads. None of the tools in this table is in it; since
+1.0.6 that includes `fabric_dispatch_task`. ChatGPT cannot create a control-agent conversation or send it a message.
 It can list conversations with `fabric_control_agent_list_sessions`: a member
 sees only the conversations they created, and organization owners and admins
 see every conversation in the organization.

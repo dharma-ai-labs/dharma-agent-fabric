@@ -27,17 +27,17 @@ adds a second agent to the agent listing. The seed provisions it up front, so
 TC-2 sees the same two agents however often and in whatever order the cases
 run.
 
-Writes (task dispatch) and cases that consume state (a rollback that only works once, an analysis window, a
+Writes (task dispatch, from other MCP clients only since 1.0.6) and cases that consume state (a rollback that only works once, an analysis window, a
 model-written answer) are not submitted. They are guided checks in
 `REVIEWER_GUIDE.md`. A Dharma operator shows them in a separate guided-check
 organization, built with the steps below as its own seed build, with its own
 placeholder values and its own trajectory IDs, never in the reviewer
 organization.
 
-The one write tool the app declares, `fabric_dispatch_task`, is still
-callable by the reviewer account, and nothing on the server stops a
-`developer` member from calling it. With the seed device's relay stopped, a
-dispatched task stays `offered` and changes no submitted case. TC-3 lists up
+Since 1.0.6 the app declares no write tool: `fabric_dispatch_task` is not in
+the ChatGPT app, so the reviewer cannot dispatch a task from ChatGPT. Other
+MCP clients keep it; with the seed device's relay stopped, a task dispatched
+from one stays `offered` and changes no submitted case. TC-3 lists up
 to 50 rows, checks T5 to T1 in order and allows rows newer than T5. The
 ChatGPT app has no tool that creates a control-agent conversation or sends a
 message (the 1.0.5 profile leaves out
@@ -309,15 +309,15 @@ the receipt. If the seed is 60 days old or older, rebuild it (see Reset).
 
    ChatGPT developer mode never shows the raw `tools/list`, so check the
    ChatGPT side there, on the connector from step 1: the tool list ChatGPT
-   shows for the connector must be exactly the 17 tools marked
+   shows for the connector must be exactly the 16 tools marked
    `chatgptProfile: true` in `mcp-tool-catalog.json`:
    `fabric_get_identity`, `fabric_list_devices`, `fabric_list_agents`,
    `fabric_list_repository_agents`, `fabric_get_instructions`,
    `fabric_list_workspaces`, `fabric_list_trajectories`,
    `fabric_get_trajectory_evidence`, `fabric_list_failure_atlas`,
    `fabric_list_remediations`, `fabric_list_tasks`, `fabric_list_a2a`,
-   `fabric_list_skills`, `fabric_list_evals`, `fabric_list_usage`,
-   `fabric_dispatch_task` and `fabric_control_agent_list_sessions`. Then
+   `fabric_list_skills`, `fabric_list_evals`, `fabric_list_usage` and
+   `fabric_control_agent_list_sessions`. Then
    ask ChatGPT to call a tool outside that list, for example
    `fabric_list_learning_policies` (read-only, so no write runs). The
    operator can observe only the ChatGPT side: ChatGPT
@@ -352,7 +352,7 @@ operation:
 
 | Cause | Effect on submitted cases | Reset |
 | --- | --- | --- |
-| `fabric_dispatch_task` called in the reviewer organization | Adds one task with status `offered` (the relay is stopped, so it never runs). No submitted case lists tasks. | None needed |
+| `fabric_dispatch_task` called in the reviewer organization (possible only from a non-ChatGPT MCP client since 1.0.6) | Adds one task with status `offered` (the relay is stopped, so it never runs). No submitted case lists tasks. | None needed |
 | A control-agent conversation created or messaged in the reviewer organization (possible only from the Dharma portal, the Agent Fabric CLI or a non-ChatGPT MCP client, not from the ChatGPT app) | A new conversation appears in its creator's list; a message also records a managed trajectory, the newest row above T5, which TC-3 allows. The step 6 and step 7 readbacks then differ. | Rebuild before the next review round |
 | Seed age reaches 60 days (capsule retention, see Seed age) | Approaches the 90-day tombstone that changes TC-4 | Rebuild before the next review round |
 | Relay restarted, another agent or device added, or any other change to the steps 6 and 7 readbacks | Changes TC-2 or TC-3 | Rebuild before the next review round |
