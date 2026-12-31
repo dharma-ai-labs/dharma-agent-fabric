@@ -18,8 +18,9 @@ type Grant = {
 };
 
 type Launch = (command: string, args: string[], options: SpawnSyncOptions) => { status: number | null; error?: Error };
+const hidden: Launch = (command, args, options) => spawnSync(command, args, { ...options, windowsHide: true });
 
-export function openWindowsThread(id: string, run: Launch = spawnSync, platform: NodeJS.Platform = process.platform): boolean {
+export function openWindowsThread(id: string, run: Launch = hidden, platform: NodeJS.Platform = process.platform): boolean {
   if (platform !== 'win32' || !uuid.test(id)) return false;
   const launch = run('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
     ['-NoProfile', '-NonInteractive', '-Command', "Start-Process -ErrorAction Stop -FilePath 'codex://threads/" + id + "'"],
