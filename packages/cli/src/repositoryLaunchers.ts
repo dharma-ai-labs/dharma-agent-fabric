@@ -14,6 +14,9 @@ type LauncherRuntime = {platform: NodeJS.Platform; nodeDirectory: string; npmCli
 // Executable names of the local provider adapters. A launcher prepends the bin directories of the ones set up.
 const PROVIDER_COMMANDS = ['codex', 'claude', 'agy', 'hermes'] as const;
 export type ProviderCommand = typeof PROVIDER_COMMANDS[number];
+const OWN_DIRECTORY = 'export DHARMA_LAUNCH_DIRECTORY="$PWD"\ncd /\n';
+const WINDOWS_OWN_DIRECTORY = 'set "NoDefaultCurrentDirectoryInExePath=1"\r\nset "DHARMA_LAUNCH_DIRECTORY=%CD%"\r\n'
+  + 'cd /d "%SystemRoot%" || exit /b 1\r\n';
 const quotedPath = (path: string) => `'${path.replace(/'/g, "'\\''")}'`;
 // When the check names an entry others can write, setup's error names it and the chmod that fixes it, as `dharma
 // status` does (GA clean-host finding, CLI 0.2.231).
@@ -59,8 +62,12 @@ export function stableRepositoryLauncherContents(version: string,
   if (!VERSION.test(version)) throw new Error('Managed launcher version is invalid.');
   // Preserve journal/rollback bytes; newly extracted packages must not inherit group-writable modes.
   const [major, minor, patch] = version.split('-')[0]!.split('.').map(Number);
-  const privatePackageFiles = major! > 0 || minor! > 2 || minor === 2 && patch! >= 206;
-  let shellEnvironment = '', windowsEnvironment = '';
+  const since = (release: number) => major! > 0 || minor! > 2 || minor === 2 && patch! >= release;
+  const privatePackageFiles = since(206);
+  // Start npm from a fixed directory; the CLI returns to the recorded one (launchDirectory.ts).
+  const ownDirectory = since(267);
+  const windowsLocal = 'setlocal DisableDelayedExpansion\r\n';
+  let shellEnvironment = '', windowsEnvironment = ownDirectory ? windowsLocal : '';
   if (runtime) {
     const directory = runtime.nodeDirectory;
     if (!directory || directory.length > 4096 || /[\r\n\0]/.test(directory)
@@ -69,7 +76,7 @@ export function stableRepositoryLauncherContents(version: string,
     }
     if (runtime.platform === 'win32') {
       if (directory.includes('"')) throw new Error('Managed launcher runtime directory is invalid.');
-      windowsEnvironment = `setlocal DisableDelayedExpansion\r\nset "PATH=${directory.replace(/%/g, '%%')};%PATH%"\r\n`;
+      windowsEnvironment = `${windowsLocal}set "PATH=${directory.replace(/%/g, '%%')};%PATH%"\r\n`;
     } else shellEnvironment = `export PATH='${directory.replace(/'/g, "'\\''")}':"$PATH"\n`;
   }
   const invocation = `npm exec --yes -- @dharma-ai-labs/agent-fabric@${version}`;
@@ -95,6 +102,10 @@ export function stableRepositoryLauncherContents(version: string,
       shellEnvironment += `export PATH='${directory.replace(/'/g, "'\\''")}':"$PATH"\n`;
     }
   }
+  if (ownDirectory) {
+    shellEnvironment += OWN_DIRECTORY;
+    windowsEnvironment += WINDOWS_OWN_DIRECTORY;
+  }
   return { shell: `#!/bin/sh\n${shellEnvironment}${privatePackageFiles ? 'umask 077\n' : ''}exec ${shellInvocation} "$@"\n`,
     windows: `@echo off\r\n${windowsEnvironment}${invocation} %*\r\n` };
 }
@@ -103,8 +114,8 @@ function recordedRuntime(version: string, launchers: Launchers, platform: NodeJS
   try {
     if (typeof launchers.shell !== 'string' || typeof launchers.windows !== 'string'
       || launchers.shell.length > 16384 || launchers.windows.length > 16384) return undefined;
-    // Normalize only for parsing. Exact regeneration below still requires both protection clauses.
-    let shell = launchers.shell.replace('\numask 077\nexec ', '\nexec ')
+    // Normalize only for parsing. Exact regeneration below still requires every protection clause.
+    let shell = launchers.shell.replace(`\n${OWN_DIRECTORY}umask 077\nexec `, '\nexec ').replace('\numask 077\nexec ', '\nexec ')
       .replace(' exec --yes --umask=077 -- ', ' exec --yes -- ');
     const providerPrefix = platform === 'linux'
       ? shell.match(/^#!\/bin\/sh\nexport PATH='([^\n]*)':"\$PATH"\n((?:export PATH='[^\n]*':"\$PATH"\n)+)/) : undefined;
