@@ -102,7 +102,7 @@ test('every mention of installing the CLI names one exact version', () => {
   const versions = new Set();
   // The plugin README links to the customer guide, and the repository README is the first page a reader sees.
   for (const path of [...pluginFiles().filter(name => /\.(md|json)$/.test(name)), 'README.md', 'docs/onboarding/customer-guide.md']) {
-    for (const [, version] of read(path).matchAll(/npm (?:install|exec|i)\b[^\n`]*@dharma-ai-labs\/agent-fabric(\S*)/g)) {
+    for (const [, version] of read(path).matchAll(/npm (?:install|exec|i)\b[^\n`]*@dharma-ai-labs\/agent-fabric(?!-)(\S*)/g)) {
       assert.match(version, /^@\d+\.\d+\.\d+(?:`|$)/, `${path} installs an unpinned CLI`);
       versions.add(version.match(/^@\d+\.\d+\.\d+/)[0]);
     }
