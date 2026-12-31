@@ -156,6 +156,14 @@ test('the README and both skills say that computers are connected in the Dharma 
   }
 });
 
+test('the plugin says what connecting a computer installs there, and what the CLI guide tool returns', () => {
+  for (const path of ['README.md', 'skills/dharma-agent-fabric-setup/SKILL.md', 'skills/dharma-agent-fabric/references/installation.md']) {
+    const text = read(`${PLUGIN}/${path}`).replace(/\s+/g, ' ');
+    assert.match(text, /installs the Dharma CLI and a relay there\. The relay runs in the background, starts again when that person signs in and updates itself/, path);
+  }
+  assert.match(readme(), /`fabric_get_cli_guide` returns text about connecting a computer, with the CLI's install command\. It installs nothing and reads no organization data\./);
+});
+
 test('the README describes every served tool that sends, publishes, pays, removes or changes access', () => {
   const text = readme();
   const tools = served();
