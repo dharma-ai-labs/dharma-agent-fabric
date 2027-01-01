@@ -770,7 +770,7 @@ test('supervised recovery opens only the bound reply, survives restart and waits
       f.at(elapsed);
       const controller = new AbortController();
       const loop = sessionWatchCommand(new Map<string, string | boolean>([['provider','codex'],['name','ef'],
-        ['allow-wake',true],['supervisor-pid',supervisorPid()]]), f.host, () => port, controller.signal);
+        ['allow-wake',true],['interval-ms','1000'],['supervisor-pid',supervisorPid()]]), f.host, () => port, controller.signal);
       try {
         await until(async () => (await readSessionWatchStatusRecord(f.home, 'ef'))?.lastTickAt === f.host.now().toISOString());
       } finally { controller.abort(); await loop; }
