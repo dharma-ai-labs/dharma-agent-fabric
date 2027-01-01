@@ -210,7 +210,7 @@ import {inspectNamedCodexRecoveryToolDeclaration} from './codexSigningRecoveryTo
 import {captureCredentialEnvironment, credentialVariable, relayChildEnvironment} from './credentialEnvironment.js';
 import {smokeCommandPolicy} from './smokeCommandEnvironment.js';
 
-const VERSION = '0.2.269';
+const VERSION = '0.2.270';
 const USAGE = CLI_USAGE;
 const execFileAsync = promisify(execFile);
 const LOCAL_PROVIDER_IDS = ['codex', 'claude', 'agy', 'hermes'] as const;
@@ -2640,7 +2640,9 @@ async function startRelayDaemon(policyPath: string) {
   if (supervisorState === 'stopped' || hostPending) {
     const startupBackend = startup.backend;
     // A setup turn cannot own a supervisor intended to outlive that turn.
-    if (hostScope || startupBackend === 'container-entrypoint' || startupBackend === 'systemd-user') {
+    // launchd already runs this entry and restarts it forever; a detached supervisor beside it would only hold its lock.
+    if (hostScope || startupBackend === 'container-entrypoint' || startupBackend === 'systemd-user'
+      || startupBackend === 'launchd-user' && startup.state === 'enabled') {
       await step(() => startRelayAutostart({ home: dharmaHome() }));
     } else {
       await step(async () => {
@@ -2653,13 +2655,15 @@ async function startRelayDaemon(policyPath: string) {
     }
   }
   let supervisorReady = false;
-  for (let attempt = 0; attempt < 80; attempt += 1) {
+  // The macOS entry starts through npm, which can download the release first.
+  const attempts = startup.backend === 'launchd-user' ? 480 : 80;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
     await hostScope?.assert();
     if (await ownedSupervisorReady()) {
       supervisorReady = true;
       break;
     }
-    if (attempt < 79) await new Promise((resolveWait) => setTimeout(resolveWait, 250));
+    if (attempt < attempts - 1) await new Promise((resolveWait) => setTimeout(resolveWait, 250));
   }
   if (!supervisorReady) throw new Error('The relay supervisor did not become ready after bootstrap.');
   // A relay that was already running may sit in its credential retry after this setup changed the enrollment.
@@ -2946,7 +2950,7 @@ async function superviseRelayCodexQueueWatchers(signal: AbortSignal) {
   const home = dharmaHome();
   await superviseCodexQueueWatchers({ signal, plan,
     start: async target => startCodexQueueWatcherProcess({ execPath: process.execPath, entry: fileURLToPath(import.meta.url),
-      target, codexCommand: await relayVerifiedCodexPath(), supervisorPid: process.pid, env: relayChildEnvironment(), home }),
+      target, codexCommand: await relayVerifiedCodexPath({ env: relayChildEnvironment() }), supervisorPid: process.pid, env: relayChildEnvironment(), home }),
     record: async (name, value) => {
       const at = new Date().toISOString();
       await writeSessionWatchRecord(home, name, 'supervisor', { schema: 'dharma.session-watch-supervisor/v1', name, ...value,
