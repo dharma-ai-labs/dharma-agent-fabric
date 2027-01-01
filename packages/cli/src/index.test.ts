@@ -3483,6 +3483,30 @@ test('Agy activation attestation proves the invoked skill token without unsafe p
   assert.doesNotMatch(String(observed.argv?.[2]), /sha256:aaaaaaaa/);
 });
 
+test('Agy activation attestation lets Agy read the one skill file that it only lists', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dharma-agy-attestation-request-'));
+  const skillPath = join(root, 'SKILL.md');
+  await writeFile(skillPath, 'Dharma activation token: `sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`\n');
+  let argv: string[] = [];
+  let timeout = 0;
+  await attestAgySkillActivation({
+    skillId: 'dharma-remediation',
+    skillPath,
+    workspace: root,
+    challenge: 'agy-test-challenge',
+    execute: async (_executable, args, options) => { argv = args; timeout = options.timeout; return { stdout: '{}' }; },
+  });
+  const prompt = String(argv[2]);
+  assert.doesNotMatch(prompt, /Do not use tools/, 'Agy 1.6 shows its model only where the skill is, not its text');
+  assert.match(prompt, /read only its SKILL\.md from your list of installed skills/);
+  assert.match(prompt, /Use no other tool and read no other file/);
+  assert.match(prompt, /If the skill is not in your list, leave activationToken empty/);
+  assert.equal(prompt.includes(root), false, 'the request must not say where the file is');
+  const printSeconds = Number(String(argv[argv.indexOf('--print-timeout') + 1]).replace(/s$/, ''));
+  assert.ok(printSeconds >= 180, `Agy needed up to 100 seconds with its own model, the limit is ${printSeconds}`);
+  assert.ok(timeout > printSeconds * 1_000, 'Agy reports its own timeout before the process is stopped');
+});
+
 test('Agy activation attestation uses a model that the environment names', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dharma-agy-attestation-model-'));
   const skillPath = join(root, 'SKILL.md');
