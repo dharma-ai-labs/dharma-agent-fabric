@@ -352,17 +352,29 @@ test('macOS launchd runs, reports, restarts and removes a real startup entry', {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dharma-launchd-')));
   const launcher = join(root, 'dharma');
   // Like the relay, it needs a moment to stop.
-  await writeFile(launcher, "#!/bin/sh\ntrap 'sleep 2; exit 0' TERM\nsleep 600 &\nwait\n", { mode: 0o700 });
+  await writeFile(launcher, `#!/bin/sh\necho run >> '${join(root, 'starts')}'\ntrap 'sleep 2; exit 0' TERM\nsleep 600 &\nwait\n`, { mode: 0o700 });
   const options = { platform: 'darwin' as const, home: join(root, 'home'), userHome: root, workspace: root,
     launcher, policy: join(root, 'policy.json'), version: '0.2.130' };
   const service = `gui/${process.getuid!()}/io.dharma.agent-fabric.relay`;
   const launchctl = (...args: string[]) => spawnSync('/bin/launchctl', args, { encoding: 'utf8', timeout: 30_000, windowsHide: true });
+  const started = async (count: number) => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if ((await readFile(join(root, 'starts'), 'utf8').catch(() => '')).split('\n').length - 1 === count) return;
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    assert.fail(`launchd did not reach start ${count}`);
+  };
+  assert.notEqual(launchctl('print', service).status, 0, 'this computer already has a relay');
   try {
     assert.equal((await enableRelayAutostart(options)).state, 'enabled');
+    assert.equal((await startRelayAutostart(options)).state, 'start_requested');
+    await started(1);
     assert.equal((await enableRelayAutostart({ ...options, preserveStandardAnchor: true })).state, 'enabled');
     await stopRelayAutostart(options);
     assert.equal((await startRelayAutostart(options)).state, 'start_requested');
+    await started(2);
     assert.equal((await enableRelayAutostart({ ...options, version: '0.2.131' })).state, 'enabled');
+    await started(3);
     assert.equal((await disableRelayAutostart(options)).state, 'disabled');
     assert.notEqual(launchctl('print', service).status, 0);
     assert.equal((await enableRelayAutostart(options)).state, 'enabled');
