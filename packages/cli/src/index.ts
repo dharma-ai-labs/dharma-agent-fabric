@@ -9514,7 +9514,8 @@ export async function attestAgySkillActivation(input: {
       activationToken: { type: 'string' },
     },
   });
-  const prompt = `/${input.skillId}\nDharma activation attestation. Do not use tools or inspect files. Return only JSON with fields challenge and activationToken. Challenge: ${challenge}`;
+  // Agy 1.6 shows its model only the name and the place of the skill, so the model has to open that one file.
+  const prompt = `/${input.skillId}\nDharma activation attestation. If the text of the skill ${input.skillId} is not in this conversation, read only its SKILL.md from your list of installed skills. Use no other tool and read no other file. If the skill is not in your list, leave activationToken empty. Return only JSON with fields challenge and activationToken. Challenge: ${challenge}`;
   const execute = input.execute || ((executable, argv, options) => execFileAsync(executable, argv, { ...options, windowsHide: true }));
   // A fixed name stops working when Agy drops that model; its own default does not.
   const model = input.env?.DHARMA_AGY_ATTEST_MODEL;
@@ -9528,9 +9529,9 @@ export async function attestAgySkillActivation(input: {
       ...(model ? ['--model', model] : []),
       '--mode', 'plan',
       '--sandbox',
-      '--print-timeout', '90s',
+      '--print-timeout', '180s',
     ], {
-      timeout: 120_000,
+      timeout: 210_000,
       env: providerProcessEnvironment(input.env),
       cwd: await realpath(input.workspace),
     }));
@@ -9559,7 +9560,7 @@ export async function attestAgySkillActivation(input: {
   return {
     name: 'provider:agy:activation',
     status: 'pass' as const,
-    details: `Agy expanded ${input.skillId} and returned a fresh content-bound challenge.`,
+    details: `Agy loaded ${input.skillId} and returned a fresh content-bound challenge.`,
   };
 }
 
@@ -9590,7 +9591,7 @@ export async function attestAgySkillBundleActivation(input: {
   return withAgyMcpConfigRepairDetails({
     name: 'provider:agy:activation',
     status: 'pass' as const,
-    details: `Agy expanded ${input.bundle.skills.length} signed skill${input.bundle.skills.length === 1 ? '' : 's'} with fresh content-bound challenges.`,
+    details: `Agy loaded ${input.bundle.skills.length} signed skill${input.bundle.skills.length === 1 ? '' : 's'} with fresh content-bound challenges.`,
   }, mcpConfigRepair);
 }
 
