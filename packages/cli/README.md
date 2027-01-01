@@ -227,6 +227,13 @@ or replace registry/trust files by hand. Restoring local registration is not a
 complete onboarding or a relay upgrade; verify the signed package and full
 readiness receipt after the supported grant-free resume.
 
+## Set up signed task review
+
+On the receiving device, run `dharma tasks intent-setup --workspace-id <id> --policy-file <policy.json> --dry-run`.
+Check the workspace and private directory. Replace `--dry-run` with `--confirm` to enable review and local request copies.
+Follow the [reviewer handoff procedure](../task-runner/README.md#set-up-the-receiving-workspace) before sharing any files.
+The local operator controls the transfer. The command sends no task data.
+
 ## Inspect repository worker failures
 
 CLI 0.2.129 records sanitized per-repository worker failure stages and categories.

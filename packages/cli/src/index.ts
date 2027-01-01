@@ -39,6 +39,7 @@ import {
   FileTaskReceiptStore,
   providerInstructionsForTask,
   IntentReviewRefusedError,
+  setupIntentReview,
   REGISTERED_COMMANDS_REFUSED,
   detectRegisteredCommandSandbox,
   registeredCommandAdmission,
@@ -8591,6 +8592,27 @@ async function executeOneTask(
   }
 }
 
+export async function runIntentSetup(flags: Map<string, string | boolean>, store?: SecureSecretStore) {
+  if ([...flags.keys()].some(key => !['workspace-id', 'policy-file', 'dry-run', 'confirm', 'json'].includes(key))
+    || ['dry-run', 'confirm', 'json'].some(key => flags.has(key) && flags.get(key) !== true)
+    || flags.has('dry-run') === flags.has('confirm')) throw new Error('intent_setup_options_invalid');
+  const workspaceId = required(flags, 'workspace-id');
+  const policyFile = required(flags, 'policy-file');
+  const config = await readDeviceConfig();
+  if (!config || !(await registry()).some(record => record.organizationId === config.organizationId
+    && record.workspaceId === workspaceId)) throw new Error('Select a registered workspace on this enrolled device.');
+  const anchor = await loadDeviceEnrollmentAnchor({ config, readOnly: true, ...(store ? { store } : {}) });
+  const keys = [anchor.serverPublicKeyEd25519, ...(anchor.serverSigningKeyset?.keys.map(k => k.publicKeyEd25519) ?? [])];
+  const signers = keys.map(x => createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x }, format: 'jwk' }));
+  try {
+    return await setupIntentReview({ root: resolve(dharmaHome(), 'relay'), organizationId: anchor.organizationId,
+      workspaceId, policyFile, signers, dryRun: flags.has('dry-run') });
+  } catch (error) {
+    if (!(error instanceof IntentReviewRefusedError)) throw error;
+    throw new Error('Intent setup refused. Check the policy scope, independent public keys, existing policy and folder permissions.');
+  }
+}
+
 async function runOneTask(flags: Map<string, string | boolean>): Promise<Output> {
   const policyPath = resolve(required(flags, 'policy'));
   const requestedWorkspaceId = typeof flags.get('workspace-id') === 'string' ? String(flags.get('workspace-id')) : undefined;
@@ -11244,6 +11266,11 @@ export async function run(argv: string[], captureContext?: AssignedCaptureComman
   )) {
     const result = await runOrganizationCommand(command, subcommand, flags);
     if (result) return result;
+  }
+  if (command === 'tasks' && subcommand === 'intent-setup') {
+    if (positional.length !== 2 || [...repeated.values()].some(values => values.length !== 1)
+      || currentBootstrapHostScope()) throw new Error('intent_setup_options_invalid');
+    return runIntentSetup(flags);
   }
   if (command === 'tasks' && subcommand === 'run-once') return runOneTask(flags);
   if (command === 'relay' && subcommand === 'probe') return probeRelayConnection();

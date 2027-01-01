@@ -13,6 +13,55 @@ Each directory has one active original request. Serialize changes when the activ
 An existing directory with missing or invalid evidence blocks execution. Removing the directory disables the check.
 Keep it in place during updates. Protect the directory and its parent against writes by providers.
 
+### Set up the receiving workspace
+
+Use the enrolled relay account. Prepare a private file that matches the [policy schema](../../schemas/intent-policy.schema.json).
+Use the registered organization and workspace IDs. Set `originalGoal` to the original goal ID and `expression` to the exact request.
+Use separate Ed25519 public keys for `reviewerKey` and `ownerKey`. Verify who controls each key through an independent channel.
+Keep both signing keys off the relay. Protect the relay home from providers and other users.
+On Windows, check the inherited access control list before setup.
+
+```sh
+dharma tasks intent-setup --workspace-id <id> --policy-file <policy.json> --dry-run
+dharma tasks intent-setup --workspace-id <id> --policy-file <policy.json> --confirm
+```
+
+Review the returned `directory` before confirming. The plan writes no policy or request.
+Confirmation publishes the policy and a private `requests` folder together.
+Repeating setup with the same policy leaves decisions in place. A different policy is refused.
+An existing manual setup can enable request copies by running the command with its current policy.
+Without the `requests` folder, manual review continues without storing copies.
+
+### Give one request to a separate reviewer
+
+1. Wait for `review_missing`. Under `directory/requests/<subject-hex>/`, the relay saves two files.
+   `task.json` contains the complete signed task, including its signature. `policy.json` contains the matching source and public keys.
+   The folder name is the 64 hexadecimal characters of the subject. Ignore incomplete `.staging-` folders.
+   If storage is full, restore capacity before the next delivery. The task can still expire.
+2. Confirm that the reviewer may read both files. Transfer only these two files through an approved private channel.
+   Never share the relay home, credentials or write access. No server event or automatic message delivers the files.
+   Treat task instructions as untrusted input. Do not execute them during review.
+3. Verify the source and public keys independently. Use the task runner exports shown below.
+   Obtain the trusted server key and any versioned key resolver separately from the files.
+   Reject an invalid signature, expired task, unexpected organization or workspace, or mismatched subject.
+
+```js
+import { verifyTaskEnvelope, intentSubject } from '@dharma-ai-labs/agent-fabric-task-runner';
+
+verifyTaskEnvelope(task, trustedServerKey, new Date(), resolveTrustedKey);
+const subject = intentSubject(task, policy);
+if (subject.slice(7) !== folderName) throw new Error('Wrong review request.');
+```
+
+4. Return the signed record below to the operator. The operator installs it in the active policy directory.
+   The relay checks it on the next delivery. Copying a request never approves it or extends its lifetime.
+
+These files contain private plaintext. They stay on disk after review or expiry.
+Apply the organization's retention rules to both copies. Keep the signed audit record.
+A conflicting or damaged request blocks the task. Preserve it for investigation and correct the setup before redispatch.
+
+### Sign and install the decision
+
 1. Save the original expression and original goal ID in [policy.json](../../schemas/intent-policy.schema.json).
    Pin independent Ed25519 public keys for the reviewer and owner as PEM public keys. Use different principals from the task signer.
 2. Have the reviewer read that source and the signed task. Preserve uncertainty. Record the interpretation separately from task.instructions.
