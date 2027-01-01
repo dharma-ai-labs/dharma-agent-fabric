@@ -34,10 +34,13 @@ function withoutCredentials(source: NodeJS.ProcessEnv): Record<string, string> {
 
 test('a relay that macOS starts also looks where Homebrew and other installers put the coding agents', async () => {
   const module = await credentials();
-  const path = (PATH: string, platform: NodeJS.Platform) => module.relayChildEnvironment({ PATH }, platform).PATH;
+  const path = (PATH: string, platform: NodeJS.Platform) => module.relayChildEnvironment({ PATH, HOME: '/Users/synthetic' }, platform).PATH;
   // launchd passes this PATH, not the one of the person's shell.
-  assert.equal(path('/usr/bin:/bin:/usr/sbin:/sbin', 'darwin'), '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin');
-  assert.equal(path('/usr/local/bin:/opt/homebrew/bin:/usr/bin', 'darwin'), '/usr/local/bin:/opt/homebrew/bin:/usr/bin');
+  // The person's own folder comes before the shared ones, so an old shared copy does not win.
+  assert.equal(path('/usr/bin:/bin:/usr/sbin:/sbin', 'darwin'),
+    '/usr/bin:/bin:/usr/sbin:/sbin:/Users/synthetic/.local/bin:/opt/homebrew/bin:/usr/local/bin');
+  assert.equal(path('/usr/local/bin:/opt/homebrew/bin:/usr/bin', 'darwin'),
+    '/usr/local/bin:/opt/homebrew/bin:/usr/bin:/Users/synthetic/.local/bin');
   assert.equal(path('/usr/bin', 'linux'), '/usr/bin');
 });
 
@@ -235,6 +238,20 @@ function spawnEnvironments(file: string, source: string) {
   visit(ast);
   return found;
 }
+
+test('the supervisor looks for codex with the environment its relay child gets', async () => {
+  const index = ts.createSourceFile('index.ts', await readFile(new URL('../src/index.ts', import.meta.url), 'utf8'),
+    ts.ScriptTarget.Latest, true);
+  const inputs: string[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node) && node.expression.getText(index) === 'relayVerifiedCodexPath') {
+      inputs.push(node.arguments.map(argument => argument.getText(index)).join(', '));
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(index);
+  assert.deepEqual(inputs, ['{ env: relayChildEnvironment() }']);
+});
 
 test('supervisor, relay start, sessions serve and container relay children get the relay child environment', async () => {
   const index = await readFile(new URL('../src/index.ts', import.meta.url), 'utf8');
