@@ -11,7 +11,7 @@ import ts from 'typescript';
 // No fixture starts a daemon, accesses credentials, or contacts the platform.
 async function fixture(options: {host?: boolean; sourceClaim?: boolean; noRelay?: boolean; withdraw?: boolean; conflict?: boolean; previousVersion?: string;
   supervisorRunning?: boolean; wslHost?: boolean; hostRunning?: boolean; partial?: boolean;
-  resume?: boolean; legacyGrant?: boolean; supervisorBinding?: 'foreign' | 'unknown' | 'old'; noStartup?: boolean} = {}) {
+  resume?: boolean; legacyGrant?: boolean; supervisorBinding?: 'foreign' | 'unknown' | 'old'; noStartup?: boolean; launchd?: 'enabled' | 'disabled'; slowReads?: number} = {}) {
   const baseline = process.env.DHARMA_BOOTSTRAP_ORDER_BASELINE_SHA;
   if (baseline && !/^[a-f0-9]{40}$/.test(baseline)) throw new Error('bootstrap_order_baseline_invalid');
   const source = baseline ? (await promisify(execFile)('git', ['show', `${baseline}:packages/cli/src/index.ts`], {
@@ -26,6 +26,7 @@ async function fixture(options: {host?: boolean; sourceClaim?: boolean; noRelay?
   assert.ok(start >= 0 && end > start);
   const effects: string[] = [];
   let enabled = false, withdrawn = false, running = options.supervisorRunning === true, hostRunning = options.hostRunning === true;
+  let slowReads = options.slowReads ?? 0;
   const flags = new Map<string, string | boolean>([['complete', true], ['setup-reference', 'public-reference']]);
   if (options.sourceClaim === false) flags.delete('setup-reference');
   if (options.partial) flags.delete('complete');
@@ -55,8 +56,12 @@ async function fixture(options: {host?: boolean; sourceClaim?: boolean; noRelay?
     registry: async () => [{workspaceId: 'workspace', organizationId: 'org_demo', path: workspace}],
     resolve: (...parts: string[]) => parts.join('/'), assertBootstrapHostSource: async () => {},
     relayProcessState: async () => running ? 'running' : 'stopped',
-    relaySupervisorProcessState: async () => running ? 'running' : 'stopped',
-    relayAutostartStatus: async () => options.noStartup ? {state: 'disabled', backend: null} : options.wslHost
+    relaySupervisorProcessState: async () => running && slowReads-- <= 0 ? 'running' : 'stopped',
+    setTimeout: (run: () => void) => options.slowReads ? run() : setTimeout(run, 250),
+    spawn: () => {effects.push('detached'); running = true; return {unref() {}};},
+    process: {execPath: '/synthetic/node'}, fileURLToPath: String, dirname: String, relayChildEnvironment: () => ({}),
+    relayAutostartStatus: async () => options.noStartup ? {state: 'disabled', backend: null}
+      : options.launchd ? {state: options.launchd, backend: 'launchd-user'} : options.wslHost
       ? {state: 'enabled', backend: 'systemd-user', restartCoverage: 'wsl-host-logon', hostLifecycle: hostRunning ? 'running' : 'registered'}
       : {backend: 'container-entrypoint'},
     startRelayAutostart: async () => {
@@ -277,4 +282,14 @@ test('hostless completion does not start before detecting a foreign startup', as
 test('legacy unscoped completion uses the persistent startup owner', async () => {
   const f = await fixture({host: false, sourceClaim: false}); await f.run();
   assert.deepEqual(f.effects, ['onboard', 'launcher', 'enable', 'start']);
+});
+
+test('macOS setup lets launchd run the relay instead of a second supervisor beside it', async () => {
+  const f = await fixture({host: false, launchd: 'enabled'}); await f.run();
+  assert.deepEqual(f.effects, ['onboard', 'launcher', 'enable', 'start']);
+  // The start entry goes through npm, which can download the release first.
+  const slow = await fixture({host: false, launchd: 'enabled', slowReads: 200}); await slow.run();
+  assert.deepEqual(slow.effects, ['onboard', 'launcher', 'enable', 'start']);
+  const off = await fixture({host: false, launchd: 'disabled'}); await off.run();
+  assert.deepEqual(off.effects, ['onboard', 'launcher', 'enable', 'detached']);
 });

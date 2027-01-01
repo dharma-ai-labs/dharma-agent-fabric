@@ -23,6 +23,8 @@ export interface RelayAutostartOptions extends WslHostOptions {
   platform?: NodeJS.Platform;
   uid?: number;
   run?: Runner;
+  /** Between two looks at a stopping macOS relay. */
+  pause?: () => Promise<void>;
   containerRuntime?: ContainerRuntime;
   pinnedControllerRollback?: boolean;
   /** Non-secret native profile location, never its contents or credentials. */
@@ -166,6 +168,36 @@ async function macLoaded(options: RelayAutostartOptions, registration: Registrat
     throw new Error('autostart_conflict: loaded LaunchAgent does not match its ownership receipt.');
   }
   return true;
+}
+
+const MAC_STOP_ATTEMPTS = 140;
+const macStopPause = (options: RelayAutostartOptions) => options.pause ? options.pause() : new Promise<void>(resolve => setTimeout(resolve, 250));
+
+// launchctl bootout can return while the relay is still stopping. launchd ends it after at most 20 seconds.
+async function macUnload(options: RelayAutostartOptions) {
+  const run = options.run || defaultRunner, service = `${macDomain(options)}/${MAC_LABEL}`;
+  const failure = await run('/bin/launchctl', ['bootout', service]).then(() => null, (error: unknown) => error);
+  for (let attempt = 0; attempt < MAC_STOP_ATTEMPTS; attempt++) {
+    try { await run('/bin/launchctl', ['print', service]); }
+    catch (error) {
+      if ((error as { code?: number }).code === 113) return;
+      throw error;
+    }
+    await macStopPause(options);
+  }
+  throw failure ?? new Error('launchd_user_unavailable: the relay did not stop.');
+}
+
+// Just after a stop, launchd can refuse the same service with error 5 for a moment.
+async function macLoad(options: RelayAutostartOptions, path: string) {
+  const run = options.run || defaultRunner;
+  for (let attempt = 1; ; attempt++) {
+    try { await run('/bin/launchctl', ['bootstrap', macDomain(options), path]); return; }
+    catch (error) {
+      if ((error as { code?: number }).code !== 5 || attempt >= MAC_STOP_ATTEMPTS) throw error;
+    }
+    await macStopPause(options);
+  }
 }
 
 export function linuxRelayUnit(launcher: string, policy: string | null, workspace: string, home?: string, codexHome?: string) {
@@ -439,8 +471,10 @@ export async function relayAutostartStatus(options: RelayAutostartOptions): Prom
     if (registration.backend === 'launchd-user') {
       await macLoaded(options, registration);
       const disabled = (await run('/bin/launchctl', ['print-disabled', macDomain(options)])).stdout;
-      const match = disabled.match(/"io\.dharma\.agent-fabric\.relay"\s*=>\s*(true|false)/);
-      return { state: match?.[1] === 'false' ? 'enabled' : 'disabled',
+      // Whether the entry is disabled: false or true before, and the word enabled or disabled on newer macOS. Without an
+      // entry, setup registers the service again, which writes it. Another word does not prove that the relay starts.
+      const word = disabled.match(/"io\.dharma\.agent-fabric\.relay"\s*=>\s*(\S+)/)?.[1];
+      return { state: word === 'false' || word === 'enabled' ? 'enabled' : 'disabled',
         backend: registration.backend, version: registration.version };
     }
     const result = registration.backend === 'systemd-user'
@@ -625,7 +659,7 @@ export async function enableRelayAutostart(options: RelayAutostartOptions & {
   if (platform === 'darwin') {
     const loaded = await macLoaded(options, previous || registration);
     if (loaded && !previous) throw new Error('autostart_conflict: LaunchAgent exists without an ownership receipt.');
-    if (loaded) await run('/bin/launchctl', ['bootout', `${macDomain(options)}/${MAC_LABEL}`]);
+    if (loaded) await macUnload(options);
   }
   const contents = startupContents(options, registration);
   // A first Linux registration needs a systemd user manager that answers. WSL without
@@ -647,7 +681,7 @@ export async function enableRelayAutostart(options: RelayAutostartOptions & {
   } else if (platform === 'darwin') {
     await run('/usr/bin/plutil', ['-lint', destination]);
     await run('/bin/launchctl', ['enable', `${macDomain(options)}/${MAC_LABEL}`]);
-    await run('/bin/launchctl', ['bootstrap', macDomain(options), destination]);
+    await macLoad(options, destination);
   } else {
     const command = `$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; ${windowsTaskAction(options.home)}`
       + (legacyRollback
@@ -688,7 +722,7 @@ export async function disableRelayAutostart(options: RelayAutostartOptions): Pro
     await rm(unitPath(options.userHome || homedir()), { force: true });
     await run('systemctl', ['--user', 'daemon-reload']);
   } else if (registration.backend === 'launchd-user') {
-    if (await macLoaded(options, registration)) await run('/bin/launchctl', ['bootout', `${macDomain(options)}/${MAC_LABEL}`]);
+    if (await macLoaded(options, registration)) await macUnload(options);
     await run('/bin/launchctl', ['disable', `${macDomain(options)}/${MAC_LABEL}`]);
     await rm(macPath(options), { force: true });
   } else {
@@ -719,7 +753,7 @@ export async function startRelayAutostart(options: RelayAutostartOptions) {
     await step(() => startWslRelayHost(options));
   } else if (registration.backend === 'launchd-user') {
     if (!await step(() => macLoaded(options, registration))) {
-      await step(() => run('/bin/launchctl', ['bootstrap', macDomain(options), macPath(options)]));
+      await step(() => macLoad(options, macPath(options)));
     }
     await step(() => run('/bin/launchctl', ['kickstart', `${macDomain(options)}/${MAC_LABEL}`]));
   } else {
@@ -779,7 +813,7 @@ export async function stopRelayAutostart(options: RelayAutostartOptions) {
   } else if (registration.backend === 'systemd-user') {
     await run('systemctl', ['--user', 'stop', UNIT_NAME]);
   } else if (registration.backend === 'launchd-user') {
-    if (await macLoaded(options, registration)) await run('/bin/launchctl', ['bootout', `${macDomain(options)}/${MAC_LABEL}`]);
+    if (await macLoaded(options, registration)) await macUnload(options);
   } else {
     await run('powershell.exe', encodedPowerShell(windowsTaskLookup(registration)
       + windowsTaskGuard(registration, options.home)

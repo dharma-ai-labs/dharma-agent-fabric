@@ -56,6 +56,11 @@ export function relayChildEnvironment(source: NodeJS.ProcessEnv = process.env,
     environment.DHARMA_ALLOW_ENV_KEY = '1';
     environment.DHARMA_VAULT_KEY = key;
   }
+  if (platform === 'darwin') {
+    // launchd starts the relay without the shell's PATH. Look last where Homebrew and other installers put programs.
+    environment.PATH = [...new Set([...(environment.PATH || '').split(':').filter(Boolean),
+      ...(environment.HOME ? [`${environment.HOME}/.local/bin`] : []), '/opt/homebrew/bin', '/usr/local/bin'])].join(':');
+  }
   return environment;
 }
 

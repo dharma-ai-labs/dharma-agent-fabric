@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, posix } from 'node:path';
 import test from 'node:test';
@@ -278,34 +278,43 @@ test('startup preflight leaves macOS registration behavior unchanged', async () 
     run: async () => { throw new Error('preflight must not execute an OS command'); } });
 });
 
-async function macFixture() {
+async function macFixture(words: {enabled: string; disabled: string} = {enabled: 'false', disabled: 'true'}) {
   const root = await mkdtemp(join(tmpdir(), 'dharma-mac-startup-'));
   const calls: string[][] = [];
-  let loaded = false, disabled = true, foreign = false;
+  let loaded = false, disabled = true, foreign = false, stopping = 0, refusals = 0, bootoutCode: number | undefined;
   const options = { platform: 'darwin' as const, uid: 501, userHome: root, home: join(root, 'dharma'),
     workspace: '/Users/fixture/Repo Space', launcher: '/Users/fixture/Repo Space/.dharma/bin/dharma',
-    policy: '/Users/fixture/Repo Space/.dharma/policy.json', version: '0.2.130',
+    policy: '/Users/fixture/Repo Space/.dharma/policy.json', version: '0.2.130', pause: async () => { calls.push(['pause']); },
     run: async (file: string, args: string[]) => {
       calls.push([file, ...args]);
       if (file === '/usr/bin/plutil') return { stdout: 'OK\n' };
       assert.equal(file, '/bin/launchctl');
       if (args[0] === 'print') {
-        if (!loaded) throw Object.assign(new Error('not loaded'), { code: 113, stderr: 'Could not find service' });
+        if (!loaded && stopping-- <= 0) throw Object.assign(new Error('not loaded'), { code: 113, stderr: 'Could not find service' });
         return { stdout: `gui/501/io.dharma.agent-fabric.relay = {\n`
           + ` path = ${join(root, 'Library', 'LaunchAgents', 'io.dharma.agent-fabric.relay.plist')}\n`
           + ` program = ${foreign ? '/foreign' : options.launcher}\n arguments = {\n`
           + ` ${options.launcher}\n relay\n supervise\n --policy\n ${options.policy}\n }\n`
           + ` working directory = ${options.workspace}\n environment = {\n DHARMA_HOME => ${options.home}\n }\n}\n` };
       }
-      if (args[0] === 'print-disabled') return { stdout: `disabled services = {\n "io.dharma.agent-fabric.relay" => ${disabled}\n}\n` };
+      if (args[0] === 'print-disabled') return { stdout: `disabled services = {\n "io.dharma.agent-fabric.relay" => ${disabled ? words.disabled : words.enabled}\n}\n` };
       if (args[0] === 'enable') disabled = false;
       if (args[0] === 'disable') disabled = true;
-      if (args[0] === 'bootstrap') { assert.equal(loaded, false); loaded = true; }
-      if (args[0] === 'bootout') loaded = false;
+      if (args[0] === 'bootstrap') {
+        assert.equal(loaded, false);
+        if (stopping > 0 || refusals-- > 0) throw Object.assign(new Error('Bootstrap failed: 5: Input/output error'), { code: 5 });
+        loaded = true;
+      }
+      if (args[0] === 'bootout') {
+        loaded = false;
+        if (bootoutCode) throw Object.assign(new Error('Boot-out failed: 36: Operation now in progress'), { code: bootoutCode });
+      }
       return { stdout: '' };
     } };
   return { options, calls, plist: join(root, 'Library', 'LaunchAgents', 'io.dharma.agent-fabric.relay.plist'),
-    setForeign: () => { foreign = true; }, setLoaded: () => { loaded = true; } };
+    setForeign: () => { foreign = true; }, setLoaded: () => { loaded = true; },
+    setStopping: (reads: number, code?: number) => { stopping = reads; bootoutCode = code; },
+    setRefusals: (count: number) => { refusals = count; } };
 }
 
 // Windows permission bits cannot model launchd's private-file ownership checks.
@@ -327,6 +336,122 @@ test('macOS owned registration supports restart, stop, same-device upgrade and d
   assert.equal((await relayAutostartStatus(options)).version, '0.2.131');
   assert.equal((await disableRelayAutostart(options)).state, 'disabled');
   assert.equal((await relayAutostartStatus(options)).state, 'disabled');
+});
+
+test('macOS start state is read from both forms that launchctl prints', macFilesystem, async () => {
+  for (const words of [{ enabled: 'false', disabled: 'true' }, { enabled: 'enabled', disabled: 'disabled' }]) {
+    const { options, calls } = await macFixture(words);
+    assert.equal((await enableRelayAutostart(options)).state, 'enabled', words.enabled);
+    calls.length = 0;
+    // A resumed setup finds the entry that it registered before and leaves the running relay alone.
+    assert.equal((await enableRelayAutostart({ ...options, preserveStandardAnchor: true })).state, 'enabled');
+    assert.ok(!calls.some(call => ['bootstrap', 'bootout'].includes(call[1]!)));
+    await options.run('/bin/launchctl', ['disable', 'gui/501/io.dharma.agent-fabric.relay']);
+    assert.equal((await relayAutostartStatus(options)).state, 'disabled', words.disabled);
+  }
+  // A word that no known release prints does not prove that the relay starts.
+  const unknown = await macFixture({ enabled: 'enabled-later', disabled: 'disabled' });
+  await assert.rejects(enableRelayAutostart(unknown.options), /was not verified \(disabled\)/);
+});
+
+test('macOS waits until launchd has let go of a stopped relay before it starts one again', macFilesystem, async () => {
+  for (const code of [undefined, 36]) {
+    const { options, setStopping } = await macFixture();
+    await enableRelayAutostart(options);
+    setStopping(3, code);
+    await stopRelayAutostart(options);
+    assert.equal((await startRelayAutostart(options)).state, 'start_requested');
+    setStopping(3, code);
+    assert.equal((await enableRelayAutostart({ ...options, version: '0.2.131' })).state, 'enabled');
+    setStopping(3, code);
+    assert.equal((await disableRelayAutostart(options)).state, 'disabled');
+    assert.equal((await enableRelayAutostart(options)).state, 'enabled');
+  }
+});
+
+test('macOS tries again while launchd refuses a relay that just stopped, and reports a refusal that stays', macFilesystem, async () => {
+  const { options, calls, setRefusals } = await macFixture();
+  setRefusals(3);
+  assert.equal((await enableRelayAutostart(options)).state, 'enabled');
+  assert.equal(calls.filter(call => call[1] === 'bootstrap').length, 4);
+  await stopRelayAutostart(options);
+  setRefusals(3);
+  assert.equal((await startRelayAutostart(options)).state, 'start_requested');
+  await stopRelayAutostart(options);
+  setRefusals(1_000);
+  calls.length = 0;
+  await assert.rejects(startRelayAutostart(options), /Bootstrap failed: 5/);
+  assert.equal(calls.filter(call => call[1] === 'bootstrap').length, 140);
+  const other = { ...options, run: async (file: string, args: string[]) => {
+    if (args[0] === 'bootstrap') throw Object.assign(new Error('Bootstrap failed: 125'), { code: 125 });
+    return options.run(file, args);
+  } };
+  calls.length = 0;
+  await assert.rejects(startRelayAutostart(other), /Bootstrap failed: 125/);
+  assert.ok(!calls.some(call => call[0] === 'pause'), 'another error is not tried again');
+});
+
+test('macOS reports a relay that does not stop and keeps its start entry', macFilesystem, async () => {
+  for (const [code, expected] of [[undefined, /the relay did not stop/], [36, /Boot-out failed: 36/]] as const) {
+    const { options, calls, plist, setStopping } = await macFixture();
+    await enableRelayAutostart(options);
+    const before = await readFile(plist, 'utf8');
+    setStopping(1_000, code);
+    calls.length = 0;
+    await assert.rejects(disableRelayAutostart(options), expected);
+    assert.equal(calls.filter(call => call[0] === 'pause').length, 140);
+    assert.ok(!calls.some(call => call[1] === 'disable'));
+    assert.equal(await readFile(plist, 'utf8'), before);
+  }
+  const { options } = await macFixture();
+  await enableRelayAutostart(options);
+  let stopped = false;
+  await assert.rejects(stopRelayAutostart({ ...options, run: async (file, args) => {
+    if (args[0] === 'print' && stopped) throw Object.assign(new Error('launchd does not answer'), { code: 1 });
+    stopped ||= args[0] === 'bootout';
+    return options.run(file, args);
+  } }), /launchd does not answer/);
+});
+
+// It registers the real label, so it runs only on a throwaway CI computer.
+test('macOS launchd runs, reports, restarts and removes a real startup entry', {
+  skip: process.platform !== 'darwin' || process.env.GITHUB_ACTIONS !== 'true', timeout: 120_000,
+}, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dharma-launchd-')));
+  const launcher = join(root, 'dharma');
+  // Like the relay, it needs a moment to stop.
+  await writeFile(launcher, `#!/bin/sh\necho run >> '${join(root, 'starts')}'\ntrap 'sleep 2; exit 0' TERM\nsleep 600 &\nwait\n`, { mode: 0o700 });
+  const options = { platform: 'darwin' as const, home: join(root, 'home'), userHome: root, workspace: root,
+    launcher, policy: join(root, 'policy.json'), version: '0.2.130' };
+  const service = `gui/${process.getuid!()}/io.dharma.agent-fabric.relay`;
+  const launchctl = (...args: string[]) => spawnSync('/bin/launchctl', args, { encoding: 'utf8', timeout: 30_000, windowsHide: true });
+  const started = async (count: number) => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if ((await readFile(join(root, 'starts'), 'utf8').catch(() => '')).split('\n').length - 1 === count) return;
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    assert.fail(`launchd did not reach start ${count}`);
+  };
+  assert.notEqual(launchctl('print', service).status, 0, 'this computer already has a relay');
+  try {
+    assert.equal((await enableRelayAutostart(options)).state, 'enabled');
+    assert.equal((await startRelayAutostart(options)).state, 'start_requested');
+    await started(1);
+    assert.equal((await enableRelayAutostart({ ...options, preserveStandardAnchor: true })).state, 'enabled');
+    await stopRelayAutostart(options);
+    assert.equal((await startRelayAutostart(options)).state, 'start_requested');
+    await started(2);
+    assert.equal((await enableRelayAutostart({ ...options, version: '0.2.131' })).state, 'enabled');
+    await started(3);
+    assert.equal((await disableRelayAutostart(options)).state, 'disabled');
+    assert.notEqual(launchctl('print', service).status, 0);
+    assert.equal((await enableRelayAutostart(options)).state, 'enabled');
+    assert.equal(launchctl('disable', service).status, 0);
+    assert.equal((await relayAutostartStatus(options)).state, 'disabled');
+  } finally {
+    console.log(launchctl('print-disabled', `gui/${process.getuid!()}`).stdout.match(/^.*io\.dharma.*$/m)?.[0]);
+    launchctl('bootout', service);
+  }
 });
 
 test('macOS preserves the established startup anchor for another repository', macFilesystem, async () => {
