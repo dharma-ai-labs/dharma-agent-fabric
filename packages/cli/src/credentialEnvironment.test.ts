@@ -32,6 +32,15 @@ function withoutCredentials(source: NodeJS.ProcessEnv): Record<string, string> {
     .filter((entry): entry is [string, string] => typeof entry[1] === 'string' && !names.has(entry[0].toUpperCase())));
 }
 
+test('a relay that macOS starts also looks where Homebrew and other installers put the coding agents', async () => {
+  const module = await credentials();
+  const path = (PATH: string, platform: NodeJS.Platform) => module.relayChildEnvironment({ PATH }, platform).PATH;
+  // launchd passes this PATH, not the one of the person's shell.
+  assert.equal(path('/usr/bin:/bin:/usr/sbin:/sbin', 'darwin'), '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin');
+  assert.equal(path('/usr/local/bin:/opt/homebrew/bin:/usr/bin', 'darwin'), '/usr/local/bin:/opt/homebrew/bin:/usr/bin');
+  assert.equal(path('/usr/bin', 'linux'), '/usr/bin');
+});
+
 test('capture moves credential variables into memory and keeps every other name', async () => {
   const module = await credentials();
   const env: NodeJS.ProcessEnv = { PATH: '/usr/bin', CODEX_HOME: '/synthetic/codex', SYNTHETIC_TOOL_TOKEN: 'tool',
