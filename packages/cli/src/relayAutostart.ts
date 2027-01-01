@@ -526,8 +526,10 @@ export async function relayAutostartStatus(options: RelayAutostartOptions): Prom
     if (registration.backend === 'launchd-user') {
       await macLoaded(options, registration);
       const disabled = (await run('/bin/launchctl', ['print-disabled', macDomain(options)])).stdout;
-      const match = disabled.match(/"io\.dharma\.agent-fabric\.relay"\s*=>\s*(true|false)/);
-      return { state: match?.[1] === 'false' ? 'enabled' : 'disabled',
+      // Whether the entry is disabled: false or true before, and the word enabled or disabled on newer macOS. Without an
+      // entry, or with another word, setup registers the service again, and that writes the entry.
+      const word = disabled.match(/"io\.dharma\.agent-fabric\.relay"\s*=>\s*(\S+)/)?.[1];
+      return { state: word === 'false' || word === 'enabled' ? 'enabled' : 'disabled',
         backend: registration.backend, version: registration.version };
     }
     const result = registration.backend === 'systemd-user'
