@@ -26,7 +26,7 @@ import {
   FileTaskReceiptStore,
   providerInstructionsForTask,
   verifyTaskEnvelope,
-  intentDirectory, intentSubject, type IntentDecision, type IntentPolicy,
+  intentDirectory, intentSubject, setupIntentReview, type IntentDecision, type IntentPolicy,
   type ProviderTaskExecutor,
   type TaskEnvelope,
 } from './index.js';
@@ -121,10 +121,70 @@ const refusedFor = (reason: string) => (error: unknown) => {
   return true;
 };
 
+test('intent setup publishes the exact verified task for separate review and accepts its signed answer', async (t) => {
+  const fixture = await requiredArtifactFixture(t, []);
+  const task = handoff(fixture, { origin: 'root' });
+  const reviewer = generateKeyPairSync('ed25519');
+  const owner = generateKeyPairSync('ed25519');
+  const policy: IntentPolicy = {
+    schema: 'dharma.intent-policy/v1', organizationId: task.organizationId, workspaceId: task.workspaceId,
+    originalGoal: 'wave', expression: 'PRIVATE-ORIGINAL',
+    reviewerKey: reviewer.publicKey.export({ format: 'pem', type: 'spki' }).toString(),
+    ownerKey: owner.publicKey.export({ format: 'pem', type: 'spki' }).toString(),
+  };
+  const policyFile = resolve(fixture.root, 'source.json');
+  await writeFile(policyFile, JSON.stringify(policy));
+  const options = { root: fixture.input.relayStateDirectory, organizationId: task.organizationId,
+    workspaceId: task.workspaceId, policyFile, signers: [fixture.publicKey], dryRun: false };
+  const directory = intentDirectory(options.root, task);
+  const requests = resolve(directory, 'requests');
+  const plan = await setupIntentReview({ ...options, dryRun: true });
+  assert.equal(plan.directory, directory);
+  assert.doesNotMatch(JSON.stringify(plan), /PRIVATE-|PUBLIC KEY/);
+  await assert.rejects(readdir(options.root), { code: 'ENOENT' });
+  await setupIntentReview(options);
+  let calls = 0;
+  const run = (input: TaskEnvelope) => executeTask({ ...fixture.input, task: input,
+    providerExecutor: async () => { calls++; return fixture.providerResult; } });
+  await assert.rejects(run({ ...task, instructions: 'tampered' }), /signature/);
+  await assert.rejects(run(fixture.signed({ expiresAt: '2020-01-01T00:00:00.000Z' })), /expired/);
+  assert.deepEqual(await readdir(requests), []);
+  await Promise.all([1, 2].map(() => assert.rejects(run(task), refusedFor('review_missing'))));
+  await setupIntentReview(options);
+  await assert.rejects(run(task), refusedFor('review_missing'));
+  assert.equal(calls, 0);
+  const [request] = await readdir(requests);
+  assert.ok(request);
+  assert.deepEqual(await readdir(requests), [request]);
+  // The reviewer has the request files and an independently trusted server key only.
+  const received = JSON.parse(await readFile(resolve(requests, request, 'task.json'), 'utf8'));
+  const source = JSON.parse(await readFile(resolve(requests, request, 'policy.json'), 'utf8'));
+  verifyTaskEnvelope(received, fixture.publicKey);
+  assert.deepEqual(received, task);
+  assert.deepEqual(source, policy);
+  const subject = intentSubject(received, source);
+  assert.equal(request, subject.slice(7));
+  const copy = resolve(requests, request, 'task.json');
+  await writeFile(copy, '{}');
+  await assert.rejects(run(task), refusedFor('policy_invalid'));
+  assert.equal(await readFile(copy, 'utf8'), '{}', 'do not overwrite a conflicting request');
+  await writeFile(copy, JSON.stringify(received));
+  assert.equal(calls, 0);
+  const decision: IntentDecision = { schema: 'dharma.intent-review/v1', subject, interpretation: 'Separate question.',
+    goal: 'reader', classification: 'divergence', reason: 'Different mechanism.',
+    comparison: { meaning: 'changed', mechanism: 'changed', variable: 'changed', outcome: 'changed' } };
+  await writeFile(resolve(directory, request + '.json'),
+    JSON.stringify({ decision, signature: signCanonicalObject(decision, reviewer.privateKey), approval: null }));
+  assert.equal((await run(task)).status, 'completed');
+  assert.equal((await run(task)).status, 'completed');
+  assert.equal(calls, 1);
+});
+
 test('wave interference cannot silently become a cue removal task in a protected workspace', async (t) => {
   const fixture = await requiredArtifactFixture(t, []);
   const workspace = await protectedWorkspace(fixture);
   await assert.rejects(workspace.run(handoff(fixture, { direction: { goal: 'wave' } })), /Intent review required/);
+  assert.deepEqual(await readdir(workspace.directory), ['policy.json'], 'manual policies do not opt into storage');
   assert.equal(workspace.calls(), 0);
 });
 
@@ -140,6 +200,7 @@ for (const [name, known] of Object.entries({
       return fixture.providerResult;
     } });
     assert.equal(receipt.status, 'completed');
+    await assert.rejects(readdir(intentDirectory(fixture.input.relayStateDirectory, fixture.unsigned)), { code: 'ENOENT' });
     assert.equal(calls, 1);
   });
 }

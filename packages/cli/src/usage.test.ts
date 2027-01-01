@@ -7,7 +7,7 @@ import { CLI_USAGE } from './usage.js';
 test('help preserves named-session, signing and transport recovery command surfaces together', async () => {
   const help = await run(['--help']);
   assert.equal(help, CLI_USAGE);
-  for (const command of ['sessions start', 'sessions status', 'sessions work', 'sessions stop', 'sessions audit',
+  for (const command of ['tasks intent-setup', 'sessions start', 'sessions status', 'sessions work', 'sessions stop', 'sessions audit',
     'demo signing-client-proof', 'demo signing-owner-proof', 'demo transport-connect', 'repositories source-resolve',
     'relay sandbox status']) {
     assert.ok(CLI_USAGE.includes(command), `Missing command: ${command}`);

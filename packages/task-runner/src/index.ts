@@ -1,6 +1,6 @@
 import { checkIntent } from './intentReview.js';
 export {
-  intentDirectory, intentSubject, IntentReviewRefusedError,
+  intentDirectory, intentSubject, setupIntentReview, IntentReviewRefusedError,
   type IntentDecision, type IntentPolicy, type IntentRefusalReason,
 } from './intentReview.js';
 import { execFile, spawn } from 'node:child_process';
