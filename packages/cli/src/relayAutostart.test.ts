@@ -281,10 +281,10 @@ test('startup preflight leaves macOS registration behavior unchanged', async () 
 async function macFixture(words: {enabled: string; disabled: string} = {enabled: 'false', disabled: 'true'}) {
   const root = await mkdtemp(join(tmpdir(), 'dharma-mac-startup-'));
   const calls: string[][] = [];
-  let loaded = false, disabled = true, foreign = false, stopping = 0, bootoutCode: number | undefined;
+  let loaded = false, disabled = true, foreign = false, stopping = 0, refusals = 0, bootoutCode: number | undefined;
   const options = { platform: 'darwin' as const, uid: 501, userHome: root, home: join(root, 'dharma'),
     workspace: '/Users/fixture/Repo Space', launcher: '/Users/fixture/Repo Space/.dharma/bin/dharma',
-    policy: '/Users/fixture/Repo Space/.dharma/policy.json', version: '0.2.130',
+    policy: '/Users/fixture/Repo Space/.dharma/policy.json', version: '0.2.130', pause: async () => { calls.push(['pause']); },
     run: async (file: string, args: string[]) => {
       calls.push([file, ...args]);
       if (file === '/usr/bin/plutil') return { stdout: 'OK\n' };
@@ -302,7 +302,7 @@ async function macFixture(words: {enabled: string; disabled: string} = {enabled:
       if (args[0] === 'disable') disabled = true;
       if (args[0] === 'bootstrap') {
         assert.equal(loaded, false);
-        if (stopping > 0) throw Object.assign(new Error('Bootstrap failed: 5: Input/output error'), { code: 5 });
+        if (stopping > 0 || refusals-- > 0) throw Object.assign(new Error('Bootstrap failed: 5: Input/output error'), { code: 5 });
         loaded = true;
       }
       if (args[0] === 'bootout') {
@@ -313,7 +313,8 @@ async function macFixture(words: {enabled: string; disabled: string} = {enabled:
     } };
   return { options, calls, plist: join(root, 'Library', 'LaunchAgents', 'io.dharma.agent-fabric.relay.plist'),
     setForeign: () => { foreign = true; }, setLoaded: () => { loaded = true; },
-    setStopping: (reads: number, code?: number) => { stopping = reads; bootoutCode = code; } };
+    setStopping: (reads: number, code?: number) => { stopping = reads; bootoutCode = code; },
+    setRefusals: (count: number) => { refusals = count; } };
 }
 
 // Windows permission bits cannot model launchd's private-file ownership checks.
@@ -366,6 +367,50 @@ test('macOS waits until launchd has let go of a stopped relay before it starts o
     assert.equal((await disableRelayAutostart(options)).state, 'disabled');
     assert.equal((await enableRelayAutostart(options)).state, 'enabled');
   }
+});
+
+test('macOS tries again while launchd refuses a relay that just stopped, and reports a refusal that stays', macFilesystem, async () => {
+  const { options, calls, setRefusals } = await macFixture();
+  setRefusals(3);
+  assert.equal((await enableRelayAutostart(options)).state, 'enabled');
+  assert.equal(calls.filter(call => call[1] === 'bootstrap').length, 4);
+  await stopRelayAutostart(options);
+  setRefusals(3);
+  assert.equal((await startRelayAutostart(options)).state, 'start_requested');
+  await stopRelayAutostart(options);
+  setRefusals(1_000);
+  calls.length = 0;
+  await assert.rejects(startRelayAutostart(options), /Bootstrap failed: 5/);
+  assert.equal(calls.filter(call => call[1] === 'bootstrap').length, 140);
+  const other = { ...options, run: async (file: string, args: string[]) => {
+    if (args[0] === 'bootstrap') throw Object.assign(new Error('Bootstrap failed: 125'), { code: 125 });
+    return options.run(file, args);
+  } };
+  calls.length = 0;
+  await assert.rejects(startRelayAutostart(other), /Bootstrap failed: 125/);
+  assert.ok(!calls.some(call => call[0] === 'pause'), 'another error is not tried again');
+});
+
+test('macOS reports a relay that does not stop and keeps its start entry', macFilesystem, async () => {
+  for (const [code, expected] of [[undefined, /the relay did not stop/], [36, /Boot-out failed: 36/]] as const) {
+    const { options, calls, plist, setStopping } = await macFixture();
+    await enableRelayAutostart(options);
+    const before = await readFile(plist, 'utf8');
+    setStopping(1_000, code);
+    calls.length = 0;
+    await assert.rejects(disableRelayAutostart(options), expected);
+    assert.equal(calls.filter(call => call[0] === 'pause').length, 140);
+    assert.ok(!calls.some(call => call[1] === 'disable'));
+    assert.equal(await readFile(plist, 'utf8'), before);
+  }
+  const { options } = await macFixture();
+  await enableRelayAutostart(options);
+  let stopped = false;
+  await assert.rejects(stopRelayAutostart({ ...options, run: async (file, args) => {
+    if (args[0] === 'print' && stopped) throw Object.assign(new Error('launchd does not answer'), { code: 1 });
+    stopped ||= args[0] === 'bootout';
+    return options.run(file, args);
+  } }), /launchd does not answer/);
 });
 
 // It registers the real label, so it runs only on a throwaway CI computer.
