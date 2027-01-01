@@ -281,7 +281,7 @@ test('startup preflight leaves macOS registration behavior unchanged', async () 
 async function macFixture(words: {enabled: string; disabled: string} = {enabled: 'false', disabled: 'true'}) {
   const root = await mkdtemp(join(tmpdir(), 'dharma-mac-startup-'));
   const calls: string[][] = [];
-  let loaded = false, disabled = true, foreign = false;
+  let loaded = false, disabled = true, foreign = false, stopping = 0, bootoutCode: number | undefined;
   const options = { platform: 'darwin' as const, uid: 501, userHome: root, home: join(root, 'dharma'),
     workspace: '/Users/fixture/Repo Space', launcher: '/Users/fixture/Repo Space/.dharma/bin/dharma',
     policy: '/Users/fixture/Repo Space/.dharma/policy.json', version: '0.2.130',
@@ -290,7 +290,7 @@ async function macFixture(words: {enabled: string; disabled: string} = {enabled:
       if (file === '/usr/bin/plutil') return { stdout: 'OK\n' };
       assert.equal(file, '/bin/launchctl');
       if (args[0] === 'print') {
-        if (!loaded) throw Object.assign(new Error('not loaded'), { code: 113, stderr: 'Could not find service' });
+        if (!loaded && stopping-- <= 0) throw Object.assign(new Error('not loaded'), { code: 113, stderr: 'Could not find service' });
         return { stdout: `gui/501/io.dharma.agent-fabric.relay = {\n`
           + ` path = ${join(root, 'Library', 'LaunchAgents', 'io.dharma.agent-fabric.relay.plist')}\n`
           + ` program = ${foreign ? '/foreign' : options.launcher}\n arguments = {\n`
@@ -300,12 +300,20 @@ async function macFixture(words: {enabled: string; disabled: string} = {enabled:
       if (args[0] === 'print-disabled') return { stdout: `disabled services = {\n "io.dharma.agent-fabric.relay" => ${disabled ? words.disabled : words.enabled}\n}\n` };
       if (args[0] === 'enable') disabled = false;
       if (args[0] === 'disable') disabled = true;
-      if (args[0] === 'bootstrap') { assert.equal(loaded, false); loaded = true; }
-      if (args[0] === 'bootout') loaded = false;
+      if (args[0] === 'bootstrap') {
+        assert.equal(loaded, false);
+        if (stopping > 0) throw Object.assign(new Error('Bootstrap failed: 5: Input/output error'), { code: 5 });
+        loaded = true;
+      }
+      if (args[0] === 'bootout') {
+        loaded = false;
+        if (bootoutCode) throw Object.assign(new Error('Boot-out failed: 36: Operation now in progress'), { code: bootoutCode });
+      }
       return { stdout: '' };
     } };
   return { options, calls, plist: join(root, 'Library', 'LaunchAgents', 'io.dharma.agent-fabric.relay.plist'),
-    setForeign: () => { foreign = true; }, setLoaded: () => { loaded = true; } };
+    setForeign: () => { foreign = true; }, setLoaded: () => { loaded = true; },
+    setStopping: (reads: number, code?: number) => { stopping = reads; bootoutCode = code; } };
 }
 
 // Windows permission bits cannot model launchd's private-file ownership checks.
@@ -343,6 +351,21 @@ test('macOS start state is read from both forms that launchctl prints', macFiles
   // A word that no known release prints does not prove that the relay starts.
   const unknown = await macFixture({ enabled: 'enabled-later', disabled: 'disabled' });
   await assert.rejects(enableRelayAutostart(unknown.options), /was not verified \(disabled\)/);
+});
+
+test('macOS waits until launchd has let go of a stopped relay before it starts one again', macFilesystem, async () => {
+  for (const code of [undefined, 36]) {
+    const { options, setStopping } = await macFixture();
+    await enableRelayAutostart(options);
+    setStopping(3, code);
+    await stopRelayAutostart(options);
+    assert.equal((await startRelayAutostart(options)).state, 'start_requested');
+    setStopping(3, code);
+    assert.equal((await enableRelayAutostart({ ...options, version: '0.2.131' })).state, 'enabled');
+    setStopping(3, code);
+    assert.equal((await disableRelayAutostart(options)).state, 'disabled');
+    assert.equal((await enableRelayAutostart(options)).state, 'enabled');
+  }
 });
 
 // It registers the real label, so it runs only on a throwaway CI computer.
