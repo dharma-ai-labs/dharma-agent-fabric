@@ -17,11 +17,13 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/cli" && cd "$RUNNER_TEMP/cli" && npm init -y >/dev/null && npm install --silent @dharma-ai-labs/agent-fabric@0.2.271
           bash "$GITHUB_WORKSPACE/.github/mac-look/look.sh" "$RUNNER_TEMP/cli" released-no-app
-      - run: brew install --cask chatgpt
+      - run: brew update --quiet && brew install --cask chatgpt
       - name: Where the app keeps codex
         run: |
           find /Applications/ChatGPT.app -name 'codex*' -maxdepth 9 | head -40
-          ls -la /Applications/ChatGPT.app/Contents/Resources | head -60
+          ls -la /Applications/ChatGPT.app/Contents/Resources/codex-cli /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin /Applications/ChatGPT.app/Contents/Resources/codex-cli/codex-path
+          cat /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex
+          defaults read /Applications/ChatGPT.app/Contents/Info CFBundleShortVersionString
           ls -la /Applications | grep -i -E 'codex|chatgpt'
           find /Applications/ChatGPT.app \( -name codex -o -name codex-cli \) -exec ls -ld {} \;
           find /Applications/ChatGPT.app -name codex -type f -perm +111 -exec sh -c 'echo "$1"; "$1" --version; "$1" login status' _ {} \; || true
