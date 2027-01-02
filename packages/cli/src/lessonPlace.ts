@@ -128,12 +128,37 @@ const installedLesson = ({ place, workspaceId }: Place) => getInstalledSkillBund
 const recordOf = ({ receipt, expiresAt }: NonNullable<Unconfirmed['report']>): Recorded =>
   ({ bundleId: receipt.bundleId, receiptHash: receipt.receiptHash, activatedAt: receipt.completedAt, expiresAt });
 
+/**
+ * The installer moves the files first and names the installed release last, so a stop in between leaves the files of a
+ * release that the place does not name. This makes the files those of the earlier release again.
+ */
+async function restoreFiles({ place, workspaceId }: Place, back: string | null) {
+  for (const [skillId, marker] of await markedFolders(place, PACKAGE_MARKER)) {
+    if (marker.bundleId !== back) await rm(resolve(place, skillId), { recursive: true, force: true });
+  }
+  if (!back) return;
+  const release = resolve(place, '.dharma-managed', 'workspaces', workspaceId, 'releases', back);
+  for (const entry of await readdir(release, { withFileTypes: true }).catch(unlessMissing) ?? []) {
+    const target = resolve(place, entry.name);
+    if (!entry.isDirectory() || await lstat(target).catch(unlessMissing)) continue;
+    const staged = resolve(place, `.dharma-activation-${randomUUID()}`);
+    try {
+      await cp(resolve(release, entry.name), staged, { recursive: true, errorOnExist: true, force: false });
+      await writeFile(resolve(staged, PACKAGE_MARKER), `${JSON.stringify({ bundleId: back, skillId: entry.name, workspaceId })}\n`, { mode: 0o600 });
+      await rename(staged, target);
+    } finally {
+      await rm(staged, { recursive: true, force: true });
+    }
+  }
+}
+
 /** Brings back what the place held before. The note goes last, so a step that failed is done again before the next question. */
 async function takeBack(input: Place, { bundleId, back, earlier }: Unconfirmed) {
   if (back !== bundleId && await installedLesson(input) === bundleId) {
     await rollbackUnconfirmedSkillBundle({ nativeSkillDirectory: input.place, workspaceId: input.workspaceId,
       receipt: { status: 'active', bundleId, previousBundleId: back } as InstallReceipt });
   }
+  await restoreFiles(input, back);
   await record(scopeOf(input), earlier);
   await rm(unconfirmedLessonPath(input.place), { force: true });
   await showLessons(input);
@@ -147,6 +172,11 @@ export async function settleLesson(input: Place): Promise<string | null> {
   const text = await readFile(unconfirmedLessonPath(input.place), 'utf8').catch(unlessMissing);
   if (!text) return null;
   const note = JSON.parse(text) as Unconfirmed;
+  // The installer moves the earlier release away before it copies the new one. Without either, it cannot start again.
+  const managed = resolve(input.place, '.dharma-managed', 'workspaces', input.workspaceId);
+  if (!await lstat(resolve(managed, 'active')).catch(unlessMissing)) {
+    await rename(resolve(managed, 'rollback'), resolve(managed, 'active')).catch(unlessMissing);
+  }
   if (note.report && await installedLesson(input) === note.bundleId) {
     let refused = false;
     try { await input.postReceipt(note.report.rolloutId, note.report.receipt); }
