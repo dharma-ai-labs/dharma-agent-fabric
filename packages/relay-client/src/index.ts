@@ -503,9 +503,10 @@ function activeSkillAnchorAccountFor(
   config: Pick<DeviceConfig, 'hqUrl' | 'organizationId' | 'deviceId'>,
   workspaceId: string,
   provider: ProviderId,
+  skillSlot?: 'lesson',
 ) {
   return `active-skill-${sha256([
-    normalizeHqUrl(config.hqUrl), config.organizationId, config.deviceId, workspaceId, provider,
+    normalizeHqUrl(config.hqUrl), config.organizationId, config.deviceId, workspaceId, provider, ...(skillSlot ? [skillSlot] : []),
   ].join(':')).slice(0, 32)}`;
 }
 
@@ -792,6 +793,8 @@ export async function saveActiveSkillAuthorizationAnchor(input: {
   receiptHash: string;
   activatedAt: string;
   expiresAt: string | null;
+  /** The lesson beside the repository package has a record of its own. */
+  skillSlot?: 'lesson';
   store?: SecureSecretStore;
   hostScope?: HostOperationScope;
 }): Promise<ActiveSkillAuthorizationAnchor> {
@@ -814,7 +817,7 @@ export async function saveActiveSkillAuthorizationAnchor(input: {
     expiresAt: input.expiresAt,
   };
   const serialized = JSON.stringify(anchor);
-  const account = activeSkillAnchorAccountFor(input.config, input.workspaceId, input.provider);
+  const account = activeSkillAnchorAccountFor(input.config, input.workspaceId, input.provider, input.skillSlot);
   const store = await protectedStore(input.store, input.hostScope);
   await store.put(account, serialized);
   if (await store.get(account) !== serialized) throw new Error('Secure store did not confirm the active skill anchor write.');
@@ -826,13 +829,14 @@ export async function loadActiveSkillAuthorizationAnchor(input: {
   workspaceId: string;
   organizationAgentId: string;
   provider: ProviderId;
+  skillSlot?: 'lesson';
   fresh?: boolean;
   store?: SecureSecretStore;
   hostScope?: HostOperationScope;
 }): Promise<ActiveSkillAuthorizationAnchor | null> {
   const {workspaceId, organizationAgentId, provider, fresh, hostScope, store: suppliedStore} = input;
   const config = {...input.config};
-  const account = activeSkillAnchorAccountFor(config, workspaceId, provider);
+  const account = activeSkillAnchorAccountFor(config, workspaceId, provider, input.skillSlot);
   const store = await protectedStore(suppliedStore, hostScope);
   const serialized = fresh && store.getFresh
     ? await store.getFresh(account)
@@ -856,10 +860,11 @@ export async function deleteActiveSkillAuthorizationAnchor(input: {
   config: Pick<DeviceConfig, 'hqUrl' | 'organizationId' | 'deviceId'>;
   workspaceId: string;
   provider: ProviderId;
+  skillSlot?: 'lesson';
   store?: SecureSecretStore;
   hostScope?: HostOperationScope;
 }): Promise<void> {
-  const account = activeSkillAnchorAccountFor(input.config, input.workspaceId, input.provider);
+  const account = activeSkillAnchorAccountFor(input.config, input.workspaceId, input.provider, input.skillSlot);
   const store = await protectedStore(input.store, input.hostScope);
   await store.delete(account);
   if (await store.get(account) !== null) throw new Error('Secure store did not confirm the active skill anchor deletion.');
@@ -1738,6 +1743,7 @@ export class AgentFabricClient {
     provider: ProviderId;
     installedBundleId: string | null;
     legacyBaselineMigrationRequested?: boolean;
+    skillSlot?: 'lesson';
   }) {
     return this.signedPost('/agent-fabric/skills/poll', body);
   }

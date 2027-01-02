@@ -6,6 +6,7 @@ import { isAbsolute, posix, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {types} from 'node:util';
 import {currentBootstrapHostScope, type BootstrapHostScope} from './bootstrapHostScope.js';
+import { LESSON_MARKER } from './lessonPlace.js';
 import { canonicalize, validateContract } from '@dharma-ai-labs/agent-fabric-contracts';
 import { redactValue, type RedactionStats } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import { readRepositoryKnowledgeSource, validateRepositoryKnowledgeCatalog, validateRepositoryKnowledgeRetention,
@@ -179,6 +180,10 @@ function generated(path: string) {
       || child.startsWith('.dharma-activation-');
   });
 }
+/** A lesson that the local relay shows in a skill folder, beside the package, is not the repository's own skill. */
+async function shownLesson(path: string, directory: string) {
+  return /(?:^|\/)skills\/[^/]+$/.test(path) && await lstat(resolve(directory, LESSON_MARKER)).then(() => true, () => false);
+}
 function prohibited(path: string) {
   return generated(path) || path.split('/').some(part => /^(?:\.env.*|\.netrc|\.npmrc|\.pypirc|\.git|\.gitnexus|\.context|\.dharma|node_modules|\.ssh|\.aws|\.gnupg|id_rsa|id_ed25519)$/i.test(part)
     || /(?:^|[._ -])(?:secrets?|credentials?|passwords?|private[-_ ]?keys?|keystore)(?:[._ -]|$)/i.test(part)
@@ -315,6 +320,7 @@ export async function inventoryRepositoryPackage(input: RepositoryPackageInvento
       const source = await checkedPath(workspace, path);
       const metadata = await lstat(source);
       if (metadata.isDirectory()) {
+        if (await shownLesson(path, source)) return;
         const names: string[] = [];
         for await (const entry of directoryEntries(source)) {
           const child = `${path}/${entry.name}`;
@@ -363,6 +369,7 @@ export async function inventoryRepositoryPackage(input: RepositoryPackageInvento
       }
       const metadata = await lstat(source);
       if (metadata.isDirectory()) {
+        if (await shownLesson(path, source)) return false;
         const names: string[] = [];
         for await (const entry of directoryEntries(source)) {
           if (++scanned > limits.maximumScannedSourceEntries) throw new Error('Repository source scan limit exceeded.');
