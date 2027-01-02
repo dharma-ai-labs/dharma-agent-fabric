@@ -1,9 +1,10 @@
 import { existsSync } from 'node:fs';
 import { posix } from 'node:path';
 
-// The current app keeps its codex as a package of its own; earlier versions, named Codex.app or ChatGPT.app, kept the
-// program beside the app's other resources.
-const LOCATIONS = ['ChatGPT.app/Contents/Resources/codex-cli/bin', 'ChatGPT.app/Contents/Resources', 'Codex.app/Contents/Resources'];
+// The current app keeps its codex as a package of its own; earlier versions kept the program beside the app's other
+// resources. Codex.app is the earlier name of ChatGPT.app; an older copy can be left beside the current one.
+const LOCATIONS = ['Contents/Resources/codex-cli/bin', 'Contents/Resources']
+  .flatMap(layout => ['ChatGPT.app', 'Codex.app'].map(app => `${app}/${layout}`));
 
 /**
  * The folder of the `codex` inside the ChatGPT (earlier Codex) desktop app for macOS, or null. The app puts it on PATH
@@ -18,5 +19,5 @@ export function macCodexAppDirectory(environment: NodeJS.ProcessEnv, options: {p
   if ((environment.PATH ?? '').split(':').some(entry => posix.isAbsolute(entry) && holdsCodex(entry))) return null;
   const home = environment.HOME;
   const roots = ['/Applications', ...(home && posix.isAbsolute(home) ? [posix.join(home, 'Applications')] : [])];
-  return roots.flatMap(root => LOCATIONS.map(location => posix.join(root, location))).find(holdsCodex) ?? null;
+  return LOCATIONS.flatMap(location => roots.map(root => posix.join(root, location))).find(holdsCodex) ?? null;
 }

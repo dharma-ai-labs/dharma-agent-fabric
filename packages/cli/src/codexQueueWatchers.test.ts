@@ -269,6 +269,16 @@ test('the watcher runs the codex the relay runs: the first codex on the relay pr
       /session_watch_codex_unsafe_path/, 'a codex the relay guard refuses is never run');
     await assert.rejects(relayVerifiedCodexPath({ env: { PATH: join(root, 'missing'), HOME: root }, platform: 'darwin' }),
       /session_watch_codex_unavailable/);
+    // An app update can leave a link to a codex that is gone. macOS starts the next one on PATH, so the watcher does too.
+    const oldBin = join(root, 'old-bin');
+    await mkdir(oldBin);
+    await symlink(join(root, 'gone', 'codex'), join(oldBin, 'codex'));
+    const dangling = { PATH: `${oldBin}:${relayBin}`, HOME: root };
+    assert.equal(await relayVerifiedCodexPath({ env: dangling, platform: 'darwin' }), join(packageBin, 'codex.js'));
+    await assert.rejects(relayVerifiedCodexPath({ env: dangling, platform: 'linux', unsafePath: async () => false }),
+      /session_watch_codex_unavailable/, 'Linux is unchanged');
+    await assert.rejects(relayVerifiedCodexPath({ env: { PATH: oldBin, HOME: root }, platform: 'darwin' }),
+      /session_watch_codex_unavailable/);
     // A relative entry is searched by execvp but not by the relay guard: a codex there is refused, not skipped.
     await assert.rejects(relayVerifiedCodexPath({ env: { PATH: `${relative(process.cwd(), shellBin)}:${relayBin}`, HOME: root },
       platform: 'linux', unsafePath: async () => false }), /session_watch_codex_unsafe_path/);
