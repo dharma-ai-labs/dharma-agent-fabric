@@ -211,7 +211,7 @@ import {inspectNamedCodexRecoveryToolDeclaration} from './codexSigningRecoveryTo
 import {captureCredentialEnvironment, credentialVariable, relayChildEnvironment} from './credentialEnvironment.js';
 import {smokeCommandPolicy} from './smokeCommandEnvironment.js';
 
-const VERSION = '0.2.272';
+const VERSION = '0.2.273';
 const USAGE = CLI_USAGE;
 const execFileAsync = promisify(execFile);
 const LOCAL_PROVIDER_IDS = ['codex', 'claude', 'agy', 'hermes'] as const;
@@ -582,6 +582,11 @@ function capsuleTimeRangeInverted(capsule: Record<string, unknown>): boolean {
   return Number.isFinite(start) && Number.isFinite(end) && end < start;
 }
 
+function rawEvidenceExpired(capsule: Record<string, unknown>): boolean {
+  return Array.isArray(capsule.contentIndex)
+    && capsule.contentIndex.some((item) => (item as { availableLocally?: unknown } | null)?.availableLocally === false);
+}
+
 export async function syncPendingRetentionCapsules(
   vault: {
     listPendingCapsuleSyncs<T>(limit?: number, offset?: number): Promise<Array<{ trajectoryId: string; revision: number; capsule: T }>>;
@@ -627,6 +632,12 @@ export async function syncPendingRetentionCapsules(
           process.stderr.write('Queued trajectory capsules from a previous device were preserved locally and excluded from upload. Recapture eligible provider sessions under the current device.\n');
           warnedPreviousDevice = true;
         }
+        continue;
+      }
+      // When raw evidence passes its local retention, the vault queues a revision that says so. HQ refuses a capsule
+      // without local evidence and already has the recording, so the revision stays in the vault and is not uploaded.
+      if (rawEvidenceExpired(item.capsule)) {
+        await vault.discardPendingCapsuleSync(item.trajectoryId, item.revision, 'raw_evidence_expired');
         continue;
       }
       // Policy expiry and signature failure pause the queue. Only a capsule
