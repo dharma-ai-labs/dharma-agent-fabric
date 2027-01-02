@@ -56,6 +56,20 @@ test('collecting a candidate preserves every byte and path of an installed share
   assert.deepEqual(await treeBytes(resolve(f.workspace, root)), before);
 });
 
+test('an installed lesson in a skill folder of the repository is not part of the repository', async () => {
+  const f = await fixture();
+  await f.put('.claude/skills/review/SKILL.md', '# Review');
+  const before = await inventoryRepositoryPackage(f);
+  await f.put('.claude/skills/dharma-check-the-result-0123456789ab/SKILL.md', '# Lesson');
+  const marker = JSON.stringify({ skillId: 'dharma-check-the-result-0123456789ab' });
+  await f.put('.claude/skills/dharma-check-the-result-0123456789ab/.dharma-agent-fabric-lesson.json', marker);
+  assert.equal((await inventoryRepositoryPackage(f)).manifest.snapshotHash, before.manifest.snapshotHash);
+  // A copy under another name is the user's own skill.
+  await f.put('.claude/skills/my-version/SKILL.md', '# Lesson');
+  await f.put('.claude/skills/my-version/.dharma-agent-fabric-lesson.json', marker);
+  assert.notEqual((await inventoryRepositoryPackage(f)).manifest.snapshotHash, before.manifest.snapshotHash);
+});
+
 test('snapshot reads accept an alias of the workspace root but reject linked children', async t => {
   const f = await fixture();
   const aliasParent = await mkdtemp(resolve(tmpdir(), 'repository-package-alias-'));

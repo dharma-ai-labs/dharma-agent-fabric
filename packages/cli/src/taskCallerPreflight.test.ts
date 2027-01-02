@@ -539,7 +539,7 @@ test('the relay reads the command policy once at admission and hands the runner 
 // activates skills without a smoke command, and the task path installs no skill.
 test('no task reaches a skill smoke check', async () => {
   const callers: Array<{ file: string; callee: string; caller: string; call: string }> = [];
-  for (const file of ['index.ts', 'demoPackage.ts']) {
+  for (const file of ['index.ts', 'demoPackage.ts', 'lessonPlace.ts']) {
     const text = await readFile(fileURLToPath(new URL(`../src/${file}`, import.meta.url)), 'utf8');
     const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
     const visit = (node: ts.Node, enclosing: string) => {
@@ -568,12 +568,14 @@ test('no task reaches a skill smoke check', async () => {
     'index.ts:bootstrap->activatePreparedSkillUpdate',
     'index.ts:relayWorkspaceLoop->activatePreparedSkillUpdate',
     'index.ts:skillSync->activatePreparedSkillUpdate',
+    'lessonPlace.ts:installLesson->installSkillBundle',
   ].sort());
   assert.match(skillCalls.find(({ caller }) => caller === 'relayWorkspaceLoop')!.call, /flags: new Map\(\)/,
     'the relay activates skills with no flags, so with no smoke command');
   assert.match(skillCalls.find(({ caller }) => caller === 'bootstrap')!.call, /flags: new Map\(\)/,
     'setup runs the relay activation pass with no flags, so with no smoke command');
   assert.doesNotMatch(skillCalls.find(({ file }) => file === 'demoPackage.ts')!.call, /smoke/i);
+  assert.doesNotMatch(skillCalls.find(({ file }) => file === 'lessonPlace.ts')!.call, /smoke/i);
   assert.ok(callers.some(({ callee, caller }) => callee === 'executeOneTask' && caller === 'relayWorkspaceLoop'),
     'the relay runs tasks through executeOneTask');
 });

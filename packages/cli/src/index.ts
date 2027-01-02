@@ -32,8 +32,9 @@ import {
   type AgentFabricManagedEvaluationTaskPackage,
 } from '@dharma-ai-labs/agent-fabric-sdk';
 import { reanchorFirstInstallReceipt } from './skillEndpointAncestor.js';
+import { installLesson, lessonPlaceDirectory, settleLesson, showLessons, unconfirmedLessonPath } from './lessonPlace.js';
 import { organizationApprovalIdFor } from './skillBundleApproval.js';
-import { contentHash, getActiveSkillBundleAuthorization, getExpiredSkillBundleAuthorizationForReplacement, getLegacySkillBundleIdForUpgrade, installSkillBundle, readVerifiedRepositoryKnowledge, rollbackUnconfirmedSkillBundle, verifySkillBundle, type SkillBundle } from '@dharma-ai-labs/agent-fabric-skill-manager';
+import { contentHash, getActiveSkillBundleAuthorization, getExpiredSkillBundleAuthorizationForReplacement, getLegacySkillBundleIdForUpgrade, installSkillBundle, readVerifiedRepositoryKnowledge, rollbackUnconfirmedSkillBundle, verifySkillBundle, type InstallReceipt, type SkillBundle } from '@dharma-ai-labs/agent-fabric-skill-manager';
 import {
   assertContainedTaskAdmission,
   ContainedTaskRefusedError,
@@ -210,7 +211,7 @@ import {inspectNamedCodexRecoveryToolDeclaration} from './codexSigningRecoveryTo
 import {captureCredentialEnvironment, credentialVariable, relayChildEnvironment} from './credentialEnvironment.js';
 import {smokeCommandPolicy} from './smokeCommandEnvironment.js';
 
-const VERSION = '0.2.270';
+const VERSION = '0.2.271';
 const USAGE = CLI_USAGE;
 const execFileAsync = promisify(execFile);
 const LOCAL_PROVIDER_IDS = ['codex', 'claude', 'agy', 'hermes'] as const;
@@ -10158,23 +10159,26 @@ export async function prepareSkillUpdate(input: {
   fabric?: AgentFabricClient; store?: SecureSecretStore;
   automatic?: boolean; assertRunning?: () => void;
   installScope?: 'project';
+  /** The lesson beside the repository package, which has a place and a protected record of its own. */
+  skillSlot?: 'lesson';
 }) {
-  const { workspaceId, provider, policyPath } = input;
+  const { workspaceId, provider, policyPath, skillSlot } = input;
   const assertRunning = input.assertRunning || (() => {});
   assertRunning();
   const context = await loadSkillSynchronizationPolicy(policyPath, workspaceId, input.store);
   const { workspace, policy, config } = context;
   assertRunning();
-  const destination = input.installScope === 'project'
+  const visibleDirectory = input.installScope === 'project'
     ? await projectSkillInstallDirectory({ provider, workspaceId, workspace: workspace.path })
     : await nativeSkillDirectoryForWorkspace({ provider, workspaceId, workspace: workspace.path });
+  const destination = skillSlot ? lessonPlaceDirectory(dharmaHome(), workspaceId, provider) : visibleDirectory;
   const fabric = input.fabric || await client();
   assertRunning();
   let activeBundleId: string | null;
   let legacyBaselineMigrationRequested = false;
   if (input.automatic) {
     activeBundleId = (await loadActiveSkillAuthorizationAnchor({ config, workspaceId,
-      organizationAgentId: String(workspace.repositoryAgentId || ''), provider, store: input.store, fresh: true,
+      organizationAgentId: String(workspace.repositoryAgentId || ''), provider, skillSlot, store: input.store, fresh: true,
       hostScope: currentBootstrapHostScope() }))?.bundleId ?? null;
     assertRunning();
   } else {
@@ -10210,10 +10214,13 @@ export async function prepareSkillUpdate(input: {
     installedBundleId: activeBundleId,
     legacyBaselineMigrationRequested,
     repositoryPackageProtocol: 'dharma.repository-package-envelope/v1',
+    ...(skillSlot ? { skillSlot } : {}),
   };
   assertRunning();
   const response = await fabric.pollSkill(pollRequest);
   assertRunning();
+  // A server that does not know the lesson place answers with the release for the package place.
+  if (skillSlot && (response as { skillSlot?: unknown } | null)?.skillSlot !== skillSlot) return null;
   const rollout = parseSkillRolloutResponse(response, config.organizationId);
   if (!rollout) return null;
   let bundle = rollout.bundle as SkillBundle;
@@ -10221,6 +10228,9 @@ export async function prepareSkillUpdate(input: {
     || (bundle.operation === 'install' && bundle.skills.length === 0)
     || (bundle.operation === 'clear' && bundle.skills.length !== 0)) {
     throw new Error('Skill bundle does not match local organization policy.');
+  }
+  if (skillSlot && (rollout.repositoryPackage !== undefined || bundle.skills.some(skill => skill.skillId === 'dharma-agent-fabric'))) {
+    throw new Error('A repository package cannot be installed as a lesson.');
   }
   const sources = validateSkillBundleSources(bundle);
   const commits = [...new Set(bundle.skills.map((skill) => skill.commit))];
@@ -10307,8 +10317,8 @@ export async function prepareSkillUpdate(input: {
   assertCurrent();
   if (canonicalize(current) !== canonicalize(context)) throw new Error('Skill preparation scope or policy changed; retry with current authorization.');
   const projectRoot = projectNativeSkillDirectory(provider, workspace.path);
-  if (projectRoot && resolve(projectRoot) === resolve(destination)) {
-    await excludeProjectSkillStateFromGit({ workspace: workspace.path, nativeSkillDirectory: destination,
+  if (projectRoot && resolve(projectRoot) === resolve(visibleDirectory)) {
+    await excludeProjectSkillStateFromGit({ workspace: workspace.path, nativeSkillDirectory: visibleDirectory,
       skillIds: bundle.skills.map(skill => skill.skillId) });
     assertCurrent();
   }
@@ -10485,6 +10495,42 @@ export async function skillSync(flags: Map<string, string | boolean>, dryRunStor
     if (!prepared) return { ok: true, rollout: null, changed: false };
     return activatePreparedSkillUpdate({ prepared, workspaceId, provider, policyPath, flags });
   });
+}
+
+/**
+ * Installs, replaces or takes away the lesson beside the repository package, and returns the release that it installed.
+ * Without a package the lesson arrives as the only release, so only a computer that holds a package or a lesson asks.
+ */
+export async function synchronizeLesson(input: { workspace: WorkspaceRecord; provider: ProviderId; policyPath: string;
+  fabric: AgentFabricClient; store?: SecureSecretStore }): Promise<string | null> {
+  const { provider, policyPath, fabric, store } = input;
+  const workspaceId = input.workspace.workspaceId;
+  if (provider !== 'codex' && provider !== 'claude') return null;
+  const shared = await nativeSkillDirectoryForWorkspace({ provider, workspaceId, workspace: input.workspace.path });
+  const place = { place: lessonPlaceDirectory(dharmaHome(), workspaceId, provider), directory: shared, workspaceId, provider,
+    organizationAgentId: String(input.workspace.repositoryAgentId || ''), store,
+    postReceipt: (rolloutId: string, receipt: InstallReceipt) => fabric.postInstallReceipt(receipt.bundleId, rolloutId, receipt) };
+  const enrolled = await pathExists(unconfirmedLessonPath(place.place)) ? await readDeviceConfig() : null;
+  const confirmed = enrolled && await settleLesson({ ...place, config: enrolled });
+  if (!await pathExists(resolve(shared, '.dharma-managed', 'workspaces', workspaceId, 'active', 'dharma-agent-fabric'))
+    && !await pathExists(activeBundlePointerPath(place.place, workspaceId))) return confirmed;
+  const prepared = await prepareSkillUpdate({ workspaceId, provider, policyPath, fabric, store, automatic: true, skillSlot: 'lesson' });
+  if (!prepared) {
+    await showLessons(place);
+    return confirmed;
+  }
+  const { bundle, config } = prepared;
+  try {
+    const identity = await enrolledDeviceIdentity(config, store);
+    prepared.assertCurrent();
+    await installLesson({ ...place, config, bundle, rolloutId: prepared.rollout.id, sourceDirectory: prepared.sourceRoot, policy: prepared.policy,
+      organizationApprovalId: organizationApprovalIdFor(bundle),
+      serverPublicKey: createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: config.serverPublicKeyEd25519 }, format: 'jwk' }),
+      devicePrivateKey: createPrivateKey({ key: identity.privateJwk, format: 'jwk' }) });
+    return bundle.bundleId;
+  } finally {
+    await rm(prepared.sourceRoot, { recursive: true, force: true });
+  }
 }
 
 async function installedRepositoryKnowledge(workspace: WorkspaceRecord, selectedProvider?: ProviderId) {
@@ -10867,6 +10913,7 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
   const skillActivationResults: Partial<Record<ProviderId, SkillActivationResult>> = {
     ...(await readRelaySkillActivationState(dharmaHome(), canonicalWorkspace.workspaceId))?.providers };
   let nextSkillActivationAt = 0;
+  let nextLessonAt = 0;
   const skillPreparationPump = startSkillPreparationPump({
     // An idle loop already asks for skills once a minute below; only a running task keeps it from doing so.
     due: () => pace.taskRunning,
@@ -11217,6 +11264,23 @@ async function relayWorkspaceLoop(flags: Map<string, string | boolean>, signal: 
           providers: skillActivationResults,
         }).catch(() => {});
         nextSkillActivationAt = performance.now() + 60_000;
+      }
+      // After the package, so that a lesson which the package has just replaced can take its own place.
+      if (!stopping && !result.taskId && performance.now() >= nextLessonAt) {
+        const workspaceId = canonicalWorkspace.workspaceId;
+        for (const adapter of providerAdapters) {
+          if (stopping) break;
+          const provider = adapter.providerId;
+          try {
+            await withWorkspaceSkillActivationLock(workspaceId, provider, () => withSkillPreparationTransaction({ home: dharmaHome(),
+              workspaceId, provider, assertCurrent: () => { if (stopping) throw new Error('Relay is stopping.'); } },
+            () => synchronizeLesson({ workspace: canonicalWorkspace, provider, policyPath, fabric })));
+          } catch (error) {
+            process.stderr.write(`${JSON.stringify({ event: 'relay_lesson_failed', workspaceId, provider,
+              errorCode: skillActivationErrorCode(error, 'activation') })}\n`);
+          }
+        }
+        nextLessonAt = performance.now() + 300_000;
       }
       if (canonicalWorkspace.accessMode !== 'knowledge_only' && !stopping && !sourceScanFlight
         && performance.now() >= nextRepositorySourceScanAt) {

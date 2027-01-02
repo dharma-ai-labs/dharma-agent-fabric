@@ -412,7 +412,9 @@ async function runActualRelay(f: Awaited<ReturnType<typeof fixture>>, cycles: nu
       events.push('scan-end');
       return { state: 'fixture_unchanged', localMutation: false };
     },
-    withWorkspaceSkillActivationLock: async () => {
+    withWorkspaceSkillActivationLock: async (_workspaceId: string, _provider: string, operation: () => Promise<unknown>) => {
+      // The lesson beside the package uses the same lock, after the package.
+      if (String(operation).includes('synchronizeLesson')) return;
       activations++; events.push(`activate-${activations}`);
       if (holdSourceScan && activations === 2) {
         controller.abort();
