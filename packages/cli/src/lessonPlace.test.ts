@@ -326,6 +326,44 @@ test('a stop before the report was ready takes the lesson back and installs it a
   assert.equal(await exists(note), false);
 }));
 
+// The installer shows the folders first and names the installed release last. These are the states that a stop leaves in between.
+for (const stopped of ['after the folders were changed', 'before the new release was copied'] as const) {
+  test(`a stop inside the installer ${stopped} brings the earlier lesson back, also when the newer one is undone`, withFixture(async f => {
+    await f.installPackage(f.release('dharma-agent-fabric', '# Package\n'));
+    const first = f.release(LESSON), next = f.release('dharma-newer-lesson', '# Next\n');
+    await f.offer(first);
+    f.hq.lose = true;
+    await assert.rejects(f.offer(next), /connection lost/);
+    const place = join(f.home, 'lessons', 'claude', WORKSPACE), managed = join(place, '.dharma-managed', 'workspaces', WORKSPACE);
+    const note = join(place, 'UNCONFIRMED.json');
+    await writeFile(note, JSON.stringify({ ...JSON.parse(await readFile(note, 'utf8')), report: null }));
+    await writeFile(join(managed, 'ACTIVE_BUNDLE'), first.bundleId + '\n');
+    if (stopped === 'before the new release was copied') await rm(join(managed, 'active'), { recursive: true });
+    f.hq.lose = false;
+    f.hq.offered = first;
+    await f.synchronize();
+    assert.deepEqual([await f.text(LESSON), await exists(join(f.skills, 'dharma-newer-lesson')), await f.text('dharma-agent-fabric')],
+      ['# Lesson\n', false, '# Package\n']);
+    assert.deepEqual([f.polls.at(-1)!.installedBundleId, await exists(note)], [first.bundleId, false]);
+    const last = f.release(LESSON, '# Last\n');
+    assert.equal(await f.offer(last), last.bundleId);
+    assert.equal(await f.text(LESSON), '# Last\n');
+  }));
+}
+
+test('a stop inside the installer does not leave a first lesson that is then undone', withFixture(async f => {
+  await f.installPackage(f.release('dharma-agent-fabric', '# Package\n'));
+  f.hq.lose = true;
+  await assert.rejects(f.offer(f.release(LESSON)), /connection lost/);
+  const place = join(f.home, 'lessons', 'claude', WORKSPACE), note = join(place, 'UNCONFIRMED.json');
+  await writeFile(note, JSON.stringify({ ...JSON.parse(await readFile(note, 'utf8')), report: null }));
+  await rm(join(place, '.dharma-managed', 'workspaces', WORKSPACE, 'ACTIVE_BUNDLE'));
+  f.hq.lose = false;
+  f.hq.offered = null;
+  assert.equal(await f.synchronize(), null);
+  assert.deepEqual([await exists(join(f.skills, LESSON)), await exists(join(place, LESSON)), await f.text('dharma-agent-fabric')], [false, false, '# Package\n']);
+}));
+
 test('a lost report of the first lesson is made good', withFixture(async f => {
   await f.installPackage(f.release('dharma-agent-fabric', '# Package\n'));
   f.hq.lose = true;
