@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash, createPublicKey, generateKeyPairSync, randomUUID } from 'node:crypto';
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { signCanonicalObject, verifyCanonicalObject } from '@dharma-ai-labs/agent-fabric-contracts';
 import { calculateBundleHash, installSkillBundle, type InstallReceipt, type SkillBundle } from '@dharma-ai-labs/agent-fabric-skill-manager';
-import { AgentFabricRequestError, loadActiveSkillAuthorizationAnchor, loadOrCreateDeviceIdentity, saveActiveSkillAuthorizationAnchor,
+import { AgentFabricRequestError, deleteActiveSkillAuthorizationAnchor, loadActiveSkillAuthorizationAnchor, loadOrCreateDeviceIdentity, saveActiveSkillAuthorizationAnchor,
   saveDeviceEnrollmentAnchor, type AgentFabricClient, type DeviceConfig, type SecureSecretStore } from '@dharma-ai-labs/agent-fabric-relay-client';
 import { applyServerEvidencePolicy, materializeWorkspacePolicy, synchronizeLesson } from './index.js';
 import { LESSON_PLACE_CHECK, showLessons } from './lessonPlace.js';
@@ -89,7 +89,7 @@ async function fixture() {
   const polls: Array<Record<string, unknown>> = [];
   const receipts: Array<{ rolloutId: string; receipt: InstallReceipt }> = [];
   const hq = { offered: null as SkillBundle | null, answer: {} as Record<string, unknown>, rollout: {} as Record<string, unknown>,
-    refuse: false, lose: false, onReceipt: async () => {} };
+    refuse: false, lose: false, loseReply: false, onReceipt: async () => {} };
   const fabric = { pollSkill: async (body: Record<string, unknown>) => {
     polls.push(body);
     const due = hq.offered && (hq.offered.bundleId !== body.installedBundleId
@@ -99,10 +99,12 @@ async function fixture() {
   }, postInstallReceipt: async (_bundleId: string, rolloutId: string, receipt: InstallReceipt) => {
     await hq.onReceipt();
     if (hq.lose) throw new Error('connection lost');
+    if (receipts.some(known => known.receipt.installationId === receipt.installationId)) return;
     if (hq.refuse || receipt.previousBundleId !== (receipts.at(-1)?.receipt.bundleId ?? null)) {
       throw new AgentFabricRequestError({ error: { code: 'refused', message: 'refused' } }, 409, true);
     }
     receipts.push({ rolloutId, receipt });
+    if (hq.loseReply) throw new Error('connection lost');
   }, signedGet: async () => { throw new Error('Unexpected package transport.'); } } as unknown as AgentFabricClient;
   const synchronize = (provider: 'claude' | 'agy' = 'claude') => synchronizeLesson({ workspace: record as never, provider, policyPath, fabric, store });
   const offer = (bundle: SkillBundle) => { hq.offered = bundle; return synchronize(); };
@@ -116,7 +118,9 @@ async function fixture() {
     await saveActiveSkillAuthorizationAnchor({ ...scope, skillSlot: 'lesson', bundleId: receipt.bundleId, receiptHash: receipt.receiptHash,
       activatedAt: receipt.completedAt, expiresAt: null });
   };
-  return { home, workspace, skills, config, hq, polls, receipts, release, installPackage, synchronize, offer, text, packageBundle, anchor, forgetLatest };
+  const forgetRecord = () => deleteActiveSkillAuthorizationAnchor({ ...scope, skillSlot: 'lesson' });
+  const managed = join(home, 'lessons', 'claude', WORKSPACE, '.dharma-managed', 'workspaces', WORKSPACE);
+  return { forgetRecord, managed, home, workspace, skills, config, hq, polls, receipts, release, installPackage, synchronize, offer, text, packageBundle, anchor, forgetLatest };
 }
 
 const withFixture = (body: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>) => async () => {
@@ -251,6 +255,68 @@ for (const [name, stopped] of [['a report that got lost', false], ['a stop befor
     assert.equal(await f.synchronize(), null);
   }));
 }
+
+for (const [name, switchOn] of [['report', 'lose'], ['answer', 'loseReply']] as const) {
+  for (const undo of [false, true]) {
+    test(`a lost ${name} does not block ${undo ? 'the undo' : 'the next lesson'}`, withFixture(async f => {
+      await f.installPackage(f.release('dharma-agent-fabric', '# Package\n'));
+      const first = f.release(LESSON), next = f.release(LESSON, '# Next\n');
+      await f.offer(first);
+      f.hq[switchOn] = true;
+      await assert.rejects(f.offer(next), /connection lost/);
+      f.hq[switchOn] = false;
+      const newest = undo ? f.release(null) : f.release(LESSON, '# Newest\n');
+      assert.equal(await f.offer(newest), newest.bundleId);
+      assert.deepEqual([await f.text(LESSON), await f.anchor(true)], [undo ? null : '# Newest\n', newest.bundleId]);
+      assert.deepEqual(f.receipts.map(({ receipt }) => receipt.previousBundleId), [null, first.bundleId, next.bundleId]);
+      assert.equal(await f.synchronize(), null);
+    }));
+  }
+}
+
+test('a confirmed lesson is not taken back when its protected record is gone', withFixture(async f => {
+  await f.installPackage(f.release('dharma-agent-fabric', '# Package\n'));
+  const first = f.release(LESSON), next = f.release(LESSON, '# Next\n');
+  await f.offer(first);
+  await f.forgetRecord();
+  assert.equal(await f.offer(next), next.bundleId);
+  assert.equal(f.receipts.at(-1)!.receipt.previousBundleId, first.bundleId);
+}));
+
+test('a stop while a refused lesson was taken back is made good', withFixture(async f => {
+  await f.installPackage(f.release('dharma-agent-fabric', '# Package\n'));
+  const first = f.release(LESSON), next = f.release(LESSON, '# Next\n');
+  await f.offer(first);
+  f.hq.lose = true;
+  await assert.rejects(f.offer(next), /connection lost/);
+  // The installer had moved the files away and had not put the earlier ones in their place.
+  const stopped = join(f.managed, `.rollback-${randomUUID()}`);
+  await mkdir(stopped);
+  await writeFile(join(stopped, 'ROLLBACK_RECOVERY.json'), JSON.stringify({ schema: 'dharma.skill-rollback-recovery/v1',
+    workspaceId: WORKSPACE, currentBundleId: next.bundleId, currentSkillIds: [LESSON] }));
+  await rename(join(f.managed, 'active'), join(stopped, 'backup-active'));
+  f.hq.lose = false; f.hq.refuse = true;
+  await assert.rejects(f.synchronize(), /refused/);
+  assert.deepEqual([await f.text(LESSON), await f.anchor(true)], ['# Lesson\n', first.bundleId]);
+  f.hq.refuse = false;
+  assert.equal(await f.synchronize(), next.bundleId);
+  assert.equal(await f.text(LESSON), '# Next\n');
+}));
+
+test('a stop before the report was ready takes the lesson back and installs it again', withFixture(async f => {
+  await f.installPackage(f.release('dharma-agent-fabric', '# Package\n'));
+  const first = f.release(LESSON), next = f.release(LESSON, '# Next\n');
+  await f.offer(first);
+  f.hq.lose = true;
+  await assert.rejects(f.offer(next), /connection lost/);
+  const note = join(f.home, 'lessons', 'claude', WORKSPACE, 'UNCONFIRMED.json');
+  await writeFile(note, JSON.stringify({ ...JSON.parse(await readFile(note, 'utf8')), report: null }));
+  await f.forgetLatest();
+  f.hq.lose = false;
+  assert.equal(await f.synchronize(), next.bundleId);
+  assert.deepEqual([await f.text(LESSON), await f.anchor(true), f.receipts.at(-1)!.receipt.previousBundleId], ['# Next\n', next.bundleId, first.bundleId]);
+  assert.equal(await exists(note), false);
+}));
 
 test('a lost report of the first lesson is made good', withFixture(async f => {
   await f.installPackage(f.release('dharma-agent-fabric', '# Package\n'));
