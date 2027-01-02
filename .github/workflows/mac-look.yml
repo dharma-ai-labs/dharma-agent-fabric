@@ -1,0 +1,29 @@
+name: Mac look (temporary)
+on:
+  push:
+    branches: [claude/e04489/mac-codex-app-look]
+permissions:
+  contents: read
+jobs:
+  look:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.22.0
+      - run: sw_vers; command -v codex || echo "no codex on PATH"
+      - name: Released CLI without the app
+        run: |
+          mkdir "$RUNNER_TEMP/cli" && cd "$RUNNER_TEMP/cli" && npm init -y >/dev/null && npm install --silent @dharma-ai-labs/agent-fabric@0.2.271
+          bash "$GITHUB_WORKSPACE/.github/mac-look/look.sh" "$RUNNER_TEMP/cli" released-no-app
+      - run: brew install --cask chatgpt
+      - name: Where the app keeps codex
+        run: |
+          find /Applications/ChatGPT.app -name 'codex*' -maxdepth 9 | head -40
+          ls -la /Applications/ChatGPT.app/Contents/Resources | head -60
+          ls -la /Applications | grep -i -E 'codex|chatgpt'
+          find /Applications/ChatGPT.app \( -name codex -o -name codex-cli \) -exec ls -ld {} \;
+          find /Applications/ChatGPT.app -name codex -type f -perm +111 -exec sh -c 'echo "$1"; "$1" --version; "$1" login status' _ {} \; || true
+      - name: Released CLI beside the app, started by launchd
+        run: bash .github/mac-look/look.sh "$RUNNER_TEMP/cli" released-app
