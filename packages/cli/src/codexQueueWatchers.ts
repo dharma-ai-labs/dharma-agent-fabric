@@ -208,7 +208,10 @@ export async function relayVerifiedCodexPath(input: { env?: NodeJS.ProcessEnv; p
     try {
       const real = await realpath(candidate);
       if ((await stat(real)).isFile()) return real;
-    } catch { /* a dangling link: execvp fails on it as well */ }
+    } catch (error) {
+      // A dangling link, such as one into an app that an update moved: macOS starts the next codex on PATH instead.
+      if (platform === 'darwin' && (error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+    }
     throw new Error('session_watch_codex_unavailable');
   }
   throw new Error('session_watch_codex_unavailable');

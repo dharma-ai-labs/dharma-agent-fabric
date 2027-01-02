@@ -9,9 +9,11 @@ import { promisify } from 'node:util';
 import type { EvidenceState, ProviderCapability, ProviderId } from '@dharma-ai-labs/agent-fabric-contracts';
 import { validateTaskKnowledgeScope, type TaskKnowledgeScope } from './knowledge-server.js';
 import { providerLaunch } from './windowsNpmShim.js';
+import { macCodexAppDirectory } from './macCodexApp.js';
 import { windowsCodexAppDirectory } from './windowsCodexApp.js';
 
 export { providerLaunch } from './windowsNpmShim.js';
+export { macCodexAppDirectory } from './macCodexApp.js';
 export { windowsCodexAppDirectory } from './windowsCodexApp.js';
 
 const execFileAsync = promisify(execFile);
@@ -191,7 +193,8 @@ export function providerProcessEnvironment(source: NodeJS.ProcessEnv = process.e
   if (!pathEntries.includes(localBin)) pathEntries.push(localBin);
   const codexBin = codexNpmBinDirectory(source.CODEX_MANAGED_PACKAGE_ROOT);
   if (codexBin && !pathEntries.includes(codexBin)) pathEntries.push(codexBin);
-  const codexApp = windowsCodexAppDirectory({ LOCALAPPDATA: source.LOCALAPPDATA, PATH: pathEntries.join(delimiter) });
+  const codexApp = windowsCodexAppDirectory({ LOCALAPPDATA: source.LOCALAPPDATA, PATH: pathEntries.join(delimiter) })
+    ?? macCodexAppDirectory({ HOME: home, PATH: pathEntries.join(delimiter) });
   if (codexApp) pathEntries.push(codexApp);
   env[pathName] = pathEntries.join(delimiter);
   env.NO_COLOR = '1';
