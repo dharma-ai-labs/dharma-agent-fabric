@@ -61,8 +61,13 @@ test('an installed lesson in a skill folder of the repository is not part of the
   await f.put('.claude/skills/review/SKILL.md', '# Review');
   const before = await inventoryRepositoryPackage(f);
   await f.put('.claude/skills/dharma-check-the-result-0123456789ab/SKILL.md', '# Lesson');
-  await f.put('.claude/skills/dharma-check-the-result-0123456789ab/.dharma-agent-fabric-lesson.json', '{}');
+  const marker = JSON.stringify({ skillId: 'dharma-check-the-result-0123456789ab' });
+  await f.put('.claude/skills/dharma-check-the-result-0123456789ab/.dharma-agent-fabric-lesson.json', marker);
   assert.equal((await inventoryRepositoryPackage(f)).manifest.snapshotHash, before.manifest.snapshotHash);
+  // A copy under another name is the user's own skill.
+  await f.put('.claude/skills/my-version/SKILL.md', '# Lesson');
+  await f.put('.claude/skills/my-version/.dharma-agent-fabric-lesson.json', marker);
+  assert.notEqual((await inventoryRepositoryPackage(f)).manifest.snapshotHash, before.manifest.snapshotHash);
 });
 
 test('snapshot reads accept an alias of the workspace root but reject linked children', async t => {

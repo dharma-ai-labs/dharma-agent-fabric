@@ -6,6 +6,7 @@ import type { OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
 import { installSkillBundle, rollbackUnconfirmedSkillBundle, type InstallReceipt, type SkillBundle } from '@dharma-ai-labs/agent-fabric-skill-manager';
 import { deleteActiveSkillAuthorizationAnchor, isDefinitiveAgentFabricRejection, loadActiveSkillAuthorizationAnchor,
   saveActiveSkillAuthorizationAnchor, type DeviceConfig, type SecureSecretStore } from '@dharma-ai-labs/agent-fabric-relay-client';
+import { LESSON_MARKER } from './repositoryPackage.js';
 import { requireActiveSkillInstall } from './skillActivationResult.js';
 import { reanchorFirstInstallReceipt } from './skillEndpointAncestor.js';
 
@@ -14,8 +15,6 @@ import { reanchorFirstInstallReceipt } from './skillEndpointAncestor.js';
 
 /** The signed receipt carries this check, so the server can tell a lesson beside the package from the package. */
 export const LESSON_PLACE_CHECK = 'provider:lesson-slot:activation';
-/** Not the marker of the package path, which takes every folder with its own marker for a part of the package. */
-export const LESSON_MARKER = '.dharma-agent-fabric-lesson.json';
 const PACKAGE_MARKER = '.dharma-agent-fabric.json';
 
 type Marker = { bundleId: string; skillId: string; workspaceId: string };

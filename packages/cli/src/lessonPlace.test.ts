@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, createPublicKey, generateKeyPairSync, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -9,7 +9,8 @@ import { calculateBundleHash, installSkillBundle, type InstallReceipt, type Skil
 import { AgentFabricRequestError, loadActiveSkillAuthorizationAnchor, loadOrCreateDeviceIdentity, saveActiveSkillAuthorizationAnchor,
   saveDeviceEnrollmentAnchor, type AgentFabricClient, type DeviceConfig, type SecureSecretStore } from '@dharma-ai-labs/agent-fabric-relay-client';
 import { applyServerEvidencePolicy, materializeWorkspacePolicy, synchronizeLesson } from './index.js';
-import { LESSON_MARKER, LESSON_PLACE_CHECK, showLessons } from './lessonPlace.js';
+import { LESSON_PLACE_CHECK, showLessons } from './lessonPlace.js';
+import { LESSON_MARKER } from './repositoryPackage.js';
 
 // A release used to replace everything that the earlier release installed, so a lesson took the repository package away
 // and a new package took the lesson away. The lesson now has its own place, and the package path does not change.
@@ -83,17 +84,24 @@ async function fixture() {
       activatedAt: receipt.completedAt, expiresAt: null });
   };
 
-  // The server offers one lesson release until the computer says that it holds it.
+  // The server offers one lesson release until the computer holds it and has reported it. A report must name the release
+  // that the server knows as the one before it.
   const polls: Array<Record<string, unknown>> = [];
   const receipts: Array<{ rolloutId: string; receipt: InstallReceipt }> = [];
-  const hq = { offered: null as SkillBundle | null, answer: {} as Record<string, unknown>, rollout: {} as Record<string, unknown>, refuse: false };
+  const hq = { offered: null as SkillBundle | null, answer: {} as Record<string, unknown>, rollout: {} as Record<string, unknown>,
+    refuse: false, lose: false, onReceipt: async () => {} };
   const fabric = { pollSkill: async (body: Record<string, unknown>) => {
     polls.push(body);
-    const due = hq.offered && hq.offered.bundleId !== body.installedBundleId;
+    const due = hq.offered && (hq.offered.bundleId !== body.installedBundleId
+      || !receipts.some(({ receipt }) => receipt.bundleId === hq.offered!.bundleId));
     return { ok: true, organizationId: 'org_test', skillSlot: body.skillSlot, rollout: due
       ? { id: 'rollout-' + hq.offered!.bundleId, bundle: hq.offered, ...hq.rollout } : null, ...hq.answer };
   }, postInstallReceipt: async (_bundleId: string, rolloutId: string, receipt: InstallReceipt) => {
-    if (hq.refuse) throw new AgentFabricRequestError({ error: { code: 'refused', message: 'refused' } }, 409, true);
+    await hq.onReceipt();
+    if (hq.lose) throw new Error('connection lost');
+    if (hq.refuse || receipt.previousBundleId !== (receipts.at(-1)?.receipt.bundleId ?? null)) {
+      throw new AgentFabricRequestError({ error: { code: 'refused', message: 'refused' } }, 409, true);
+    }
     receipts.push({ rolloutId, receipt });
   }, signedGet: async () => { throw new Error('Unexpected package transport.'); } } as unknown as AgentFabricClient;
   const synchronize = (provider: 'claude' | 'agy' = 'claude') => synchronizeLesson({ workspace: record as never, provider, policyPath, fabric, store });
@@ -102,7 +110,13 @@ async function fixture() {
   const packageBundle = () => readFile(join(skills, '.dharma-managed', 'workspaces', WORKSPACE, 'ACTIVE_BUNDLE'), 'utf8').then(value => value.trim());
   const anchor = (lesson: boolean) => loadActiveSkillAuthorizationAnchor({ ...scope, ...(lesson ? { skillSlot: 'lesson' as const } : {}) })
     .then(value => value?.bundleId ?? null);
-  return { home, workspace, skills, config, hq, polls, receipts, release, installPackage, synchronize, offer, text, packageBundle, anchor };
+  /** The relay stopped after the files were in place and before the protected record was written. */
+  const forgetLatest = async () => {
+    const { receipt } = receipts.at(-1)!;
+    await saveActiveSkillAuthorizationAnchor({ ...scope, skillSlot: 'lesson', bundleId: receipt.bundleId, receiptHash: receipt.receiptHash,
+      activatedAt: receipt.completedAt, expiresAt: null });
+  };
+  return { home, workspace, skills, config, hq, polls, receipts, release, installPackage, synchronize, offer, text, packageBundle, anchor, forgetLatest };
 }
 
 const withFixture = (body: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>) => async () => {
@@ -214,6 +228,62 @@ test('a refused first lesson leaves nothing behind', withFixture(async f => {
   assert.deepEqual([await f.text('dharma-agent-fabric'), await f.text(LESSON), await f.anchor(true)], ['# Package\n', null, null]);
 }));
 
+for (const [name, stopped] of [['a report that got lost', false], ['a stop before the lesson was recorded', true]] as const) {
+  test(`${name} is made good with the right release before it`, withFixture(async f => {
+    await f.installPackage(f.release('dharma-agent-fabric', '# Package\n'));
+    const first = f.release(LESSON);
+    await f.offer(first);
+    f.hq.lose = true;
+    const next = f.release(LESSON, '# Next\n');
+    await assert.rejects(f.offer(next), /connection lost/);
+    if (stopped) await f.forgetLatest();
+    // The server may still refuse it: then the earlier lesson is back.
+    f.hq.lose = false; f.hq.refuse = true;
+    await assert.rejects(f.synchronize(), /refused/);
+    assert.deepEqual([await f.text(LESSON), await f.anchor(true)], ['# Lesson\n', first.bundleId]);
+    f.hq.refuse = false; f.hq.lose = true;
+    await assert.rejects(f.synchronize(), /connection lost/);
+    if (stopped) await f.forgetLatest();
+    f.hq.lose = false;
+    assert.equal(await f.synchronize(), next.bundleId);
+    assert.deepEqual([await f.text('dharma-agent-fabric'), await f.text(LESSON), await f.anchor(true)], ['# Package\n', '# Next\n', next.bundleId]);
+    assert.equal(f.receipts.at(-1)!.receipt.previousBundleId, first.bundleId);
+    assert.equal(await f.synchronize(), null);
+  }));
+}
+
+test('a lost report of the first lesson is made good', withFixture(async f => {
+  await f.installPackage(f.release('dharma-agent-fabric', '# Package\n'));
+  f.hq.lose = true;
+  const lesson = f.release(LESSON);
+  await assert.rejects(f.offer(lesson), /connection lost/);
+  f.hq.lose = false;
+  assert.equal(await f.synchronize(), lesson.bundleId);
+  assert.deepEqual([await f.text(LESSON), f.receipts[0]!.receipt.previousBundleId], ['# Lesson\n', null]);
+}));
+
+test('a refused lesson is not recorded as installed when its folder cannot be put back, and the next question puts it back', withFixture(async f => {
+  await f.installPackage(f.release('dharma-agent-fabric', '# Package\n'));
+  const first = f.release(LESSON);
+  await f.offer(first);
+  f.hq.refuse = true;
+  f.hq.onReceipt = () => rm(join(f.skills, LESSON, LESSON_MARKER));
+  await assert.rejects(f.offer(f.release(LESSON, '# Refused\n')), /recovery was incomplete/);
+  assert.equal(await f.anchor(true), first.bundleId);
+  await rm(join(f.skills, LESSON), { recursive: true });
+  f.hq.offered = first;
+  assert.equal(await f.synchronize(), null);
+  assert.equal(await f.text(LESSON), '# Lesson\n');
+}));
+
+test('a copy that the user made of a lesson stays', withFixture(async f => {
+  await f.installPackage(f.release('dharma-agent-fabric', '# Package\n'));
+  await f.offer(f.release(LESSON));
+  await cp(join(f.skills, LESSON), join(f.skills, 'my-version'), { recursive: true });
+  await f.offer(f.release(null));
+  assert.deepEqual([await f.text(LESSON), await f.text('my-version')], [null, '# Lesson\n']);
+}));
+
 test('a folder that is not ours is never replaced, and no failure is reported for the lesson', withFixture(async f => {
   await f.installPackage(f.release('dharma-agent-fabric'));
   await mkdir(join(f.skills, LESSON), { recursive: true });
@@ -262,6 +332,28 @@ test('two folders of one agent share a lesson, and a different one is refused', 
   await mkdir(join(f.home, 'four'));
   await showLessons({ place: join(f.home, 'four'), directory: f.skills, workspaceId: 'another-workspace' });
   assert.equal(await f.text(LESSON), 'bundle-a');
+  // The folder that showed it first gives it up. The other one still holds it and shows it again.
+  await rm(one.place, { recursive: true });
+  await showLessons(one);
+  assert.equal(await f.text(LESSON), null);
+  await showLessons({ place: join(f.home, 'two'), directory: f.skills, workspaceId: 'another-workspace' });
+  assert.equal(await f.text(LESSON), 'bundle-a');
+}));
+
+test('a lesson that another folder of the agent still holds in the place of the package counts as shown', withFixture(async f => {
+  const marked = async (root: string, workspaceId: string) => {
+    await mkdir(join(root, LESSON), { recursive: true });
+    await writeFile(join(root, LESSON, 'SKILL.md'), '# Lesson\n');
+    await writeFile(join(root, LESSON, '.dharma-agent-fabric.json'), JSON.stringify({ bundleId: 'bundle-a', skillId: LESSON, workspaceId }));
+  };
+  await marked(f.skills, 'another-workspace');
+  const own = { place: join(f.home, 'own'), directory: f.skills, workspaceId: WORKSPACE };
+  await marked(own.place, WORKSPACE);
+  await showLessons(own);
+  assert.equal(await exists(join(f.skills, LESSON, LESSON_MARKER)), false);
+  await rm(join(f.skills, LESSON), { recursive: true });
+  await showLessons(own);
+  assert.equal(await exists(join(f.skills, LESSON, LESSON_MARKER)), true);
 }));
 
 test('the relay asks for the lesson after the package, and a failed lesson never counts as a failed package', async () => {

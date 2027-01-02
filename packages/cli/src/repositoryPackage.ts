@@ -6,7 +6,6 @@ import { isAbsolute, posix, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {types} from 'node:util';
 import {currentBootstrapHostScope, type BootstrapHostScope} from './bootstrapHostScope.js';
-import { LESSON_MARKER } from './lessonPlace.js';
 import { canonicalize, validateContract } from '@dharma-ai-labs/agent-fabric-contracts';
 import { redactValue, type RedactionStats } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
 import { readRepositoryKnowledgeSource, validateRepositoryKnowledgeCatalog, validateRepositoryKnowledgeRetention,
@@ -180,6 +179,8 @@ function generated(path: string) {
       || child.startsWith('.dharma-activation-');
   });
 }
+/** Marks a lesson in a provider's skill folder. Not the package's marker: the package path takes every folder with that one. */
+export const LESSON_MARKER = '.dharma-agent-fabric-lesson.json';
 /** A lesson that the local relay shows in a skill folder, beside the package, is not the repository's own skill. */
 async function shownLesson(path: string, directory: string) {
   return /(?:^|\/)skills\/[^/]+$/.test(path) && await lstat(resolve(directory, LESSON_MARKER)).then(() => true, () => false);
