@@ -32,7 +32,7 @@ import {
   type AgentFabricManagedEvaluationTaskPackage,
 } from '@dharma-ai-labs/agent-fabric-sdk';
 import { reanchorFirstInstallReceipt } from './skillEndpointAncestor.js';
-import { installLesson, lessonPlaceDirectory } from './lessonPlace.js';
+import { installLesson, lessonPlaceDirectory, showLessons } from './lessonPlace.js';
 import { organizationApprovalIdFor } from './skillBundleApproval.js';
 import { contentHash, getActiveSkillBundleAuthorization, getExpiredSkillBundleAuthorizationForReplacement, getLegacySkillBundleIdForUpgrade, installSkillBundle, readVerifiedRepositoryKnowledge, rollbackUnconfirmedSkillBundle, verifySkillBundle, type SkillBundle } from '@dharma-ai-labs/agent-fabric-skill-manager';
 import {
@@ -10510,7 +10510,10 @@ export async function synchronizeLesson(input: { workspace: WorkspaceRecord; pro
   if (!await pathExists(resolve(shared, '.dharma-managed', 'workspaces', workspaceId, 'active', 'dharma-agent-fabric'))
     && !await pathExists(activeBundlePointerPath(lessonPlaceDirectory(dharmaHome(), workspaceId, provider), workspaceId))) return null;
   const prepared = await prepareSkillUpdate({ workspaceId, provider, policyPath, fabric, store, automatic: true, skillSlot: 'lesson' });
-  if (!prepared) return null;
+  if (!prepared) {
+    await showLessons({ place: lessonPlaceDirectory(dharmaHome(), workspaceId, provider), directory: shared, workspaceId });
+    return null;
+  }
   const { bundle, config } = prepared;
   try {
     const identity = await enrolledDeviceIdentity(config, store);

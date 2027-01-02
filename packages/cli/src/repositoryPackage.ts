@@ -182,8 +182,12 @@ function generated(path: string) {
 /** Marks a lesson in a provider's skill folder. Not the package's marker: the package path takes every folder with that one. */
 export const LESSON_MARKER = '.dharma-agent-fabric-lesson.json';
 /** A lesson that the local relay shows in a skill folder, beside the package, is not the repository's own skill. */
-async function shownLesson(path: string, directory: string) {
-  return /(?:^|\/)skills\/[^/]+$/.test(path) && await lstat(resolve(directory, LESSON_MARKER)).then(() => true, () => false);
+async function shownLesson(workspace: string, path: string) {
+  if (!/(?:^|\/)skills\/[^/]+$/.test(path)) return false;
+  // A copy under another name is the user's own skill.
+  try { return (JSON.parse((await readStable(workspace, `${path}/${LESSON_MARKER}`, 4_096)).toString('utf8')) as { skillId?: unknown })
+    .skillId === posix.basename(path); }
+  catch { return false; }
 }
 function prohibited(path: string) {
   return generated(path) || path.split('/').some(part => /^(?:\.env.*|\.netrc|\.npmrc|\.pypirc|\.git|\.gitnexus|\.context|\.dharma|node_modules|\.ssh|\.aws|\.gnupg|id_rsa|id_ed25519)$/i.test(part)
@@ -321,7 +325,7 @@ export async function inventoryRepositoryPackage(input: RepositoryPackageInvento
       const source = await checkedPath(workspace, path);
       const metadata = await lstat(source);
       if (metadata.isDirectory()) {
-        if (await shownLesson(path, source)) return;
+        if (await shownLesson(workspace, path)) return;
         const names: string[] = [];
         for await (const entry of directoryEntries(source)) {
           const child = `${path}/${entry.name}`;
@@ -370,7 +374,7 @@ export async function inventoryRepositoryPackage(input: RepositoryPackageInvento
       }
       const metadata = await lstat(source);
       if (metadata.isDirectory()) {
-        if (await shownLesson(path, source)) return false;
+        if (await shownLesson(workspace, path)) return false;
         const names: string[] = [];
         for await (const entry of directoryEntries(source)) {
           if (++scanned > limits.maximumScannedSourceEntries) throw new Error('Repository source scan limit exceeded.');
