@@ -862,6 +862,15 @@ test('active skill authorization anchors can be restored or removed transactiona
   };
   await saveActiveSkillAuthorizationAnchor(input);
   assert.equal((await loadActiveSkillAuthorizationAnchor(input))?.bundleId, input.bundleId);
+  // The lesson beside the repository package has its own record.
+  const lesson = { ...input, bundleId: '33333333-3333-4333-8333-333333333333', skillSlot: 'lesson' as const };
+  assert.equal(await loadActiveSkillAuthorizationAnchor(lesson), null);
+  await saveActiveSkillAuthorizationAnchor(lesson);
+  assert.equal((await loadActiveSkillAuthorizationAnchor(lesson))?.bundleId, lesson.bundleId);
+  assert.equal((await loadActiveSkillAuthorizationAnchor(input))?.bundleId, input.bundleId);
+  await deleteActiveSkillAuthorizationAnchor(lesson);
+  assert.equal(await loadActiveSkillAuthorizationAnchor(lesson), null);
+  assert.equal((await loadActiveSkillAuthorizationAnchor(input))?.bundleId, input.bundleId);
   await deleteActiveSkillAuthorizationAnchor({ config, workspaceId: input.workspaceId, provider: input.provider, store });
   assert.equal(await loadActiveSkillAuthorizationAnchor(input), null);
 });
