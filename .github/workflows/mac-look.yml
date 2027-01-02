@@ -29,3 +29,11 @@ jobs:
           find /Applications/ChatGPT.app -name codex -type f -perm +111 -exec sh -c 'echo "$1"; "$1" --version; "$1" login status' _ {} \; || true
       - name: Released CLI beside the app, started by launchd
         run: bash .github/mac-look/look.sh "$RUNNER_TEMP/cli" released-app
+      - name: This change beside the app, started by launchd
+        run: |
+          cd "$GITHUB_WORKSPACE" && npm ci --silent && npm run build >/dev/null
+          bash .github/mac-look/look.sh "$GITHUB_WORKSPACE" fixed-app
+          mkdir -p "$HOME/Applications" && mv /Applications/ChatGPT.app "$HOME/Applications/"
+          bash .github/mac-look/look.sh "$GITHUB_WORKSPACE" fixed-app-of-one-person
+          rm -rf "$HOME/Applications/ChatGPT.app"
+          bash .github/mac-look/look.sh "$GITHUB_WORKSPACE" fixed-no-app
