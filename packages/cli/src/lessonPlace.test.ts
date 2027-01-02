@@ -364,6 +364,28 @@ test('a stop inside the installer does not leave a first lesson that is then und
   assert.deepEqual([await exists(join(f.skills, LESSON)), await exists(join(place, LESSON)), await f.text('dharma-agent-fabric')], [false, false, '# Package\n']);
 }));
 
+for (const earlier of [true, false]) {
+  test(`leftovers of a half-done clean-up do not stay ${earlier ? 'in the way of the earlier lesson' : 'after a first lesson'}`, withFixture(async f => {
+    await f.installPackage(f.release('dharma-agent-fabric', '# Package\n'));
+    const first = f.release(LESSON);
+    if (earlier) await f.offer(first);
+    f.hq.lose = true;
+    await assert.rejects(f.offer(f.release(LESSON, '# Next\n')), /connection lost/);
+    const place = join(f.home, 'lessons', 'claude', WORKSPACE), note = join(place, 'UNCONFIRMED.json');
+    await writeFile(note, JSON.stringify({ ...JSON.parse(await readFile(note, 'utf8')), report: null }));
+    const pointer = join(place, '.dharma-managed', 'workspaces', WORKSPACE, 'ACTIVE_BUNDLE');
+    await (earlier ? writeFile(pointer, first.bundleId + '\n') : rm(pointer));
+    // The marker is the first file that a stopped deletion takes away.
+    await rm(join(place, LESSON, '.dharma-agent-fabric.json'));
+    f.hq.lose = false;
+    f.hq.offered = earlier ? first : null;
+    await f.synchronize();
+    assert.deepEqual([await f.text(LESSON), await exists(join(place, LESSON)), await exists(note)], [earlier ? '# Lesson\n' : null, earlier, false]);
+    const last = f.release(LESSON, '# Last\n');
+    assert.equal(await f.offer(last), last.bundleId);
+  }));
+}
+
 test('a lost report of the first lesson is made good', withFixture(async f => {
   await f.installPackage(f.release('dharma-agent-fabric', '# Package\n'));
   f.hq.lose = true;
