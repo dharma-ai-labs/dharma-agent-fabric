@@ -133,8 +133,11 @@ const recordOf = ({ receipt, expiresAt }: NonNullable<Unconfirmed['report']>): R
  * release that the place does not name. This makes the files those of the earlier release again.
  */
 async function restoreFiles({ place, workspaceId }: Place, back: string | null) {
-  for (const [skillId, marker] of await markedFolders(place, PACKAGE_MARKER)) {
-    if (marker.bundleId !== back) await rm(resolve(place, skillId), { recursive: true, force: true });
+  const marked = await markedFolders(place, PACKAGE_MARKER);
+  // The place holds nothing but lessons. A folder without a marker is left over from a deletion that stopped half-way.
+  for (const entry of await readdir(place, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name.startsWith('.') || (back && marked.get(entry.name)?.bundleId === back)) continue;
+    await rm(resolve(place, entry.name), { recursive: true, force: true });
   }
   if (!back) return;
   const release = resolve(place, '.dharma-managed', 'workspaces', workspaceId, 'releases', back);
