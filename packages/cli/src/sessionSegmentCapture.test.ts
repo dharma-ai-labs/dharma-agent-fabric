@@ -557,6 +557,13 @@ test('a refused segment upload keeps its code and reports it as a stable failure
   assert.equal(sessionFailureCode(refusal), 'session_segment_upload_unavailable', 'the relay logs the code, not "unexpected"');
 });
 
+test('a daily upload limit that this device counted itself is reported by its code', () => {
+  const limit = Object.assign(new Error('The daily content upload limit is reached.'), { code: 'content_daily_limit_exceeded' });
+  assert.deepEqual(sessionFailureDetail(limit), { failure: 'content_daily_limit_exceeded' });
+  const other = Object.assign(new Error('failed for /private/path'), { code: 'some_other_code' });
+  assert.deepEqual(sessionFailureDetail(other), { failure: 'unexpected' }, 'an unknown code is not repeated');
+});
+
 test('an HQ rejection is reported by its server code and HTTP status, never by its message', async () => {
   const message = 'events[0].payload.apiKey is a prohibited secret field.';
   const rejected = new AgentFabricRequestError({ error: { code: 'secret_disclosure_forbidden', message } }, 400, true);
