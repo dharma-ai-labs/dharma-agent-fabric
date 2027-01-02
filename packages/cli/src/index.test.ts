@@ -83,6 +83,7 @@ import {
 import { calculateBundleHash, contentHash, installSkillBundle, type SkillBundle } from '@dharma-ai-labs/agent-fabric-skill-manager';
 import { canonicalize, signCanonicalObject } from '@dharma-ai-labs/agent-fabric-contracts';
 import { buildTrajectoryCapsule, trajectoryCapsuleHash } from '@dharma-ai-labs/agent-fabric-evidence-reduction';
+import { LocalVault } from '@dharma-ai-labs/agent-fabric-local-vault';
 import { AgentFabricRequestError, type SecureSecretStore } from '@dharma-ai-labs/agent-fabric-relay-client';
 import { CLI_USAGE } from './usage.js';
 import { workspaceIdForDevice } from './onboardingWorkspace.js';
@@ -2286,6 +2287,90 @@ test('queued capsule whose time range ends before it starts is retired and does 
   assert.deepEqual(headsRequested, [inverted.trajectoryId]);
   assert.equal(pending.length, 0);
   assert.match(stderr.join(''), /time range ends before it starts was retired/);
+});
+
+test('a recording whose local raw evidence expired is not uploaded again and does not hold back newer recordings', async () => {
+  const previousHome = process.env.DHARMA_HOME;
+  const home = await mkdtemp(join(tmpdir(), 'dharma-expired-evidence-'));
+  process.env.DHARMA_HOME = home;
+  const deviceId = '22222222-2222-4222-8222-222222222222';
+  const workspaceId = 'workspace-northstar';
+  await writeFile(join(home, 'device.json'), JSON.stringify({ schema: 'dharma.device-config/v1',
+    hqUrl: 'https://www.dharma-ai.io', organizationId: 'org_northstar', deviceId, relayUrl: 'wss://relay.dharma-ai.io' }));
+  // Only an organization that shares session content sends these capsules and has a daily limit.
+  const signed = signedPolicyAuthorization({
+    revision: 'content-v1',
+    evidence: {
+      automaticDisclosure: { mode: 'customer_authorized_content', consentReceiptId: 'consent-expired', allowedContentClasses: ['native_provider_payload'] },
+      maximumCapsuleBytes: 1_000_000, maximumDailyUploadBytes: 5_000_000,
+    },
+  });
+  const base = await materializeWorkspacePolicy({
+    workspace: home, organizationId: 'org_northstar', revision: 'content', workspaceId,
+    serverPolicyAuthorization: signed.envelope, serverPublicKeyEd25519: signed.publicKeyEd25519,
+    secureStore: memorySecureStore(),
+  });
+  const vault = await LocalVault.open({ root: join(home, 'vault'), masterKey: Buffer.alloc(32, 7) });
+  const record = async (sessionId: string) => {
+    const rawTurn = Buffer.from(`${sessionId}\n`);
+    const rawContentId = `sha256:${createHash('sha256').update(rawTurn).digest('hex')}`;
+    const capsule = buildTrajectoryCapsule({
+      organizationId: 'org_northstar', deviceId, workspaceId, policy: base.policy,
+      rawContentId, rawBytes: rawTurn.byteLength, rawKind: 'raw-provider-turn',
+      session: {
+        provider: 'claude' as const, sessionId, sourcePath: '/private/claude.jsonl',
+        workspace: '/repo', coverage: 'observed' as const,
+        startedAt: '2026-12-02T00:00:00.000Z', endedAt: '2026-12-02T00:00:01.000Z',
+        records: [{ native: { type: 'message' }, sourcePath: '/private/claude.jsonl', line: 1,
+          workspace: '/repo', timestamp: '2026-12-02T00:00:00.000Z', kind: 'metadata' as const }],
+      },
+    });
+    await vault.commitCapture({
+      raw: { plaintext: rawTurn, kind: 'raw-provider-turn', expectedContentId: rawContentId },
+      capsule: { plaintext: Buffer.from(JSON.stringify(capsule)), trajectoryId: capsule.trajectoryId,
+        revision: capsule.revision, capsuleHash: capsule.capsuleHash },
+      session: { sessionId, provider: 'claude', workspaceId, sourceLocator: '/private/claude.jsonl',
+        status: 'observed', observedAt: '2026-12-02T00:00:01.000Z' },
+    });
+    vault.queueCapsuleSync(capsule.trajectoryId, capsule.revision);
+    return capsule;
+  };
+  const sent: string[] = [];
+  const fabric = {
+    config: { organizationId: 'org_northstar', deviceId },
+    getTrajectoryHead: async () => assert.fail('an expired recording needs no answer from HQ'),
+    // HQ's rule for an automatic capsule: one descriptor, and its raw evidence is still on the device.
+    syncTrajectory: async (capsule: { trajectoryId: string; revision: number; localEvidenceAvailable: unknown[];
+      contentIndex: Array<{ availableLocally: boolean }> }) => {
+      if (capsule.contentIndex[0]?.availableLocally !== true || capsule.localEvidenceAvailable.length !== 1) {
+        assert.fail('HQ refuses a capsule without local evidence');
+      }
+      sent.push(`${capsule.trajectoryId}:${capsule.revision}`);
+    },
+  };
+  const drain = () => syncPendingRetentionCapsules(vault as never, fabric as never, base.policy, workspaceId);
+  try {
+    const old = await record('last-month');
+    assert.equal(await drain(), 1);
+    // A recording that never left the queue is still sent after its raw evidence expires; only the notice is not.
+    const waiting = await record('waited-too-long');
+    await vault.enforceRawEvidenceRetention({ retentionDays: 30, now: new Date(Date.now() + 31 * 86_400_000) });
+    const fresh = await record('today');
+    assert.equal((await vault.listPendingCapsuleSyncs()).length, 4, 'two recordings and two expiry notices wait');
+
+    assert.equal(await drain(), 2);
+    assert.deepEqual([...sent].sort(), [old, waiting, fresh].map(capsule => `${capsule.trajectoryId}:1`).sort());
+    const ledger = JSON.parse(await readFile(join(home, 'relay', 'evidence-upload-ledger.json'), 'utf8')) as { capsuleHashes: string[] };
+    assert.deepEqual([...ledger.capsuleHashes].sort(), [old, waiting, fresh].map(capsule => capsule.capsuleHash).sort(),
+      'an expiry notice uses none of the daily upload limit');
+    assert.deepEqual(await vault.listPendingCapsuleSyncs(), []);
+    const kept = await vault.getLatestCapsule<{ revision: number; localEvidenceAvailable: unknown[] }>(old.trajectoryId);
+    assert.equal(kept.revision, 2, 'this device still knows that the raw evidence is gone');
+    assert.deepEqual(kept.localEvidenceAvailable, []);
+  } finally {
+    vault.close();
+    if (previousHome === undefined) delete process.env.DHARMA_HOME; else process.env.DHARMA_HOME = previousHome;
+  }
 });
 
 test('queued native recipient paths retire only an unsent revision without uploading it', async () => {
