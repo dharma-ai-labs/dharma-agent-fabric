@@ -32,9 +32,9 @@ import {
   type AgentFabricManagedEvaluationTaskPackage,
 } from '@dharma-ai-labs/agent-fabric-sdk';
 import { reanchorFirstInstallReceipt } from './skillEndpointAncestor.js';
-import { installLesson, lessonPlaceDirectory, showLessons } from './lessonPlace.js';
+import { installLesson, lessonPlaceDirectory, settleLesson, showLessons, unconfirmedLessonPath } from './lessonPlace.js';
 import { organizationApprovalIdFor } from './skillBundleApproval.js';
-import { contentHash, getActiveSkillBundleAuthorization, getExpiredSkillBundleAuthorizationForReplacement, getLegacySkillBundleIdForUpgrade, installSkillBundle, readVerifiedRepositoryKnowledge, rollbackUnconfirmedSkillBundle, verifySkillBundle, type SkillBundle } from '@dharma-ai-labs/agent-fabric-skill-manager';
+import { contentHash, getActiveSkillBundleAuthorization, getExpiredSkillBundleAuthorizationForReplacement, getLegacySkillBundleIdForUpgrade, installSkillBundle, readVerifiedRepositoryKnowledge, rollbackUnconfirmedSkillBundle, verifySkillBundle, type InstallReceipt, type SkillBundle } from '@dharma-ai-labs/agent-fabric-skill-manager';
 import {
   assertContainedTaskAdmission,
   ContainedTaskRefusedError,
@@ -10507,23 +10507,26 @@ export async function synchronizeLesson(input: { workspace: WorkspaceRecord; pro
   const workspaceId = input.workspace.workspaceId;
   if (provider !== 'codex' && provider !== 'claude') return null;
   const shared = await nativeSkillDirectoryForWorkspace({ provider, workspaceId, workspace: input.workspace.path });
+  const place = { place: lessonPlaceDirectory(dharmaHome(), workspaceId, provider), directory: shared, workspaceId, provider,
+    organizationAgentId: String(input.workspace.repositoryAgentId || ''), store,
+    postReceipt: (rolloutId: string, receipt: InstallReceipt) => fabric.postInstallReceipt(receipt.bundleId, rolloutId, receipt) };
+  const enrolled = await pathExists(unconfirmedLessonPath(place.place)) ? await readDeviceConfig() : null;
+  const confirmed = enrolled && await settleLesson({ ...place, config: enrolled });
   if (!await pathExists(resolve(shared, '.dharma-managed', 'workspaces', workspaceId, 'active', 'dharma-agent-fabric'))
-    && !await pathExists(activeBundlePointerPath(lessonPlaceDirectory(dharmaHome(), workspaceId, provider), workspaceId))) return null;
+    && !await pathExists(activeBundlePointerPath(place.place, workspaceId))) return confirmed;
   const prepared = await prepareSkillUpdate({ workspaceId, provider, policyPath, fabric, store, automatic: true, skillSlot: 'lesson' });
   if (!prepared) {
-    await showLessons({ place: lessonPlaceDirectory(dharmaHome(), workspaceId, provider), directory: shared, workspaceId });
-    return null;
+    await showLessons(place);
+    return confirmed;
   }
   const { bundle, config } = prepared;
   try {
     const identity = await enrolledDeviceIdentity(config, store);
     prepared.assertCurrent();
-    await installLesson({ bundle, sourceDirectory: prepared.sourceRoot, place: prepared.destination, directory: shared,
-      policy: prepared.policy, config, organizationAgentId: String(prepared.workspace.repositoryAgentId || ''), workspaceId, provider,
+    await installLesson({ ...place, config, bundle, rolloutId: prepared.rollout.id, sourceDirectory: prepared.sourceRoot, policy: prepared.policy,
       organizationApprovalId: organizationApprovalIdFor(bundle),
       serverPublicKey: createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: config.serverPublicKeyEd25519 }, format: 'jwk' }),
-      devicePrivateKey: createPrivateKey({ key: identity.privateJwk, format: 'jwk' }), store,
-      postReceipt: receipt => fabric.postInstallReceipt(bundle.bundleId, prepared.rollout.id, receipt) });
+      devicePrivateKey: createPrivateKey({ key: identity.privateJwk, format: 'jwk' }) });
     return bundle.bundleId;
   } finally {
     await rm(prepared.sourceRoot, { recursive: true, force: true });

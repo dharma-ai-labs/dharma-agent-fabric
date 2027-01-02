@@ -171,6 +171,14 @@ test('an undone lesson goes away and the package stays', withFixture(async f => 
     ['active', lesson.bundleId, true]);
 }));
 
+test('a computer that never held the lesson confirms the empty release', withFixture(async f => {
+  await f.installPackage(f.release('dharma-agent-fabric', '# Package\n'));
+  const empty = f.release(null);
+  assert.equal(await f.offer(empty), empty.bundleId);
+  assert.deepEqual([await f.text('dharma-agent-fabric'), f.receipts[0]!.receipt.status, f.receipts[0]!.receipt.previousBundleId], ['# Package\n', 'active', null]);
+  assert.equal(await f.synchronize(), null);
+}));
+
 test('a newer lesson replaces only the earlier lesson', withFixture(async f => {
   await f.installPackage(f.release('dharma-agent-fabric', '# Package\n'));
   const first = f.release(LESSON);

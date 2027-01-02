@@ -3,7 +3,7 @@ import { cp, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from 'node
 import { basename, resolve } from 'node:path';
 import type { ProviderId } from '@dharma-ai-labs/agent-fabric-contracts';
 import type { OrganizationPolicy } from '@dharma-ai-labs/agent-fabric-policy';
-import { installSkillBundle, rollbackUnconfirmedSkillBundle, type InstallReceipt, type SkillBundle } from '@dharma-ai-labs/agent-fabric-skill-manager';
+import { getInstalledSkillBundleIdForRecovery, installSkillBundle, rollbackUnconfirmedSkillBundle, type InstallReceipt, type SkillBundle } from '@dharma-ai-labs/agent-fabric-skill-manager';
 import { deleteActiveSkillAuthorizationAnchor, isDefinitiveAgentFabricRejection, loadActiveSkillAuthorizationAnchor,
   saveActiveSkillAuthorizationAnchor, type DeviceConfig, type SecureSecretStore } from '@dharma-ai-labs/agent-fabric-relay-client';
 import { LESSON_MARKER } from './repositoryPackage.js';
@@ -101,101 +101,118 @@ async function record(scope: Scope, lesson: Recorded | null) {
 }
 
 /**
- * Takes back a lesson that the server does not know as installed: the relay stopped before it was recorded, or its receipt
- * got lost. Installed again over itself, it would name itself as the release before it, and the server would refuse that.
- * Returns the lesson that is recorded now.
+ * Exists from before a lesson is installed until the server has accepted its report. Without it, the lesson in the place is
+ * one that the server knows. `back` is the release that the place held before, `earlier` the protected record of that time.
  */
-async function takeBackUnconfirmed(input: { place: string; scope: Scope; offered: string; recorded: Recorded | null }): Promise<Recorded | null> {
-  const { place, scope, recorded } = input;
-  const managed = resolve(place, '.dharma-managed', 'workspaces', scope.workspaceId);
-  const installed = (await readFile(resolve(managed, 'ACTIVE_BUNDLE'), 'utf8').catch(unlessMissing))?.trim();
-  if (!installed || (installed !== input.offered && installed === recorded?.bundleId)) return recorded;
-  const receipt = JSON.parse(await readFile(resolve(managed, 'active', 'INSTALL_RECEIPT.json'), 'utf8')) as InstallReceipt;
-  const release = receipt.previousBundleId ? resolve(managed, 'releases', receipt.previousBundleId) : null;
-  const text = release && await readFile(resolve(release, 'INSTALL_RECEIPT.json'), 'utf8').catch(unlessMissing);
-  let earlier: Recorded | null = null;
-  if (recorded && recorded.bundleId === receipt.previousBundleId) earlier = recorded;
-  else if (release && text) {
-    const { bundleId, receiptHash, completedAt } = JSON.parse(text) as InstallReceipt;
-    const { expiresAt } = JSON.parse(await readFile(resolve(release, 'AUTHORIZATION.json'), 'utf8')) as SkillBundle;
-    earlier = { bundleId, receiptHash, activatedAt: completedAt, expiresAt: expiresAt ?? null };
+type Unconfirmed = { bundleId: string; back: string | null; earlier: Recorded | null;
+  report: { rolloutId: string; receipt: InstallReceipt; expiresAt: string | null } | null };
+type Place = { place: string; directory: string; workspaceId: string; provider: ProviderId; organizationAgentId: string;
+  config: DeviceConfig; store?: SecureSecretStore; postReceipt: (rolloutId: string, receipt: InstallReceipt) => Promise<unknown> };
+
+export const unconfirmedLessonPath = (place: string) => resolve(place, 'UNCONFIRMED.json');
+
+async function writeUnconfirmed(place: string, note: Unconfirmed) {
+  const path = unconfirmedLessonPath(place), temporary = `${path}.${randomUUID()}.tmp`;
+  await mkdir(place, { recursive: true, mode: 0o700 });
+  try {
+    await writeFile(temporary, `${JSON.stringify(note)}\n`, { mode: 0o600, flag: 'wx' });
+    await rename(temporary, path);
+  } finally {
+    await rm(temporary, { force: true });
   }
-  // The record first: after a stop between the two steps, the next question comes here again.
-  await record(scope, earlier);
-  await rollbackUnconfirmedSkillBundle({ nativeSkillDirectory: place, workspaceId: scope.workspaceId,
-    receipt: { ...receipt, previousBundleId: text ? receipt.previousBundleId : null } });
-  return earlier;
+}
+
+const scopeOf = ({ config, workspaceId, organizationAgentId, provider, store }: Place): Scope =>
+  ({ config, workspaceId, organizationAgentId, provider, store, skillSlot: 'lesson' });
+const installedLesson = ({ place, workspaceId }: Place) => getInstalledSkillBundleIdForRecovery({ nativeSkillDirectory: place, workspaceId });
+const recordOf = ({ receipt, expiresAt }: NonNullable<Unconfirmed['report']>): Recorded =>
+  ({ bundleId: receipt.bundleId, receiptHash: receipt.receiptHash, activatedAt: receipt.completedAt, expiresAt });
+
+/** Brings back what the place held before. The note goes last, so a step that failed is done again before the next question. */
+async function takeBack(input: Place, { bundleId, back, earlier }: Unconfirmed) {
+  if (back !== bundleId && await installedLesson(input) === bundleId) {
+    await rollbackUnconfirmedSkillBundle({ nativeSkillDirectory: input.place, workspaceId: input.workspaceId,
+      receipt: { status: 'active', bundleId, previousBundleId: back } as InstallReceipt });
+  }
+  await record(scopeOf(input), earlier);
+  await rm(unconfirmedLessonPath(input.place), { force: true });
+  await showLessons(input);
+}
+
+/**
+ * Finishes a lesson whose report may not have arrived, before the server is asked again: it sends the same report again,
+ * which the server accepts twice, and takes the lesson back when the server refuses it. Returns a release that is now confirmed.
+ */
+export async function settleLesson(input: Place): Promise<string | null> {
+  const text = await readFile(unconfirmedLessonPath(input.place), 'utf8').catch(unlessMissing);
+  if (!text) return null;
+  const note = JSON.parse(text) as Unconfirmed;
+  if (note.report && await installedLesson(input) === note.bundleId) {
+    let refused = false;
+    try { await input.postReceipt(note.report.rolloutId, note.report.receipt); }
+    catch (error) {
+      if (!isDefinitiveAgentFabricRejection(error)) throw error;
+      refused = true;
+    }
+    if (!refused) {
+      await record(scopeOf(input), recordOf(note.report));
+      await rm(unconfirmedLessonPath(input.place), { force: true });
+      return note.bundleId;
+    }
+  }
+  await takeBack(input, note);
+  return null;
 }
 
 /** Installs a prepared lesson in its place, shows it to the provider and reports it with a signed receipt. */
-export async function installLesson(input: {
+export async function installLesson(input: Place & {
   bundle: SkillBundle;
+  rolloutId: string;
   sourceDirectory: string;
-  place: string;
-  directory: string;
   policy: OrganizationPolicy;
-  config: DeviceConfig;
-  organizationAgentId: string;
-  workspaceId: string;
-  provider: ProviderId;
   organizationApprovalId?: string;
   serverPublicKey: KeyObject;
   devicePrivateKey: KeyObject;
-  store?: SecureSecretStore;
-  postReceipt: (receipt: InstallReceipt) => Promise<unknown>;
 }): Promise<void> {
-  const { bundle, place, directory, workspaceId, provider, organizationAgentId, devicePrivateKey } = input;
-  const scope = { config: input.config, workspaceId, organizationAgentId, provider, store: input.store, skillSlot: 'lesson' as const };
-  const show = () => showLessons({ place, directory, workspaceId });
+  const { bundle, rolloutId, place, directory, workspaceId, provider, organizationAgentId, devicePrivateKey } = input;
   // Before the installer, because its receipt would report a taken folder as a failure of the lesson itself.
   await assertFoldersFree({ directory, workspaceId, skills: new Map(bundle.skills.map(skill => [skill.skillId, bundle] as const)) });
-  const previous = await takeBackUnconfirmed({ place, scope, offered: bundle.bundleId,
-    recorded: await loadActiveSkillAuthorizationAnchor({ ...scope, fresh: true }) });
-  let receipt: InstallReceipt;
-  let notShown: unknown;
+  const earlier = await loadActiveSkillAuthorizationAnchor({ ...scopeOf(input), fresh: true });
+  const note: Unconfirmed = { bundleId: bundle.bundleId, back: await installedLesson(input), earlier, report: null };
+  await writeUnconfirmed(place, note);
+  const undo = async (error: unknown): Promise<never> => {
+    try { await takeBack(input, note); }
+    catch (failure) { throw new AggregateError([error, failure], 'Lesson installation failed and local recovery was incomplete.'); }
+    throw error;
+  };
+  let report: NonNullable<Unconfirmed['report']>;
   try {
-    receipt = await installSkillBundle({ bundle, sourceDirectory: input.sourceDirectory, nativeSkillDirectory: place,
+    let notShown: unknown;
+    const receipt = await installSkillBundle({ bundle, sourceDirectory: input.sourceDirectory, nativeSkillDirectory: place,
       policy: input.policy, serverPublicKey: input.serverPublicKey, devicePrivateKey, deviceId: input.config.deviceId,
       organizationAgentId, workspaceId, provider, organizationApprovalId: input.organizationApprovalId,
       providerActivationCheck: async () => {
-        try { await show(); }
+        try { await showLessons(input); }
         catch (error) { notShown = error; }
         return { name: LESSON_PLACE_CHECK, status: notShown ? 'fail' : 'pass', details: null };
       } });
-  } catch (error) {
-    await show().catch(() => undefined);
-    throw error;
-  }
-  if (receipt.status !== 'active') {
     // The installer has put the earlier lesson back. Nothing is reported, as when it cannot place the files of a package:
     // the next question offers the lesson again.
-    await show();
     if (notShown) throw notShown;
     requireActiveSkillInstall(receipt.status);
-  }
-  const recover = async (error: unknown): Promise<never> => {
-    const failures: unknown[] = [];
-    // The record first: while it names the earlier lesson, the next question repairs the rest.
-    for (const step of [() => record(scope, previous),
-      () => rollbackUnconfirmedSkillBundle({ nativeSkillDirectory: place, workspaceId, receipt }), show]) {
-      try { await step(); } catch (failure) { failures.push(failure); }
-    }
-    if (failures.length) throw new AggregateError([error, ...failures], 'Lesson installation failed and local recovery was incomplete.');
-    throw error;
-  };
-  let signed = receipt;
-  try {
-    signed = await reanchorFirstInstallReceipt({ receipt, endpointPreviousBundleId: previous?.bundleId ?? null,
+    const signed = await reanchorFirstInstallReceipt({ receipt, endpointPreviousBundleId: earlier?.bundleId ?? null,
       nativeSkillDirectory: place, workspaceId, devicePrivateKey });
-    await saveActiveSkillAuthorizationAnchor({ ...scope, bundleId: signed.bundleId, receiptHash: signed.receiptHash,
-      activatedAt: signed.completedAt, expiresAt: bundle.expiresAt ?? null });
+    report = { rolloutId, receipt: signed, expiresAt: bundle.expiresAt ?? null };
+    await writeUnconfirmed(place, { ...note, report });
+    await record(scopeOf(input), recordOf(report));
   } catch (error) {
-    await recover(error);
+    return undo(error);
   }
   try {
-    await input.postReceipt(signed);
+    await input.postReceipt(rolloutId, report.receipt);
   } catch (error) {
-    if (isDefinitiveAgentFabricRejection(error)) await recover(error);
+    if (isDefinitiveAgentFabricRejection(error)) await undo(error);
     throw error;
   }
+  await rm(unconfirmedLessonPath(place), { force: true });
 }
