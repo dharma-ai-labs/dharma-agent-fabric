@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.dharma-ai.io/approval-guard-decision/v1",
+  "title": "Answer of dharma approvals check or approvals consume, printed for the local approval guard; not an authority envelope",
+  "description": "One JSON object on stdout. allowed is true only when Fabric's approval ledger answered and the answer verified: an allowed check names the approval, its uses left and expiry (and for a merge the head commit and base Fabric bound), and a spend names the approval it spent. Every other answer is allowed false with a reason and the sentence to put to the person; when Fabric cannot answer, the reason is fabric_unreachable with one repair command. The process exits 0 only when allowed is true. Nothing here is cached or signed by Fabric, so the guard never stores it as an approval.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "operation", "actionClass", "allowed", "reason"],
+  "properties": {
+    "schema": {"const": "dharma.approval-guard-decision/v1"},
+    "operation": {"enum": ["check", "consume"]},
+    "actionClass": {"enum": ["git.push", "git.push_protected", "merge", "release", "deploy", "message", "prod_write", "secret",
+      "cloud_resource", "delete_outside_workspace", "force_push", "access_change", "local_system", "opaque", "guard_change"]},
+    "allowed": {"type": "boolean"},
+    "reason": {"type": "string", "pattern": "^[a-z0-9_]{1,80}$(?![\\s\\S])"},
+    "approvalId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$(?![\\s\\S])"},
+    "usesLeft": {"type": "integer", "minimum": 0},
+    "expiresAt": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 40}, {"type": "null"}]},
+    "boundCommit": {"type": "string", "pattern": "^[0-9a-f]{40}$(?![\\s\\S])"},
+    "baseRef": {"type": "string", "minLength": 1, "maxLength": 255},
+    "replay": {"type": "boolean"},
+    "askLine": {"type": "string", "minLength": 1, "maxLength": 2000},
+    "repair": {"enum": ["dharma relay probe", "dharma login"]}
+  },
+  "if": {"properties": {"allowed": {"const": true}}},
+  "then": {
+    "required": ["approvalId", "usesLeft"],
+    "properties": {
+      "reason": {"enum": ["approved", "spent"]},
+      "approvalId": {"type": "string"},
+      "usesLeft": {"type": "integer"}
+    }
+  },
+  "else": {
+    "required": ["askLine"],
+    "properties": {
+      "reason": {"not": {"enum": ["approved", "spent"]}},
+      "askLine": {"type": "string"}
+    }
+  }
+}
